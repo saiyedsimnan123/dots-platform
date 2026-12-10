@@ -871,6 +871,243 @@ export class DatabaseManager {
               ON memory_maintenance_reports(job_id);
           `);
         }
+      },
+      {
+        version: '016_phase5b_worker_leases_and_remediation',
+        disableForeignKeys: true,
+        up(database: DatabaseSync): void {
+          database.exec(`
+            CREATE TABLE IF NOT EXISTS background_jobs_new (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              job_kind TEXT NOT NULL CHECK (job_kind IN ('AGENT_TASK', 'MEMORY_MAINTENANCE', 'MEMORY_REMEDIATION')),
+              goal TEXT NOT NULL,
+              status TEXT NOT NULL CHECK (
+                status IN ('PENDING', 'SCHEDULED', 'RUNNING', 'RETRYING', 'PAUSED', 'COMPLETED', 'FAILED', 'CANCELLED')
+              ),
+              priority INTEGER NOT NULL DEFAULT 50 CHECK (priority >= 0 AND priority <= 100),
+              schedule_id TEXT REFERENCES schedules(id) ON DELETE SET NULL,
+              occurrence_id TEXT REFERENCES schedule_occurrences(id) ON DELETE SET NULL,
+              task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+              scope_type TEXT NOT NULL CHECK (scope_type IN ('GLOBAL', 'WORKSPACE')),
+              scope_id TEXT NOT NULL,
+              created_by TEXT NOT NULL,
+              owner_principal_id TEXT,
+              caller_role TEXT NOT NULL DEFAULT 'AGENT' CHECK (caller_role IN ('ADMIN', 'MEMBER', 'VIEWER', 'SYSTEM', 'AGENT')),
+              idempotency_key TEXT,
+              timezone TEXT NOT NULL DEFAULT 'UTC',
+              scheduled_for TEXT NOT NULL,
+              next_attempt_at TEXT,
+              started_at TEXT,
+              completed_at TEXT,
+              paused_reason TEXT,
+              requires_approval INTEGER NOT NULL DEFAULT 0 CHECK (requires_approval IN (0, 1)),
+              approval_status TEXT NOT NULL DEFAULT 'NOT_REQUIRED' CHECK (
+                approval_status IN ('NOT_REQUIRED', 'PENDING', 'APPROVED', 'REJECTED')
+              ),
+              approved_by TEXT,
+              approved_at TEXT,
+              attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+              max_retries INTEGER NOT NULL DEFAULT 3 CHECK (max_retries >= 0),
+              base_retry_delay_ms INTEGER NOT NULL DEFAULT 1000 CHECK (base_retry_delay_ms >= 100),
+              max_retry_delay_ms INTEGER NOT NULL DEFAULT 60000 CHECK (max_retry_delay_ms >= 100),
+              execution_timeout_ms INTEGER NOT NULL DEFAULT 300000 CHECK (execution_timeout_ms >= 100),
+              failure_category TEXT CHECK (
+                failure_category IS NULL OR failure_category IN (
+                  'TRANSIENT', 'TIMEOUT', 'RATE_LIMIT', 'CRASH_INTERRUPTED',
+                  'APPROVAL_REJECTED', 'AUTHORIZATION', 'VALIDATION',
+                  'LEASE_LOST', 'STALE_TARGET', 'STALE_EVIDENCE', 'PERMANENT'
+                )
+              ),
+              last_error TEXT,
+              dead_lettered INTEGER NOT NULL DEFAULT 0 CHECK (dead_lettered IN (0, 1)),
+              dead_lettered_at TEXT,
+              worker_id TEXT,
+              lease_token TEXT,
+              fencing_token INTEGER NOT NULL DEFAULT 0,
+              lease_expires_at TEXT,
+              lease_renewed_at TEXT,
+              remediation_proposal_id TEXT,
+              payload_json TEXT,
+              result_json TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+
+            INSERT INTO background_jobs_new (
+              id, name, job_kind, goal, status, priority,
+              schedule_id, occurrence_id, task_id,
+              scope_type, scope_id, created_by, owner_principal_id, caller_role,
+              idempotency_key, timezone, scheduled_for, next_attempt_at,
+              started_at, completed_at, paused_reason,
+              requires_approval, approval_status, approved_by, approved_at,
+              attempt_count, max_retries, base_retry_delay_ms, max_retry_delay_ms, execution_timeout_ms,
+              failure_category, last_error, dead_lettered, dead_lettered_at,
+              worker_id, payload_json, result_json, created_at, updated_at
+            )
+            SELECT
+              id, name, job_kind, goal, status, priority,
+              schedule_id, occurrence_id, task_id,
+              scope_type, scope_id, created_by, owner_principal_id, caller_role,
+              idempotency_key, timezone, scheduled_for, next_attempt_at,
+              started_at, completed_at, paused_reason,
+              requires_approval, approval_status, approved_by, approved_at,
+              attempt_count, max_retries, base_retry_delay_ms, max_retry_delay_ms, execution_timeout_ms,
+              failure_category, last_error, dead_lettered, dead_lettered_at,
+              worker_id, payload_json, result_json, created_at, updated_at
+            FROM background_jobs;
+
+            DROP TABLE background_jobs;
+            ALTER TABLE background_jobs_new RENAME TO background_jobs;
+
+            CREATE INDEX IF NOT EXISTS idx_bg_jobs_dispatch
+              ON background_jobs(status, next_attempt_at, priority DESC, created_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_bg_jobs_scope_status
+              ON background_jobs(scope_type, scope_id, status, priority DESC);
+            CREATE INDEX IF NOT EXISTS idx_bg_jobs_schedule
+              ON background_jobs(schedule_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_bg_jobs_dead_letter
+              ON background_jobs(scope_type, scope_id, dead_lettered, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_bg_jobs_lease
+              ON background_jobs(lease_token, lease_expires_at);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_bg_jobs_idempotency
+              ON background_jobs(scope_type, scope_id, idempotency_key)
+              WHERE idempotency_key IS NOT NULL AND status != 'CANCELLED';
+
+            CREATE TABLE IF NOT EXISTS worker_lease_counters (
+              resource_type TEXT NOT NULL CHECK (resource_type IN ('BACKGROUND_JOB', 'REMEDIATION', 'MAINTENANCE_SWEEP', 'CUSTOM')),
+              resource_id TEXT NOT NULL,
+              last_fencing_token INTEGER NOT NULL DEFAULT 0 CHECK (last_fencing_token >= 0),
+              PRIMARY KEY (resource_type, resource_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS worker_leases (
+              id TEXT PRIMARY KEY,
+              resource_type TEXT NOT NULL CHECK (resource_type IN ('BACKGROUND_JOB', 'REMEDIATION', 'MAINTENANCE_SWEEP', 'CUSTOM')),
+              resource_id TEXT NOT NULL,
+              worker_id TEXT NOT NULL,
+              lease_token TEXT NOT NULL UNIQUE,
+              fencing_token INTEGER NOT NULL CHECK (fencing_token >= 1),
+              status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'EXPIRED', 'RELEASED')),
+              lease_duration_ms INTEGER NOT NULL CHECK (lease_duration_ms >= 50),
+              acquired_at TEXT NOT NULL,
+              renewed_at TEXT NOT NULL,
+              expires_at TEXT NOT NULL,
+              released_at TEXT,
+              metadata_json TEXT
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_leases_active_resource
+              ON worker_leases(resource_type, resource_id)
+              WHERE status = 'ACTIVE';
+            CREATE INDEX IF NOT EXISTS idx_worker_leases_status_expires
+              ON worker_leases(status, expires_at);
+            CREATE INDEX IF NOT EXISTS idx_worker_leases_fencing
+              ON worker_leases(resource_type, resource_id, fencing_token DESC);
+
+            CREATE TABLE IF NOT EXISTS memory_remediation_proposals (
+              id TEXT PRIMARY KEY,
+              scope_type TEXT NOT NULL CHECK (scope_type IN ('GLOBAL', 'WORKSPACE')),
+              scope_id TEXT NOT NULL,
+              finding_type TEXT NOT NULL CHECK (
+                finding_type IN (
+                  'STALE_MEMORY', 'CONFLICTING_CLAIMS', 'EVIDENCE_UNSUPPORTED',
+                  'INVALIDATED_VERIFICATION', 'REPEATED_VERIFICATION_FAILURES',
+                  'LOW_CONFIDENCE', 'REVERIFICATION_REQUIRED'
+                )
+              ),
+              action_type TEXT NOT NULL CHECK (
+                action_type IN (
+                  'REVERIFY_MEMORY', 'MARK_POTENTIALLY_STALE', 'PROPOSE_CORRECTION',
+                  'PROPOSE_SUPERSEDE', 'PROPOSE_ARCHIVE', 'REQUEST_HUMAN_REVIEW'
+                )
+              ),
+              status TEXT NOT NULL CHECK (
+                status IN (
+                  'DETECTED', 'PROPOSED', 'AWAITING_APPROVAL', 'APPROVED',
+                  'EXECUTING', 'RETRYING', 'COMPLETED', 'REJECTED', 'EXPIRED', 'CANCELLED', 'FAILED'
+                )
+              ),
+              target_memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+              target_key TEXT NOT NULL,
+              target_status_at_proposal TEXT NOT NULL,
+              target_version INTEGER NOT NULL,
+              target_content_hash TEXT NOT NULL,
+              claim_id TEXT,
+              evidence_id TEXT,
+              report_id TEXT REFERENCES memory_maintenance_reports(id) ON DELETE SET NULL,
+              schedule_id TEXT REFERENCES schedules(id) ON DELETE SET NULL,
+              background_job_id TEXT REFERENCES background_jobs(id) ON DELETE SET NULL,
+              dedup_key TEXT NOT NULL,
+              reason TEXT NOT NULL,
+              severity TEXT NOT NULL CHECK (severity IN ('INFO', 'LOW', 'MEDIUM', 'HIGH')),
+              action_payload_json TEXT NOT NULL DEFAULT '{}',
+              evidence_snapshot_json TEXT NOT NULL,
+              evidence_snapshot_hash TEXT NOT NULL,
+              proposal_digest TEXT NOT NULL,
+              requires_approval INTEGER NOT NULL DEFAULT 1 CHECK (requires_approval IN (0, 1)),
+              created_by TEXT NOT NULL,
+              owner_principal_id TEXT,
+              attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+              max_retries INTEGER NOT NULL DEFAULT 2 CHECK (max_retries >= 0),
+              next_retry_at TEXT,
+              last_error TEXT,
+              failure_category TEXT,
+              result_json TEXT,
+              detected_at TEXT NOT NULL,
+              proposed_at TEXT,
+              expires_at TEXT NOT NULL,
+              completed_at TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_remediation_active_dedup
+              ON memory_remediation_proposals(scope_type, scope_id, target_memory_id, action_type, dedup_key)
+              WHERE status IN ('DETECTED', 'PROPOSED', 'AWAITING_APPROVAL', 'APPROVED', 'EXECUTING', 'RETRYING');
+            CREATE INDEX IF NOT EXISTS idx_remediation_scope_status
+              ON memory_remediation_proposals(scope_type, scope_id, status, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_remediation_target
+              ON memory_remediation_proposals(target_memory_id, status);
+
+            CREATE TABLE IF NOT EXISTS remediation_approvals (
+              id TEXT PRIMARY KEY,
+              proposal_id TEXT NOT NULL UNIQUE REFERENCES memory_remediation_proposals(id) ON DELETE CASCADE,
+              scope_type TEXT NOT NULL CHECK (scope_type IN ('GLOBAL', 'WORKSPACE')),
+              scope_id TEXT NOT NULL,
+              decision TEXT NOT NULL CHECK (decision IN ('APPROVED', 'REJECTED')),
+              decided_by TEXT NOT NULL,
+              decided_at TEXT NOT NULL,
+              expires_at TEXT NOT NULL,
+              bound_proposal_digest TEXT NOT NULL,
+              bound_action_type TEXT NOT NULL,
+              bound_target_memory_id TEXT NOT NULL,
+              bound_target_version INTEGER NOT NULL,
+              bound_target_content_hash TEXT NOT NULL,
+              bound_evidence_snapshot_hash TEXT NOT NULL,
+              approval_signature TEXT NOT NULL,
+              reason TEXT,
+              consumed_at TEXT,
+              consumed_by_job_id TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS memory_remediation_events (
+              id TEXT PRIMARY KEY,
+              proposal_id TEXT NOT NULL REFERENCES memory_remediation_proposals(id) ON DELETE CASCADE,
+              scope_type TEXT NOT NULL CHECK (scope_type IN ('GLOBAL', 'WORKSPACE')),
+              scope_id TEXT NOT NULL,
+              from_status TEXT,
+              to_status TEXT NOT NULL,
+              actor TEXT NOT NULL,
+              reason TEXT,
+              details_json TEXT NOT NULL DEFAULT '{}',
+              created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_remediation_events_proposal
+              ON memory_remediation_events(proposal_id, created_at ASC);
+          `);
+        }
       }
     ];
 

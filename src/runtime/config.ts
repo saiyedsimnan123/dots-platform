@@ -43,6 +43,8 @@ export interface DotsRuntimeConfig {
   readonly schedulerMaxConcurrent: number;
   readonly backgroundWorkerConcurrency: number;
   readonly backgroundPollIntervalMs: number;
+  readonly workerLeaseDurationMs: number;
+  readonly workerLeaseRenewIntervalMs: number;
   readonly maxTaskBudgetUsd: number;
   readonly autoApproveTier2: boolean;
   readonly autoApproveTier3: boolean;
@@ -82,6 +84,8 @@ export interface LoadRuntimeConfigOverrides {
   readonly schedulerMaxConcurrent?: number;
   readonly backgroundWorkerConcurrency?: number;
   readonly backgroundPollIntervalMs?: number;
+  readonly workerLeaseDurationMs?: number;
+  readonly workerLeaseRenewIntervalMs?: number;
   readonly maxTaskBudgetUsd?: number;
   readonly autoApproveTier2?: boolean;
   readonly autoApproveTier3?: boolean;
@@ -459,6 +463,10 @@ export function loadRuntimeConfig(overrides: LoadRuntimeConfigOverrides = {}): D
       overrides.backgroundWorkerConcurrency ?? parsePositiveInt(env.DOTS_BACKGROUND_WORKER_CONCURRENCY, 3, 'DOTS_BACKGROUND_WORKER_CONCURRENCY'),
     backgroundPollIntervalMs:
       overrides.backgroundPollIntervalMs ?? parsePositiveInt(env.DOTS_BACKGROUND_POLL_MS, 500, 'DOTS_BACKGROUND_POLL_MS'),
+    workerLeaseDurationMs:
+      overrides.workerLeaseDurationMs ?? parsePositiveInt(env.DOTS_WORKER_LEASE_MS, 30_000, 'DOTS_WORKER_LEASE_MS'),
+    workerLeaseRenewIntervalMs:
+      overrides.workerLeaseRenewIntervalMs ?? parsePositiveInt(env.DOTS_WORKER_LEASE_RENEW_MS, 10_000, 'DOTS_WORKER_LEASE_RENEW_MS'),
     maxTaskBudgetUsd:
       overrides.maxTaskBudgetUsd ?? parsePositiveFloat(env.DOTS_MAX_TASK_BUDGET_USD, 0.5, 'DOTS_MAX_TASK_BUDGET_USD'),
     autoApproveTier2: overrides.autoApproveTier2 ?? parseBoolean(env.DOTS_AUTO_APPROVE_TIER2, true),

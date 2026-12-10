@@ -10,6 +10,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { DatabaseManager } from './db.ts';
+import { WorkerLeaseRepository } from './worker-lease-repository.ts';
 import type {
   BackgroundJob,
   BackgroundJobApprovalStatus,
@@ -25,9 +26,15 @@ import type {
   MemoryMaintenanceOperation,
   MemoryMaintenanceReport,
   MemoryMaintenanceReportSummary,
-  MemoryScopeType
+  MemoryScopeType,
+  WorkerLease
 } from '../domain/types.ts';
-import { BackgroundJobConflictError, BackgroundJobNotFoundError, ValidationError } from '../domain/errors.ts';
+import {
+  BackgroundJobConflictError,
+  BackgroundJobNotFoundError,
+  LeaseFencingError,
+  ValidationError
+} from '../domain/errors.ts';
 import { BackgroundJobStateMachine } from '../domain/state-machine.ts';
 
 interface BackgroundJobDbRow {
@@ -66,6 +73,11 @@ interface BackgroundJobDbRow {
   dead_lettered: number;
   dead_lettered_at: string | null;
   worker_id: string | null;
+  lease_token: string | null;
+  fencing_token: number;
+  lease_expires_at: string | null;
+  lease_renewed_at: string | null;
+  remediation_proposal_id: string | null;
   payload_json: string | null;
   result_json: string | null;
   created_at: string;
@@ -129,20 +141,35 @@ export interface PersistBackgroundJobParams {
   readonly baseRetryDelayMs: number;
   readonly maxRetryDelayMs: number;
   readonly executionTimeoutMs: number;
+  readonly remediationProposalId?: string | null;
   readonly payloadJson: string | null;
   readonly createdAt?: string;
+}
+
+export interface JobLeaseCredentials {
+  readonly workerId: string;
+  readonly leaseToken: string;
+  readonly fencingToken: number;
 }
 
 export interface ClaimedBackgroundJob {
   readonly job: BackgroundJob;
   readonly execution: BackgroundJobExecution;
+  readonly lease: WorkerLease;
+}
+
+export interface TryClaimJobOptions {
+  readonly leaseDurationMs?: number;
+  readonly maxGlobalConcurrent?: number;
 }
 
 export class BackgroundJobRepository {
   public readonly db: DatabaseManager;
+  public readonly leaseRepo: WorkerLeaseRepository;
 
-  constructor(db: DatabaseManager) {
+  constructor(db: DatabaseManager, leaseRepo?: WorkerLeaseRepository) {
     this.db = db;
+    this.leaseRepo = leaseRepo ?? new WorkerLeaseRepository(db);
   }
 
   public createJob(params: PersistBackgroundJobParams): BackgroundJob {
@@ -159,8 +186,9 @@ export class BackgroundJobRepository {
         requires_approval, approval_status, approved_by, approved_at,
         attempt_count, max_retries, base_retry_delay_ms, max_retry_delay_ms, execution_timeout_ms,
         failure_category, last_error, dead_lettered, dead_lettered_at,
-        worker_id, payload_json, result_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, NULL, NULL, 0, NULL, NULL, ?, NULL, ?, ?)
+        worker_id, lease_token, fencing_token, lease_expires_at, lease_renewed_at,
+        remediation_proposal_id, payload_json, result_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL, NULL, ?, ?, NULL, ?, ?)
     `).run(
       id,
       params.name,
@@ -187,6 +215,7 @@ export class BackgroundJobRepository {
       params.baseRetryDelayMs,
       params.maxRetryDelayMs,
       params.executionTimeoutMs,
+      params.remediationProposalId ?? null,
       params.payloadJson,
       now,
       now
@@ -288,12 +317,108 @@ export class BackgroundJobRepository {
   }
 
   /**
-   * Atomically claims the highest-priority due job in SCHEDULED or RETRYING status,
-   * increments attempt_count, records worker_id, and creates a RUNNING execution record.
-   * Respects per-schedule overlap guard if schedule_id is present.
+   * Reclaims expired RUNNING job leases across all processes without touching unexpired live leases.
    */
-  public tryClaimNextJob(workerId: string, nowIso: string): ClaimedBackgroundJob | null {
+  public reclaimExpiredJobLeases(nowIso: string = new Date().toISOString()): BackgroundJob[] {
     return this.db.transaction(() => {
+      this.leaseRepo.reclaimExpiredLeases(nowIso, 'BACKGROUND_JOB');
+
+      const expiredRunning = this.db.prepare(`
+        SELECT * FROM background_jobs
+        WHERE status = 'RUNNING'
+          AND lease_expires_at IS NOT NULL
+          AND lease_expires_at <= ?
+        ORDER BY updated_at ASC
+      `).all(nowIso) as unknown as BackgroundJobDbRow[];
+
+      const recovered: BackgroundJob[] = [];
+      for (const row of expiredRunning) {
+        const runningExec = this.getLatestRunningExecution(row.id);
+        const execId = runningExec?.id ?? null;
+
+        if (row.attempt_count <= row.max_retries) {
+          this.db.prepare(`
+            UPDATE background_jobs
+            SET status = 'RETRYING',
+                worker_id = NULL,
+                lease_token = NULL,
+                lease_expires_at = NULL,
+                lease_renewed_at = NULL,
+                next_attempt_at = ?,
+                failure_category = 'CRASH_INTERRUPTED',
+                last_error = 'Worker lease expired before completion; reclaimed for retry.',
+                updated_at = ?
+            WHERE id = ? AND status = 'RUNNING'
+          `).run(nowIso, nowIso, row.id);
+          if (execId) {
+            this.db.prepare(`
+              UPDATE background_job_executions
+              SET status = 'TIMED_OUT',
+                  failure_category = 'CRASH_INTERRUPTED',
+                  error_summary = 'Worker lease expired before completion.',
+                  completed_at = ?
+              WHERE id = ?
+            `).run(nowIso, execId);
+          }
+        } else {
+          this.db.prepare(`
+            UPDATE background_jobs
+            SET status = 'FAILED',
+                worker_id = NULL,
+                lease_token = NULL,
+                lease_expires_at = NULL,
+                lease_renewed_at = NULL,
+                next_attempt_at = NULL,
+                completed_at = ?,
+                failure_category = 'CRASH_INTERRUPTED',
+                last_error = 'Worker lease expired and max retries exhausted; moved to dead-letter queue.',
+                dead_lettered = 1,
+                dead_lettered_at = ?,
+                updated_at = ?
+            WHERE id = ? AND status = 'RUNNING'
+          `).run(nowIso, nowIso, nowIso, row.id);
+          if (execId) {
+            this.db.prepare(`
+              UPDATE background_job_executions
+              SET status = 'TIMED_OUT',
+                  failure_category = 'CRASH_INTERRUPTED',
+                  error_summary = 'Worker lease expired and retries exhausted.',
+                  completed_at = ?
+              WHERE id = ?
+            `).run(nowIso, execId);
+          }
+        }
+        recovered.push(this.getJobById(row.id)!);
+      }
+
+      return recovered;
+    });
+  }
+
+  /**
+   * Atomically claims the highest-priority due job in SCHEDULED or RETRYING status,
+   * enforces cross-process concurrency limits, acquires a fenced WorkerLease,
+   * increments attempt_count, and creates a RUNNING execution record.
+   */
+  public tryClaimNextJob(
+    workerId: string,
+    nowIso: string,
+    options: TryClaimJobOptions = {}
+  ): ClaimedBackgroundJob | null {
+    const leaseDurationMs = Math.max(50, options.leaseDurationMs ?? 30_000);
+
+    return this.db.transaction(() => {
+      // 1. Reclaim any expired leases first so crashed workers never hold permanent locks
+      this.reclaimExpiredJobLeases(nowIso);
+
+      // 2. Enforce cross-process global concurrency ceiling via persistent active leases
+      if (options.maxGlobalConcurrent !== undefined) {
+        const activeCount = this.leaseRepo.countActiveLeases(nowIso, 'BACKGROUND_JOB');
+        if (activeCount >= options.maxGlobalConcurrent) {
+          return null;
+        }
+      }
+
       const candidate = this.db.prepare(`
         SELECT j.* FROM background_jobs j
         WHERE j.status IN ('SCHEDULED', 'RETRYING')
@@ -317,18 +442,58 @@ export class BackgroundJobRepository {
         return null;
       }
 
+      const leaseResult = this.leaseRepo.acquireLease({
+        resourceType: 'BACKGROUND_JOB',
+        resourceId: candidate.id,
+        workerId,
+        leaseDurationMs,
+        nowIso,
+        metadata: {
+          scopeType: candidate.scope_type,
+          scopeId: candidate.scope_id,
+          jobKind: candidate.job_kind
+        }
+      });
+
+      if (!leaseResult.acquired) {
+        return null;
+      }
+
+      const lease = leaseResult.lease;
       const nextAttempt = candidate.attempt_count + 1;
       const upd = this.db.prepare(`
         UPDATE background_jobs
         SET status = 'RUNNING',
             worker_id = ?,
+            lease_token = ?,
+            fencing_token = ?,
+            lease_expires_at = ?,
+            lease_renewed_at = ?,
             attempt_count = ?,
             started_at = COALESCE(started_at, ?),
             updated_at = ?
         WHERE id = ? AND status IN ('SCHEDULED', 'RETRYING')
-      `).run(workerId, nextAttempt, nowIso, nowIso, candidate.id);
+      `).run(
+        workerId,
+        lease.leaseToken,
+        lease.fencingToken,
+        lease.expiresAt,
+        lease.renewedAt,
+        nextAttempt,
+        nowIso,
+        nowIso,
+        candidate.id
+      );
 
       if (upd.changes === 0) {
+        this.leaseRepo.releaseLease({
+          resourceType: 'BACKGROUND_JOB',
+          resourceId: candidate.id,
+          workerId,
+          leaseToken: lease.leaseToken,
+          fencingToken: lease.fencingToken,
+          nowIso
+        });
         return null;
       }
 
@@ -351,9 +516,85 @@ export class BackgroundJobRepository {
 
       return {
         job: this.getJobById(candidate.id)!,
-        execution: this.getExecutionById(execId)!
+        execution: this.getExecutionById(execId)!,
+        lease
       };
     });
+  }
+
+  public renewJobLease(
+    jobId: string,
+    lease: JobLeaseCredentials,
+    leaseDurationMs: number,
+    nowIso: string = new Date().toISOString()
+  ): { readonly renewed: boolean; readonly reason?: string; readonly expiresAt?: string } {
+    return this.db.transaction(() => {
+      const res = this.leaseRepo.renewLease({
+        resourceType: 'BACKGROUND_JOB',
+        resourceId: jobId,
+        workerId: lease.workerId,
+        leaseToken: lease.leaseToken,
+        fencingToken: lease.fencingToken,
+        leaseDurationMs,
+        nowIso
+      });
+      if (!res.renewed) {
+        return { renewed: false, reason: res.reason };
+      }
+
+      const upd = this.db.prepare(`
+        UPDATE background_jobs
+        SET lease_expires_at = ?, lease_renewed_at = ?, updated_at = ?
+        WHERE id = ? AND status = 'RUNNING' AND lease_token = ? AND fencing_token = ?
+      `).run(res.lease.expiresAt, nowIso, nowIso, jobId, lease.leaseToken, lease.fencingToken);
+
+      if (Number(upd.changes) === 0) {
+        return { renewed: false, reason: 'STALE_TOKEN' };
+      }
+      return { renewed: true, expiresAt: res.lease.expiresAt };
+    });
+  }
+
+  private assertJobFencingAndRelease(
+    jobId: string,
+    job: BackgroundJob,
+    lease: JobLeaseCredentials | undefined,
+    nowIso: string
+  ): void {
+    if (lease) {
+      this.leaseRepo.assertValidLease({
+        resourceType: 'BACKGROUND_JOB',
+        resourceId: jobId,
+        workerId: lease.workerId,
+        leaseToken: lease.leaseToken,
+        fencingToken: lease.fencingToken,
+        nowIso
+      });
+      if (job.leaseToken !== lease.leaseToken || (job.fencingToken ?? 0) !== lease.fencingToken) {
+        throw new LeaseFencingError(
+          `Stale worker fencing credentials on job '${jobId}'.`,
+          jobId,
+          { expectedFencing: job.fencingToken, providedFencing: lease.fencingToken }
+        );
+      }
+      this.leaseRepo.releaseLease({
+        resourceType: 'BACKGROUND_JOB',
+        resourceId: jobId,
+        workerId: lease.workerId,
+        leaseToken: lease.leaseToken,
+        fencingToken: lease.fencingToken,
+        nowIso
+      });
+    } else if (job.leaseToken) {
+      this.leaseRepo.releaseLease({
+        resourceType: 'BACKGROUND_JOB',
+        resourceId: jobId,
+        workerId: job.workerId ?? '',
+        leaseToken: job.leaseToken,
+        fencingToken: job.fencingToken ?? 0,
+        nowIso
+      });
+    }
   }
 
   public updateJobTaskLink(jobId: string, taskId: string, executionId?: string, updatedAt?: string): void {
@@ -370,13 +611,15 @@ export class BackgroundJobRepository {
     jobId: string,
     executionId: string,
     resultJson: string | null,
-    nowIso: string
+    nowIso: string,
+    lease?: JobLeaseCredentials
   ): BackgroundJob {
     return this.db.transaction(() => {
       const job = this.getJobById(jobId);
       if (!job) {
         throw new BackgroundJobNotFoundError(jobId);
       }
+      this.assertJobFencingAndRelease(jobId, job, lease, nowIso);
       BackgroundJobStateMachine.assertCanTransition(job.status, 'COMPLETED', jobId);
 
       const exec = this.getExecutionById(executionId);
@@ -386,6 +629,9 @@ export class BackgroundJobRepository {
         UPDATE background_jobs
         SET status = 'COMPLETED',
             worker_id = NULL,
+            lease_token = NULL,
+            lease_expires_at = NULL,
+            lease_renewed_at = NULL,
             completed_at = ?,
             next_attempt_at = NULL,
             failure_category = NULL,
@@ -419,6 +665,7 @@ export class BackgroundJobRepository {
       readonly nextAttemptAt: string;
       readonly nowIso: string;
       readonly executionStatus?: 'FAILED' | 'TIMED_OUT';
+      readonly lease?: JobLeaseCredentials;
     }
   ): BackgroundJob {
     return this.db.transaction(() => {
@@ -426,6 +673,7 @@ export class BackgroundJobRepository {
       if (!job) {
         throw new BackgroundJobNotFoundError(jobId);
       }
+      this.assertJobFencingAndRelease(jobId, job, params.lease, params.nowIso);
       BackgroundJobStateMachine.assertCanTransition(job.status, 'RETRYING', jobId);
 
       const exec = this.getExecutionById(executionId);
@@ -435,6 +683,9 @@ export class BackgroundJobRepository {
         UPDATE background_jobs
         SET status = 'RETRYING',
             worker_id = NULL,
+            lease_token = NULL,
+            lease_expires_at = NULL,
+            lease_renewed_at = NULL,
             next_attempt_at = ?,
             failure_category = ?,
             last_error = ?,
@@ -474,6 +725,7 @@ export class BackgroundJobRepository {
       readonly deadLetter: boolean;
       readonly nowIso: string;
       readonly executionStatus?: BackgroundJobExecutionStatus;
+      readonly lease?: JobLeaseCredentials;
     }
   ): BackgroundJob {
     return this.db.transaction(() => {
@@ -481,12 +733,16 @@ export class BackgroundJobRepository {
       if (!job) {
         throw new BackgroundJobNotFoundError(jobId);
       }
+      this.assertJobFencingAndRelease(jobId, job, params.lease, params.nowIso);
       BackgroundJobStateMachine.assertCanTransition(job.status, 'FAILED', jobId);
 
       this.db.prepare(`
         UPDATE background_jobs
         SET status = 'FAILED',
             worker_id = NULL,
+            lease_token = NULL,
+            lease_expires_at = NULL,
+            lease_renewed_at = NULL,
             next_attempt_at = NULL,
             completed_at = ?,
             failure_category = ?,
@@ -535,7 +791,8 @@ export class BackgroundJobRepository {
     reason: string,
     executionId: string | null = null,
     executionStatus: BackgroundJobExecutionStatus = 'AWAITING_APPROVAL',
-    nowIso: string = new Date().toISOString()
+    nowIso: string = new Date().toISOString(),
+    lease?: JobLeaseCredentials
   ): BackgroundJob {
     return this.db.transaction(() => {
       const job = this.getJobById(jobId);
@@ -545,12 +802,16 @@ export class BackgroundJobRepository {
       if (job.status === 'PAUSED') {
         return job;
       }
+      this.assertJobFencingAndRelease(jobId, job, lease, nowIso);
       BackgroundJobStateMachine.assertCanTransition(job.status, 'PAUSED', jobId);
 
       this.db.prepare(`
         UPDATE background_jobs
         SET status = 'PAUSED',
             worker_id = NULL,
+            lease_token = NULL,
+            lease_expires_at = NULL,
+            lease_renewed_at = NULL,
             paused_reason = ?,
             updated_at = ?
         WHERE id = ?
@@ -670,10 +931,24 @@ export class BackgroundJobRepository {
       }
       BackgroundJobStateMachine.assertCanTransition(job.status, 'CANCELLED', jobId);
 
+      if (job.leaseToken) {
+        this.leaseRepo.releaseLease({
+          resourceType: 'BACKGROUND_JOB',
+          resourceId: jobId,
+          workerId: job.workerId ?? '',
+          leaseToken: job.leaseToken,
+          fencingToken: job.fencingToken ?? 0,
+          nowIso
+        });
+      }
+
       this.db.prepare(`
         UPDATE background_jobs
         SET status = 'CANCELLED',
             worker_id = NULL,
+            lease_token = NULL,
+            lease_expires_at = NULL,
+            lease_renewed_at = NULL,
             paused_reason = ?,
             completed_at = ?,
             next_attempt_at = NULL,
@@ -841,6 +1116,11 @@ export class BackgroundJobRepository {
       deadLettered: Boolean(row.dead_lettered),
       deadLetteredAt: row.dead_lettered_at,
       workerId: row.worker_id,
+      leaseToken: row.lease_token ?? null,
+      fencingToken: typeof row.fencing_token === 'number' ? row.fencing_token : 0,
+      leaseExpiresAt: row.lease_expires_at ?? null,
+      leaseRenewedAt: row.lease_renewed_at ?? null,
+      remediationProposalId: row.remediation_proposal_id ?? null,
       payloadJson: row.payload_json,
       resultJson: row.result_json,
       createdAt: row.created_at,

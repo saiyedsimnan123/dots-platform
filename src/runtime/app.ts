@@ -25,16 +25,24 @@ import type {
   ConversationStatus,
   CreateBackgroundJobInput,
   CreateConversationInput,
+  CreateRemediationProposalInput,
   CreateScheduleInput,
   ListBackgroundJobsFilter,
   ListBusinessTasksFilter,
   ListConversationsFilter,
   ListMaintenanceReportsFilter,
   ListMessagesFilter,
+  ListRemediationsFilter,
   ListSchedulesFilter,
+  ListWorkerLeasesFilter,
   MemoryMaintenanceReport,
+  ProactiveMonitorOptions,
+  ProactiveMonitorResult,
   PublicApprovalView,
   PublicTaskView,
+  RemediationApprovalRecord,
+  RemediationHistoryEvent,
+  RemediationProposal,
   Schedule,
   ScheduleOccurrence,
   ScopeIdentifier,
@@ -44,7 +52,8 @@ import type {
   TaskDetailsView,
   TaskStatus,
   TaskStep,
-  UpdateConversationInput
+  UpdateConversationInput,
+  WorkerLease
 } from '../domain/types.ts';
 import {
   SecurityViolationError,
@@ -57,8 +66,11 @@ import { TaskRepository } from '../storage/task-repository.ts';
 import { AuditRepository } from '../storage/audit-repository.ts';
 import { MemoryRepository } from '../storage/memory-repository.ts';
 import { ScheduleRepository } from '../storage/schedule-repository.ts';
+import { WorkerLeaseRepository } from '../storage/worker-lease-repository.ts';
 import { BackgroundJobRepository } from '../storage/background-job-repository.ts';
+import { RemediationRepository } from '../storage/remediation-repository.ts';
 import { MemoryMaintenanceService } from '../memory/memory-maintenance-service.ts';
+import { MemoryRemediationService } from '../memory/memory-remediation-service.ts';
 import { BackgroundAgentOrchestrator } from '../scheduler/background-orchestrator.ts';
 import { ConversationRepository } from '../storage/conversation-repository.ts';
 import { ConversationService } from '../conversation/conversation-service.ts';
@@ -206,10 +218,18 @@ export function scrubPublicData(value: unknown, depth: number = 0): unknown {
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (k === '_scopeAttestation' || k === '_proof' || k === 'approvalToken') {
+      if (
+        k === '_scopeAttestation' ||
+        k === '_proof' ||
+        k === 'approvalToken' ||
+        k === 'leaseToken' ||
+        k === 'approvalSignature'
+      ) {
         continue;
       }
-      if (SENSITIVE_KEY_PATTERN.test(k)) {
+      if (k === 'fencingToken') {
+        out[k] = v;
+      } else if (SENSITIVE_KEY_PATTERN.test(k)) {
         out[k] = '[REDACTED]';
       } else {
         out[k] = scrubPublicData(v, depth + 1);
@@ -243,8 +263,11 @@ export class DotsRuntime {
   public readonly auditRepo: AuditRepository;
   public readonly memoryRepo: MemoryRepository;
   public readonly scheduleRepo: ScheduleRepository;
+  public readonly workerLeaseRepo: WorkerLeaseRepository;
   public readonly backgroundJobRepo: BackgroundJobRepository;
+  public readonly remediationRepo: RemediationRepository;
   public readonly memoryMaintenance: MemoryMaintenanceService;
+  public readonly memoryRemediation: MemoryRemediationService;
   public readonly backgroundOrchestrator: BackgroundAgentOrchestrator;
   public readonly embeddingRepo: MemoryEmbeddingRepository;
   public readonly embeddingJobRepo: EmbeddingJobRepository;
@@ -308,7 +331,9 @@ export class DotsRuntime {
     this.auditRepo = new AuditRepository(this.db);
     this.memoryRepo = new MemoryRepository(this.db);
     this.scheduleRepo = new ScheduleRepository(this.db);
-    this.backgroundJobRepo = new BackgroundJobRepository(this.db);
+    this.workerLeaseRepo = new WorkerLeaseRepository(this.db);
+    this.backgroundJobRepo = new BackgroundJobRepository(this.db, this.workerLeaseRepo);
+    this.remediationRepo = new RemediationRepository(this.db, this.config.hostSecret);
     this.embeddingRepo = new MemoryEmbeddingRepository(this.db);
     this.embeddingJobRepo = new EmbeddingJobRepository(this.db);
 
@@ -578,6 +603,20 @@ export class DotsRuntime {
       hostAuthority: this.hostAuthority,
       eventBus: this.eventBus
     });
+    this.memoryRemediation = new MemoryRemediationService({
+      memoryService: this.memoryService,
+      memoryRepo: this.memoryRepo,
+      ...(this.config.enableEvidenceVerification && this.evidenceVerifier
+        ? { evidenceVerifier: this.evidenceVerifier }
+        : {}),
+      remediationRepo: this.remediationRepo,
+      backgroundJobRepo: this.backgroundJobRepo,
+      auditRepo: this.auditRepo,
+      taskRepo: this.taskRepo,
+      authorizer: this.authorizer,
+      hostAuthority: this.hostAuthority,
+      eventBus: this.eventBus
+    });
     this.backgroundOrchestrator = new BackgroundAgentOrchestrator({
       backgroundJobRepo: this.backgroundJobRepo,
       taskRepo: this.taskRepo,
@@ -586,10 +625,13 @@ export class DotsRuntime {
       authorizer: this.authorizer,
       hostAuthority: this.hostAuthority,
       maintenanceService: this.memoryMaintenance,
+      remediationService: this.memoryRemediation,
       logger: this.logger,
       eventBus: this.eventBus,
       maxConcurrentWorkers: this.config.backgroundWorkerConcurrency,
-      pollIntervalMs: this.config.backgroundPollIntervalMs
+      pollIntervalMs: this.config.backgroundPollIntervalMs,
+      leaseDurationMs: this.config.workerLeaseDurationMs,
+      leaseRenewIntervalMs: this.config.workerLeaseRenewIntervalMs
     });
     this.scheduler = new TaskScheduler({
       scheduleRepo: this.scheduleRepo,
@@ -1041,6 +1083,70 @@ export class DotsRuntime {
 
   public getMaintenanceReport(caller: CallerContext, reportId: string): MemoryMaintenanceReport | null {
     return this.memoryMaintenance.getReport(caller, reportId);
+  }
+
+  public listWorkerLeases(caller: CallerContext, filter: ListWorkerLeasesFilter = {}): WorkerLease[] {
+    return this.backgroundOrchestrator.listLeases(caller, filter);
+  }
+
+  // --- Proactive Memory Monitoring & Approval-Backed Remediation (Phase 5B) ---
+
+  public runProactiveMemoryMonitor(
+    caller: CallerContext,
+    options: ProactiveMonitorOptions = {}
+  ): ProactiveMonitorResult {
+    return this.memoryRemediation.runProactiveMonitor(caller, options);
+  }
+
+  public createRemediationProposal(
+    caller: CallerContext,
+    input: CreateRemediationProposalInput
+  ): { readonly proposal: RemediationProposal; readonly deduplicated: boolean } {
+    return this.memoryRemediation.createProposal(caller, input);
+  }
+
+  public getRemediationProposal(
+    caller: CallerContext,
+    proposalId: string
+  ): {
+    readonly proposal: RemediationProposal;
+    readonly approval: RemediationApprovalRecord | null;
+    readonly history: readonly RemediationHistoryEvent[];
+  } {
+    return this.memoryRemediation.getProposal(caller, proposalId);
+  }
+
+  public listRemediations(
+    caller: CallerContext,
+    filter: Omit<ListRemediationsFilter, 'scopeType' | 'scopeId'> = {}
+  ): RemediationProposal[] {
+    return this.memoryRemediation.listProposals(caller, filter);
+  }
+
+  public listRemediationHistory(caller: CallerContext, proposalId: string): RemediationHistoryEvent[] {
+    return this.memoryRemediation.listHistory(caller, proposalId);
+  }
+
+  public approveRemediationProposal(
+    caller: CallerContext,
+    principal: AuthenticatedPrincipal | string,
+    proposalId: string,
+    decision: 'APPROVED' | 'REJECTED',
+    options: { readonly reason?: string; readonly enqueueExecution?: boolean } = {}
+  ): {
+    readonly proposal: RemediationProposal;
+    readonly approval: RemediationApprovalRecord;
+    readonly job: BackgroundJob | null;
+  } {
+    return this.memoryRemediation.approveProposal(caller, principal, proposalId, decision, options);
+  }
+
+  public cancelRemediationProposal(
+    caller: CallerContext,
+    proposalId: string,
+    reason?: string
+  ): RemediationProposal {
+    return this.memoryRemediation.cancelProposal(caller, proposalId, reason);
   }
 
   // --- Conversations ---

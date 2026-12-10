@@ -19,8 +19,10 @@ export type RuntimeEventType =
   | 'schedule.updated'
   | 'occurrence.updated'
   | 'background_job.updated'
+  | 'lease.updated'
   | 'maintenance.report_created'
-  | 'maintenance.conflict_detected';
+  | 'maintenance.conflict_detected'
+  | 'remediation.updated';
 
 export interface RuntimeEvent {
   readonly id: string;

@@ -26,12 +26,15 @@ import type {
   CallerContext,
   CreateBackgroundJobInput,
   ListBackgroundJobsFilter,
+  ListWorkerLeasesFilter,
   MemoryMaintenanceConfig,
-  Task
+  Task,
+  WorkerLease
 } from '../domain/types.ts';
 import {
   BackgroundJobConflictError,
   BackgroundJobNotFoundError,
+  LeaseFencingError,
   SecurityViolationError,
   ValidationError
 } from '../domain/errors.ts';
@@ -40,7 +43,8 @@ import {
   BackgroundJobRepository,
   computeExponentialBackoffMs,
   validateExecutionBudget,
-  type ClaimedBackgroundJob
+  type ClaimedBackgroundJob,
+  type JobLeaseCredentials
 } from '../storage/background-job-repository.ts';
 import type { TaskRepository } from '../storage/task-repository.ts';
 import type { AuditRepository } from '../storage/audit-repository.ts';
@@ -56,6 +60,7 @@ import {
   MemoryMaintenanceService,
   validateMaintenanceConfig
 } from '../memory/memory-maintenance-service.ts';
+import type { MemoryRemediationService } from '../memory/memory-remediation-service.ts';
 
 const SYSTEM_BG_TASK_ID = '__system_background_orchestrator__';
 
@@ -64,6 +69,7 @@ export interface BackgroundJobCustomRunner {
     readonly job: BackgroundJob;
     readonly execution: BackgroundJobExecution;
     readonly agentCaller: CallerContext;
+    readonly lease: JobLeaseCredentials;
     readonly signal: AbortSignal;
     readonly now: Date;
   }): Promise<Record<string, unknown> | void>;
@@ -77,11 +83,15 @@ export interface BackgroundAgentOrchestratorOptions {
   readonly authorizer: MemoryAuthorizer;
   readonly hostAuthority: HostMemoryAuthority;
   readonly maintenanceService?: MemoryMaintenanceService;
+  readonly remediationService?: MemoryRemediationService;
   readonly customRunners?: ReadonlyMap<string, BackgroundJobCustomRunner>;
   readonly logger?: OperationalLogger;
   readonly eventBus?: RuntimeEventBus;
   readonly maxConcurrentWorkers?: number;
   readonly pollIntervalMs?: number;
+  readonly leaseDurationMs?: number;
+  readonly leaseRenewIntervalMs?: number;
+  readonly workerIdPrefix?: string;
   readonly defaultMaxRetries?: number;
   readonly defaultBaseRetryDelayMs?: number;
   readonly defaultMaxRetryDelayMs?: number;
@@ -92,6 +102,13 @@ class JobTimeoutError extends Error {
   constructor(timeoutMs: number) {
     super(`Background job execution timed out after ${timeoutMs}ms.`);
     this.name = 'JobTimeoutError';
+  }
+}
+
+class LeaseLostError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LeaseLostError';
   }
 }
 
@@ -126,6 +143,19 @@ export function categorizeBackgroundFailure(err: unknown): {
   if (err instanceof JobTimeoutError || /\btimed?\s*out\b/i.test(rawMessage)) {
     return { category: 'TIMEOUT', retryable: true, message };
   }
+  if (err instanceof LeaseFencingError || err instanceof LeaseLostError) {
+    return { category: 'LEASE_LOST', retryable: false, message };
+  }
+  if (err instanceof Error && err.name === 'NonRetryableRemediationError') {
+    const cat = (err as Error & { category?: string }).category;
+    const mapped: BackgroundJobFailureCategory =
+      cat === 'STALE_TARGET'
+        ? 'STALE_TARGET'
+        : cat === 'STALE_EVIDENCE'
+          ? 'STALE_EVIDENCE'
+          : 'VALIDATION';
+    return { category: mapped, retryable: false, message };
+  }
   if (err instanceof SecurityViolationError) {
     return { category: 'AUTHORIZATION', retryable: false, message };
   }
@@ -150,11 +180,15 @@ export class BackgroundAgentOrchestrator {
   private readonly authorizer: MemoryAuthorizer;
   private readonly hostAuthority: HostMemoryAuthority;
   private readonly maintenanceService?: MemoryMaintenanceService;
+  private readonly remediationService?: MemoryRemediationService;
   private readonly customRunners?: ReadonlyMap<string, BackgroundJobCustomRunner>;
   private readonly logger?: OperationalLogger;
   private readonly eventBus?: RuntimeEventBus;
   private readonly maxConcurrentWorkers: number;
   private readonly pollIntervalMs: number;
+  private readonly leaseDurationMs: number;
+  private readonly leaseRenewIntervalMs: number;
+  private readonly workerIdPrefix: string;
   private readonly defaultMaxRetries: number;
   private readonly defaultBaseRetryDelayMs: number;
   private readonly defaultMaxRetryDelayMs: number;
@@ -175,11 +209,15 @@ export class BackgroundAgentOrchestrator {
     this.authorizer = options.authorizer;
     this.hostAuthority = options.hostAuthority;
     this.maintenanceService = options.maintenanceService;
+    this.remediationService = options.remediationService;
     this.customRunners = options.customRunners;
     this.logger = options.logger;
     this.eventBus = options.eventBus;
     this.maxConcurrentWorkers = Math.max(1, Math.min(32, options.maxConcurrentWorkers ?? 3));
     this.pollIntervalMs = Math.max(100, options.pollIntervalMs ?? 500);
+    this.leaseDurationMs = Math.max(50, options.leaseDurationMs ?? 30_000);
+    this.leaseRenewIntervalMs = Math.max(25, options.leaseRenewIntervalMs ?? Math.floor(this.leaseDurationMs / 3));
+    this.workerIdPrefix = options.workerIdPrefix ?? `proc-${process.pid}`;
     this.defaultMaxRetries = options.defaultMaxRetries ?? 3;
     this.defaultBaseRetryDelayMs = options.defaultBaseRetryDelayMs ?? 1000;
     this.defaultMaxRetryDelayMs = options.defaultMaxRetryDelayMs ?? 60_000;
@@ -263,7 +301,7 @@ export class BackgroundAgentOrchestrator {
     }
 
     const jobKind: BackgroundJobKind = input.jobKind ?? 'AGENT_TASK';
-    if (jobKind !== 'AGENT_TASK' && jobKind !== 'MEMORY_MAINTENANCE') {
+    if (jobKind !== 'AGENT_TASK' && jobKind !== 'MEMORY_MAINTENANCE' && jobKind !== 'MEMORY_REMEDIATION') {
       throw new ValidationError(`Unsupported background jobKind '${String(input.jobKind)}'.`);
     }
 
@@ -448,6 +486,34 @@ export class BackgroundAgentOrchestrator {
     return this.backgroundJobRepo.listExecutionsByJobId(jobId, limit, offset);
   }
 
+  public listLeases(caller: CallerContext, filter: ListWorkerLeasesFilter = {}): WorkerLease[] {
+    const verified = this.verifyCaller(caller, 'READ');
+    const all = this.backgroundJobRepo.leaseRepo.listLeases({
+      ...filter,
+      limit: Math.max(1, Math.min(200, filter.limit ?? 100)),
+      offset: filter.offset ?? 0
+    });
+
+    // Scope isolation: filter leases strictly to caller's authorized scope
+    return all.filter((lease) => {
+      if (lease.metadataJson) {
+        try {
+          const meta = JSON.parse(lease.metadataJson) as Record<string, unknown>;
+          if (meta.scopeType && meta.scopeId) {
+            return meta.scopeType === verified.scope.scopeType && meta.scopeId === verified.scope.scopeId;
+          }
+        } catch {
+          // fall through to job lookup
+        }
+      }
+      if (lease.resourceType === 'BACKGROUND_JOB') {
+        const job = this.backgroundJobRepo.getJobById(lease.resourceId);
+        return Boolean(job && job.scopeType === verified.scope.scopeType && job.scopeId === verified.scope.scopeId);
+      }
+      return verified.scope.scopeType === 'GLOBAL';
+    });
+  }
+
   public pauseJob(caller: CallerContext, jobId: string, reason: string = 'Paused by caller'): BackgroundJob {
     const verified = this.verifyCaller(caller, 'WRITE');
     const existing = this.getJob(caller, jobId);
@@ -579,7 +645,44 @@ export class BackgroundAgentOrchestrator {
 
   public async recoverInterruptedJobs(now: Date = new Date()): Promise<void> {
     const nowIso = now.toISOString();
-    const stuckJobs = this.backgroundJobRepo.listRunningJobs();
+
+    // 1. Reclaim only expired leases (never steal active leases held by live peer processes!)
+    const reclaimedFromExpiredLeases = this.backgroundJobRepo.reclaimExpiredJobLeases(nowIso);
+    for (const job of reclaimedFromExpiredLeases) {
+      if (job.status === 'RETRYING') {
+        this.appendAudit(
+          'WORKER_LEASE_EXPIRED',
+          'SYSTEM',
+          { jobId: job.id, attemptCount: job.attemptCount, outcome: 'RETRY_SCHEDULED' },
+          job.taskId ?? undefined
+        );
+        this.appendAudit(
+          'BACKGROUND_JOB_RECOVERED',
+          'SYSTEM',
+          { jobId: job.id, attemptCount: job.attemptCount, outcome: 'RETRY_SCHEDULED', nextAttemptAt: job.nextAttemptAt },
+          job.taskId ?? undefined
+        );
+      } else {
+        this.appendAudit(
+          'WORKER_LEASE_EXPIRED',
+          'SYSTEM',
+          { jobId: job.id, attemptCount: job.attemptCount, outcome: 'DEAD_LETTERED' },
+          job.taskId ?? undefined
+        );
+        this.appendAudit(
+          'BACKGROUND_JOB_DEAD_LETTERED',
+          'SYSTEM',
+          { jobId: job.id, attemptCount: job.attemptCount, failureCategory: 'CRASH_INTERRUPTED' },
+          job.taskId ?? undefined
+        );
+      }
+      this.emitJobUpdated(job);
+    }
+
+    // 2. Also recover any legacy/leaseless RUNNING rows lacking a lease token
+    const stuckJobs = this.backgroundJobRepo
+      .listRunningJobs()
+      .filter((job) => !job.leaseToken);
 
     for (const job of stuckJobs) {
       const runningExec = this.backgroundJobRepo.getLatestRunningExecution(job.id);
@@ -670,14 +773,17 @@ export class BackgroundAgentOrchestrator {
       this.emitJobUpdated(job);
     }
 
-    // 2. Claim up to maxConcurrentWorkers due jobs atomically
+    // 2. Claim up to maxConcurrentWorkers due jobs atomically with cross-process lease enforcement
     const claimedBatch: ClaimedBackgroundJob[] = [];
     for (let i = 0; i < this.maxConcurrentWorkers; i++) {
       if (this.isStopping) {
         break;
       }
-      const workerId = `worker-${i + 1}-${randomUUID().slice(0, 8)}`;
-      const claimed = this.backgroundJobRepo.tryClaimNextJob(workerId, nowIso);
+      const workerId = `${this.workerIdPrefix}-w${i + 1}-${randomUUID().slice(0, 8)}`;
+      const claimed = this.backgroundJobRepo.tryClaimNextJob(workerId, nowIso, {
+        leaseDurationMs: this.leaseDurationMs,
+        maxGlobalConcurrent: this.maxConcurrentWorkers
+      });
       if (!claimed) {
         break;
       }
@@ -701,9 +807,29 @@ export class BackgroundAgentOrchestrator {
   }
 
   private async executeClaimedJob(claimed: ClaimedBackgroundJob, now: Date): Promise<void> {
-    const { job, execution } = claimed;
-    const startIso = new Date().toISOString();
+    const { job, execution, lease } = claimed;
+    const leaseCreds: JobLeaseCredentials = {
+      workerId: lease.workerId,
+      leaseToken: lease.leaseToken,
+      fencingToken: lease.fencingToken
+    };
+    const claimedWallMs = Date.now();
+    const simNowIso = (): string =>
+      new Date(now.getTime() + Math.max(0, Date.now() - claimedWallMs)).toISOString();
+    const startIso = simNowIso();
 
+    this.appendAudit(
+      'WORKER_LEASE_ACQUIRED',
+      'SYSTEM',
+      {
+        jobId: job.id,
+        leaseId: lease.id,
+        workerId: lease.workerId,
+        fencingToken: lease.fencingToken,
+        expiresAt: lease.expiresAt
+      },
+      job.taskId ?? undefined
+    );
     this.appendAudit(
       'BACKGROUND_JOB_STARTED',
       'SYSTEM',
@@ -712,6 +838,7 @@ export class BackgroundAgentOrchestrator {
         executionId: execution.id,
         attemptNumber: execution.attemptNumber,
         workerId: execution.workerId,
+        fencingToken: lease.fencingToken,
         jobKind: job.jobKind
       },
       job.taskId ?? undefined
@@ -745,6 +872,8 @@ export class BackgroundAgentOrchestrator {
 
     const controller = new AbortController();
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    let renewHandle: ReturnType<typeof setInterval> | undefined;
+
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
       timeoutHandle = setTimeout(() => {
         const err = new JobTimeoutError(job.executionTimeoutMs);
@@ -754,10 +883,38 @@ export class BackgroundAgentOrchestrator {
       timeoutHandle.unref?.();
     });
 
+    const leaseLostPromise = new Promise<never>((_resolve, reject) => {
+      renewHandle = setInterval(() => {
+        if (controller.signal.aborted || this.isStopping) {
+          return;
+        }
+        try {
+          const renewed = this.backgroundJobRepo.renewJobLease(
+            job.id,
+            leaseCreds,
+            this.leaseDurationMs,
+            simNowIso()
+          );
+          if (!renewed.renewed) {
+            const lostErr = new LeaseLostError(
+              `Worker '${leaseCreds.workerId}' lost lease on job '${job.id}' (${renewed.reason ?? 'UNKNOWN'}).`
+            );
+            controller.abort(lostErr);
+            reject(lostErr);
+          }
+        } catch (renewErr) {
+          controller.abort(renewErr);
+          reject(renewErr);
+        }
+      }, this.leaseRenewIntervalMs);
+      renewHandle.unref?.();
+    });
+
     try {
       const result = await Promise.race([
-        this.runJobBody(job, execution, taskId, agentCaller, controller.signal, now),
-        timeoutPromise
+        this.runJobBody(job, execution, taskId, agentCaller, leaseCreds, controller.signal, now),
+        timeoutPromise,
+        leaseLostPromise
       ]);
 
       // Job body might transition into PAUSED if an internal task requested human approval
@@ -766,14 +923,26 @@ export class BackgroundAgentOrchestrator {
         return;
       }
 
-      const endIso = new Date().toISOString();
+      const endIso = simNowIso();
       const completed = this.backgroundJobRepo.completeJobSuccess(
         job.id,
         execution.id,
         result ? JSON.stringify(result) : null,
-        endIso
+        endIso,
+        leaseCreds
       );
 
+      this.appendAudit(
+        'WORKER_LEASE_RELEASED',
+        'SYSTEM',
+        {
+          jobId: completed.id,
+          workerId: leaseCreds.workerId,
+          fencingToken: leaseCreds.fencingToken,
+          outcome: 'COMPLETED'
+        },
+        taskId
+      );
       this.appendAudit(
         'BACKGROUND_JOB_COMPLETED',
         'SYSTEM',
@@ -787,77 +956,115 @@ export class BackgroundAgentOrchestrator {
       );
       this.emitJobUpdated(completed);
     } catch (err) {
-      const endDate = new Date();
-      const endIso = endDate.toISOString();
+      const endIso = simNowIso();
       const classified = categorizeBackgroundFailure(err);
+
+      // If this worker lost its lease or failed fencing, it MUST NOT commit retry/failure state over newer owners!
+      if (classified.category === 'LEASE_LOST') {
+        this.appendAudit(
+          'WORKER_LEASE_FENCING_REJECTED',
+          'SYSTEM',
+          {
+            jobId: job.id,
+            workerId: leaseCreds.workerId,
+            fencingToken: leaseCreds.fencingToken,
+            reason: classified.message
+          },
+          taskId
+        );
+        return;
+      }
 
       const currentJob = this.backgroundJobRepo.getJobById(job.id);
       if (!currentJob || currentJob.status === 'CANCELLED') {
         return;
       }
 
-      // Retry if failure is retryable and retry budget remains (attemptCount starts at 1, retry allowed while attemptCount <= maxRetries)
-      if (classified.retryable && job.attemptCount <= job.maxRetries) {
-        const delayMs = computeExponentialBackoffMs(
-          job.attemptCount,
-          job.baseRetryDelayMs,
-          job.maxRetryDelayMs
-        );
-        const nextAttemptAt = new Date(now.getTime() + delayMs).toISOString();
-        const retrying = this.backgroundJobRepo.scheduleJobRetry(job.id, execution.id, {
-          failureCategory: classified.category,
-          errorSummary: classified.message,
-          nextAttemptAt,
-          nowIso: endIso
-        });
-        this.appendAudit(
-          'BACKGROUND_JOB_RETRY_SCHEDULED',
-          'SYSTEM',
-          {
-            jobId: retrying.id,
-            executionId: execution.id,
-            attemptNumber: execution.attemptNumber,
+      try {
+        // Retry if failure is retryable and retry budget remains (attemptCount starts at 1, retry allowed while attemptCount <= maxRetries)
+        if (classified.retryable && job.attemptCount <= job.maxRetries) {
+          const delayMs = computeExponentialBackoffMs(
+            job.attemptCount,
+            job.baseRetryDelayMs,
+            job.maxRetryDelayMs
+          );
+          const nextAttemptAt = new Date(now.getTime() + delayMs).toISOString();
+          const retrying = this.backgroundJobRepo.scheduleJobRetry(job.id, execution.id, {
             failureCategory: classified.category,
-            delayMs,
-            nextAttemptAt
-          },
-          taskId
-        );
-        this.emitJobUpdated(retrying);
-      } else {
-        const failed = this.backgroundJobRepo.failJobPermanently(job.id, execution.id, {
-          failureCategory: classified.category,
-          errorSummary: classified.message,
-          deadLetter: true,
-          nowIso: endIso
-        });
-        this.appendAudit(
-          'BACKGROUND_JOB_FAILED',
-          'SYSTEM',
-          {
-            jobId: failed.id,
-            executionId: execution.id,
-            attemptNumber: execution.attemptNumber,
+            errorSummary: classified.message,
+            nextAttemptAt,
+            nowIso: endIso,
+            lease: leaseCreds
+          });
+          this.appendAudit(
+            'BACKGROUND_JOB_RETRY_SCHEDULED',
+            'SYSTEM',
+            {
+              jobId: retrying.id,
+              executionId: execution.id,
+              attemptNumber: execution.attemptNumber,
+              failureCategory: classified.category,
+              delayMs,
+              nextAttemptAt
+            },
+            taskId
+          );
+          this.emitJobUpdated(retrying);
+        } else {
+          const failed = this.backgroundJobRepo.failJobPermanently(job.id, execution.id, {
             failureCategory: classified.category,
-            deadLettered: true
-          },
-          taskId
-        );
-        this.appendAudit(
-          'BACKGROUND_JOB_DEAD_LETTERED',
-          'SYSTEM',
-          {
-            jobId: failed.id,
-            failureCategory: classified.category,
-            attemptCount: failed.attemptCount
-          },
-          taskId
-        );
-        this.emitJobUpdated(failed);
+            errorSummary: classified.message,
+            deadLetter: true,
+            nowIso: endIso,
+            lease: leaseCreds
+          });
+          this.appendAudit(
+            'BACKGROUND_JOB_FAILED',
+            'SYSTEM',
+            {
+              jobId: failed.id,
+              executionId: execution.id,
+              attemptNumber: execution.attemptNumber,
+              failureCategory: classified.category,
+              deadLettered: true
+            },
+            taskId
+          );
+          this.appendAudit(
+            'BACKGROUND_JOB_DEAD_LETTERED',
+            'SYSTEM',
+            {
+              jobId: failed.id,
+              failureCategory: classified.category,
+              attemptCount: failed.attemptCount
+            },
+            taskId
+          );
+          this.emitJobUpdated(failed);
+        }
+      } catch (commitErr) {
+        if (commitErr instanceof LeaseFencingError) {
+          this.appendAudit(
+            'WORKER_LEASE_FENCING_REJECTED',
+            'SYSTEM',
+            {
+              jobId: job.id,
+              workerId: leaseCreds.workerId,
+              fencingToken: leaseCreds.fencingToken,
+              reason: defaultSecretScrubber.scrub(commitErr.message)
+            },
+            taskId
+          );
+          return;
+        }
+        throw commitErr;
       }
     } finally {
       if (timeoutHandle) {
         clearTimeout(timeoutHandle);
+      }
+      if (renewHandle) {
+        clearInterval(renewHandle);
       }
     }
   }
@@ -867,6 +1074,7 @@ export class BackgroundAgentOrchestrator {
     execution: BackgroundJobExecution,
     taskId: string,
     agentCaller: CallerContext,
+    lease: JobLeaseCredentials,
     signal: AbortSignal,
     now: Date
   ): Promise<Record<string, unknown>> {
@@ -880,10 +1088,36 @@ export class BackgroundAgentOrchestrator {
         job,
         execution,
         agentCaller,
+        lease,
         signal,
         now
       });
       return (out ?? { ok: true }) as Record<string, unknown>;
+    }
+
+    if (job.jobKind === 'MEMORY_REMEDIATION') {
+      if (!this.remediationService) {
+        throw new ValidationError('MemoryRemediationService is not configured on BackgroundAgentOrchestrator.');
+      }
+      const proposalId =
+        job.remediationProposalId ??
+        (typeof payload.remediationProposalId === 'string' ? payload.remediationProposalId : undefined);
+      if (!proposalId) {
+        throw new ValidationError(`Background job '${job.id}' is missing remediationProposalId.`);
+      }
+      const completed = await this.remediationService.executeApprovedRemediation(proposalId, {
+        workerId: execution.workerId,
+        jobId: job.id,
+        agentCaller,
+        lease,
+        now
+      });
+      return {
+        proposalId: completed.id,
+        actionType: completed.actionType,
+        status: completed.status,
+        targetMemoryId: completed.targetMemoryId
+      };
     }
 
     if (job.jobKind === 'MEMORY_MAINTENANCE') {
@@ -917,7 +1151,8 @@ export class BackgroundAgentOrchestrator {
         'Linked agent task is awaiting human approval.',
         execution.id,
         'AWAITING_APPROVAL',
-        new Date().toISOString()
+        new Date().toISOString(),
+        lease
       );
       this.eventBus?.emit({
         type: 'approval.requested',
@@ -1008,7 +1243,12 @@ export class BackgroundAgentOrchestrator {
       | 'BACKGROUND_JOB_DEAD_LETTERED'
       | 'BACKGROUND_JOB_APPROVAL_REQUESTED'
       | 'BACKGROUND_JOB_APPROVAL_DECIDED'
-      | 'BACKGROUND_JOB_RECOVERED',
+      | 'BACKGROUND_JOB_RECOVERED'
+      | 'WORKER_LEASE_ACQUIRED'
+      | 'WORKER_LEASE_RENEWED'
+      | 'WORKER_LEASE_EXPIRED'
+      | 'WORKER_LEASE_RELEASED'
+      | 'WORKER_LEASE_FENCING_REJECTED',
     actor: 'USER' | 'SYSTEM' | 'POLICY_ENGINE',
     details: Record<string, unknown>,
     preferredTaskId?: string

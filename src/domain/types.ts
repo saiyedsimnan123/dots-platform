@@ -114,6 +114,19 @@ export type AuditEventType =
   | 'BACKGROUND_JOB_RECOVERED'
   | 'MEMORY_MAINTENANCE_EXECUTED'
   | 'MEMORY_MAINTENANCE_CONFLICT_DETECTED'
+  | 'WORKER_LEASE_ACQUIRED'
+  | 'WORKER_LEASE_RENEWED'
+  | 'WORKER_LEASE_EXPIRED'
+  | 'WORKER_LEASE_RELEASED'
+  | 'WORKER_LEASE_FENCING_REJECTED'
+  | 'MEMORY_REMEDIATION_DETECTED'
+  | 'MEMORY_REMEDIATION_PROPOSED'
+  | 'MEMORY_REMEDIATION_APPROVED'
+  | 'MEMORY_REMEDIATION_REJECTED'
+  | 'MEMORY_REMEDIATION_EXECUTED'
+  | 'MEMORY_REMEDIATION_FAILED'
+  | 'MEMORY_REMEDIATION_CANCELLED'
+  | 'MEMORY_REMEDIATION_EXPIRED'
   | 'CONVERSATION_CREATED'
   | 'CONVERSATION_UPDATED'
   | 'CONVERSATION_ARCHIVED'
@@ -922,7 +935,7 @@ export type ScheduleType = 'ONE_TIME' | 'INTERVAL' | 'CRON';
 export type ScheduleStatus = 'ACTIVE' | 'PAUSED' | 'COMPLETED' | 'CANCELLED';
 export type MissedRunPolicy = 'SKIP' | 'RUN_ONCE';
 export type OverlapPolicy = 'SKIP';
-export type BackgroundJobKind = 'AGENT_TASK' | 'MEMORY_MAINTENANCE';
+export type BackgroundJobKind = 'AGENT_TASK' | 'MEMORY_MAINTENANCE' | 'MEMORY_REMEDIATION';
 export type OccurrenceStatus =
   | 'CLAIMED'
   | 'TASK_CREATED'
@@ -1219,6 +1232,9 @@ export type BackgroundJobFailureCategory =
   | 'APPROVAL_REJECTED'
   | 'AUTHORIZATION'
   | 'VALIDATION'
+  | 'LEASE_LOST'
+  | 'STALE_TARGET'
+  | 'STALE_EVIDENCE'
   | 'PERMANENT';
 
 export type BackgroundJobCallerRole = 'ADMIN' | 'MEMBER' | 'VIEWER' | 'SYSTEM' | 'AGENT';
@@ -1275,6 +1291,11 @@ export interface BackgroundJob {
   readonly deadLettered: boolean;
   readonly deadLetteredAt: string | null;
   readonly workerId: string | null;
+  readonly leaseToken?: string | null;
+  readonly fencingToken?: number;
+  readonly leaseExpiresAt?: string | null;
+  readonly leaseRenewedAt?: string | null;
+  readonly remediationProposalId?: string | null;
   readonly payloadJson: string | null;
   readonly resultJson: string | null;
   readonly createdAt: string;
@@ -1372,6 +1393,207 @@ export interface ListMaintenanceReportsFilter {
   readonly scheduleId?: string;
   readonly limit?: number;
   readonly offset?: number;
+}
+
+/**
+ * Phase 5B - Distributed Worker Leases & Proactive Approval-Backed Memory Remediation
+ */
+
+export type WorkerLeaseResourceType =
+  | 'BACKGROUND_JOB'
+  | 'REMEDIATION'
+  | 'MAINTENANCE_SWEEP'
+  | 'CUSTOM';
+
+export type WorkerLeaseStatus = 'ACTIVE' | 'EXPIRED' | 'RELEASED';
+
+export interface WorkerLease {
+  readonly id: string;
+  readonly resourceType: WorkerLeaseResourceType;
+  readonly resourceId: string;
+  readonly workerId: string;
+  readonly leaseToken: string;
+  readonly fencingToken: number;
+  readonly status: WorkerLeaseStatus;
+  readonly leaseDurationMs: number;
+  readonly acquiredAt: string;
+  readonly renewedAt: string;
+  readonly expiresAt: string;
+  readonly releasedAt: string | null;
+  readonly metadataJson: string | null;
+}
+
+export interface ListWorkerLeasesFilter {
+  readonly resourceType?: WorkerLeaseResourceType;
+  readonly resourceId?: string;
+  readonly status?: WorkerLeaseStatus;
+  readonly workerId?: string;
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
+export type RemediationFindingType =
+  | 'STALE_MEMORY'
+  | 'CONFLICTING_CLAIMS'
+  | 'EVIDENCE_UNSUPPORTED'
+  | 'INVALIDATED_VERIFICATION'
+  | 'REPEATED_VERIFICATION_FAILURES'
+  | 'LOW_CONFIDENCE'
+  | 'REVERIFICATION_REQUIRED';
+
+export type RemediationActionType =
+  | 'REVERIFY_MEMORY'
+  | 'MARK_POTENTIALLY_STALE'
+  | 'PROPOSE_CORRECTION'
+  | 'PROPOSE_SUPERSEDE'
+  | 'PROPOSE_ARCHIVE'
+  | 'REQUEST_HUMAN_REVIEW';
+
+export type RemediationStatus =
+  | 'DETECTED'
+  | 'PROPOSED'
+  | 'AWAITING_APPROVAL'
+  | 'APPROVED'
+  | 'EXECUTING'
+  | 'RETRYING'
+  | 'COMPLETED'
+  | 'REJECTED'
+  | 'EXPIRED'
+  | 'CANCELLED'
+  | 'FAILED';
+
+export interface RemediationActionPayload {
+  readonly proposedContent?: string;
+  readonly proposedKey?: string;
+  readonly proposedCategory?: MemoryCategory;
+  readonly proposedTags?: readonly string[];
+  readonly proposedPriority?: number;
+  readonly correctionNote?: string;
+  readonly staleReason?: string;
+  readonly claimIds?: readonly string[];
+  readonly evidenceIds?: readonly string[];
+}
+
+export interface RemediationProposal {
+  readonly id: string;
+  readonly scopeType: MemoryScopeType;
+  readonly scopeId: string;
+  readonly findingType: RemediationFindingType;
+  readonly actionType: RemediationActionType;
+  readonly status: RemediationStatus;
+  readonly targetMemoryId: string;
+  readonly targetKey: string;
+  readonly targetStatusAtProposal: MemoryStatus;
+  readonly targetVersion: number;
+  readonly targetContentHash: string;
+  readonly claimId: string | null;
+  readonly evidenceId: string | null;
+  readonly reportId: string | null;
+  readonly scheduleId: string | null;
+  readonly backgroundJobId: string | null;
+  readonly dedupKey: string;
+  readonly reason: string;
+  readonly severity: 'INFO' | 'LOW' | 'MEDIUM' | 'HIGH';
+  readonly actionPayload: RemediationActionPayload;
+  readonly evidenceSnapshotJson: string;
+  readonly evidenceSnapshotHash: string;
+  readonly proposalDigest: string;
+  readonly requiresApproval: boolean;
+  readonly createdBy: string;
+  readonly ownerPrincipalId: string | null;
+  readonly attemptCount: number;
+  readonly maxRetries: number;
+  readonly nextRetryAt: string | null;
+  readonly lastError: string | null;
+  readonly failureCategory: string | null;
+  readonly resultJson: string | null;
+  readonly detectedAt: string;
+  readonly proposedAt: string | null;
+  readonly expiresAt: string;
+  readonly completedAt: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface RemediationApprovalRecord {
+  readonly id: string;
+  readonly proposalId: string;
+  readonly scopeType: MemoryScopeType;
+  readonly scopeId: string;
+  readonly decision: 'APPROVED' | 'REJECTED';
+  readonly decidedBy: string;
+  readonly decidedAt: string;
+  readonly expiresAt: string;
+  readonly boundProposalDigest: string;
+  readonly boundActionType: RemediationActionType;
+  readonly boundTargetMemoryId: string;
+  readonly boundTargetVersion: number;
+  readonly boundTargetContentHash: string;
+  readonly boundEvidenceSnapshotHash: string;
+  readonly approvalSignature: string;
+  readonly reason: string | null;
+  readonly consumedAt: string | null;
+  readonly consumedByJobId: string | null;
+}
+
+export interface RemediationHistoryEvent {
+  readonly id: string;
+  readonly proposalId: string;
+  readonly scopeType: MemoryScopeType;
+  readonly scopeId: string;
+  readonly fromStatus: RemediationStatus | null;
+  readonly toStatus: RemediationStatus;
+  readonly actor: string;
+  readonly reason: string | null;
+  readonly details: Record<string, unknown>;
+  readonly createdAt: string;
+}
+
+export interface CreateRemediationProposalInput {
+  readonly id?: string;
+  readonly targetMemoryId: string;
+  readonly findingType: RemediationFindingType;
+  readonly actionType: RemediationActionType;
+  readonly severity?: 'INFO' | 'LOW' | 'MEDIUM' | 'HIGH';
+  readonly reason: string;
+  readonly claimId?: string | null;
+  readonly evidenceId?: string | null;
+  readonly reportId?: string | null;
+  readonly scheduleId?: string | null;
+  readonly actionPayload?: RemediationActionPayload;
+  readonly dedupKey?: string;
+  readonly expiresInMs?: number;
+  readonly maxRetries?: number;
+}
+
+export interface ListRemediationsFilter {
+  readonly scopeType?: MemoryScopeType;
+  readonly scopeId?: string;
+  readonly status?: RemediationStatus;
+  readonly findingType?: RemediationFindingType;
+  readonly actionType?: RemediationActionType;
+  readonly targetMemoryId?: string;
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
+export interface ProactiveMonitorOptions {
+  readonly memoryIds?: readonly string[];
+  readonly staleAfterDays?: number;
+  readonly minConfidence?: number;
+  readonly minRepeatedFailures?: number;
+  readonly maxItems?: number;
+  readonly proposeRemediations?: boolean;
+  readonly includeStale?: boolean;
+  readonly now?: Date;
+}
+
+export interface ProactiveMonitorResult {
+  readonly scannedMemoriesCount: number;
+  readonly findingsCount: number;
+  readonly createdProposals: readonly RemediationProposal[];
+  readonly deduplicatedCount: number;
+  readonly report: MemoryMaintenanceReport;
 }
 
 

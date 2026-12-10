@@ -411,6 +411,42 @@ export class BackgroundJobConflictError extends DomainError {
   }
 }
 
+/**
+ * Thrown when a worker attempts to renew, commit, or release with a stale, expired, or mismatched lease / fencing token.
+ */
+export class LeaseFencingError extends DomainError {
+  public readonly resourceId?: string;
+
+  constructor(message: string, resourceId?: string, details: Record<string, unknown> = {}) {
+    super(message, 'LEASE_FENCING_ERROR', { ...(resourceId ? { resourceId } : {}), ...details });
+    this.resourceId = resourceId;
+  }
+}
+
+/**
+ * Thrown when a requested memory remediation proposal cannot be found.
+ */
+export class RemediationNotFoundError extends DomainError {
+  public readonly proposalId: string;
+
+  constructor(proposalId: string) {
+    super(`Memory remediation proposal '${proposalId}' was not found.`, 'REMEDIATION_NOT_FOUND', { proposalId });
+    this.proposalId = proposalId;
+  }
+}
+
+/**
+ * Thrown when a remediation transition, approval, or execution conflicts with lifecycle or target state.
+ */
+export class RemediationConflictError extends DomainError {
+  public readonly proposalId?: string;
+
+  constructor(message: string, proposalId?: string, details: Record<string, unknown> = {}) {
+    super(message, 'REMEDIATION_CONFLICT', { ...(proposalId ? { proposalId } : {}), ...details });
+    this.proposalId = proposalId;
+  }
+}
+
 
 
 

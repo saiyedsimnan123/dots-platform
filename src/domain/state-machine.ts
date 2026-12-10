@@ -7,7 +7,7 @@
  * host application code before committing to SQLite.
  */
 
-import type { BackgroundJobStatus, TaskStatus } from './types.ts';
+import type { BackgroundJobStatus, RemediationStatus, TaskStatus } from './types.ts';
 import { InvalidStateTransitionError } from './errors.ts';
 
 /**
@@ -116,5 +116,51 @@ export class BackgroundJobStateMachine {
 
   public static isTerminal(status: BackgroundJobStatus): boolean {
     return BACKGROUND_JOB_TERMINAL_STATES.has(status);
+  }
+}
+
+export const REMEDIATION_VALID_TRANSITIONS: Record<
+  RemediationStatus,
+  readonly RemediationStatus[]
+> = {
+  DETECTED: ['PROPOSED', 'CANCELLED', 'EXPIRED'],
+  PROPOSED: ['AWAITING_APPROVAL', 'CANCELLED', 'EXPIRED'],
+  AWAITING_APPROVAL: ['APPROVED', 'REJECTED', 'EXPIRED', 'CANCELLED'],
+  APPROVED: ['EXECUTING', 'CANCELLED', 'EXPIRED', 'FAILED'],
+  EXECUTING: ['COMPLETED', 'RETRYING', 'FAILED', 'CANCELLED'],
+  RETRYING: ['EXECUTING', 'FAILED', 'CANCELLED', 'EXPIRED'],
+  COMPLETED: [],
+  REJECTED: [],
+  EXPIRED: [],
+  CANCELLED: [],
+  FAILED: []
+};
+
+export const REMEDIATION_TERMINAL_STATES: ReadonlySet<RemediationStatus> = new Set([
+  'COMPLETED',
+  'REJECTED',
+  'EXPIRED',
+  'CANCELLED',
+  'FAILED'
+]);
+
+export class RemediationStateMachine {
+  public static canTransition(from: RemediationStatus, to: RemediationStatus): boolean {
+    const allowed = REMEDIATION_VALID_TRANSITIONS[from];
+    return Boolean(allowed && allowed.includes(to));
+  }
+
+  public static assertCanTransition(
+    from: RemediationStatus,
+    to: RemediationStatus,
+    proposalId?: string
+  ): void {
+    if (!this.canTransition(from, to)) {
+      throw new InvalidStateTransitionError(from, to, proposalId);
+    }
+  }
+
+  public static isTerminal(status: RemediationStatus): boolean {
+    return REMEDIATION_TERMINAL_STATES.has(status);
   }
 }

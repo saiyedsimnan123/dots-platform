@@ -18,16 +18,22 @@ import type {
   ConversationStatus,
   CreateBackgroundJobInput,
   CreateMemoryInput,
+  CreateRemediationProposalInput,
   CreateScheduleInput,
   ImportConflictStrategy,
   MemoryCategory,
   MemoryExportBundle,
   MemoryStatus,
   ProposalDecision,
+  RemediationActionType,
+  RemediationFindingType,
+  RemediationStatus,
   ScheduleStatus,
   ScopeIdentifier,
   TaskStatus,
   UpdateMemoryInput,
+  WorkerLeaseResourceType,
+  WorkerLeaseStatus,
   WritableMemoryStatus
 } from '../domain/types.ts';
 import {
@@ -39,9 +45,12 @@ import {
   ConversationNotFoundError,
   ConversationScopeViolationError,
   DomainError,
+  LeaseFencingError,
   MemoryConflictError,
   MemoryNotFoundError,
   MemoryScopeViolationError,
+  RemediationConflictError,
+  RemediationNotFoundError,
   ScheduleConflictError,
   ScheduleNotFoundError,
   SecurityViolationError,
@@ -882,6 +891,120 @@ export class DotsHttpServer {
       return;
     }
 
+    // --- Worker Leases & Memory Remediation (Phase 5B) ---
+    if (method === 'GET' && pathname === '/api/background/leases') {
+      const status = (url.searchParams.get('status')?.trim() || undefined) as WorkerLeaseStatus | undefined;
+      const resourceType = (url.searchParams.get('resourceType')?.trim() || undefined) as
+        | WorkerLeaseResourceType
+        | undefined;
+      const resourceId = url.searchParams.get('resourceId')?.trim() || undefined;
+      const workerId = url.searchParams.get('workerId')?.trim() || undefined;
+      const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
+      const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
+      const leases = this.runtime.listWorkerLeases(caller, {
+        status,
+        resourceType,
+        resourceId,
+        workerId,
+        limit,
+        offset
+      });
+      this.sendJson(res, 200, { leases });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/memory/remediations') {
+      const status = (url.searchParams.get('status')?.trim() || undefined) as RemediationStatus | undefined;
+      const findingType = (url.searchParams.get('findingType')?.trim() || undefined) as
+        | RemediationFindingType
+        | undefined;
+      const actionType = (url.searchParams.get('actionType')?.trim() || undefined) as
+        | RemediationActionType
+        | undefined;
+      const targetMemoryId = url.searchParams.get('targetMemoryId')?.trim() || undefined;
+      const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
+      const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
+      const remediations = this.runtime.listRemediations(caller, {
+        status,
+        findingType,
+        actionType,
+        targetMemoryId,
+        limit,
+        offset
+      });
+      this.sendJson(res, 200, { remediations });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/memory/remediations') {
+      const body = await this.readJsonObject(req);
+      const created = this.runtime.createRemediationProposal(
+        caller,
+        body as unknown as CreateRemediationProposalInput
+      );
+      this.sendJson(res, created.deduplicated ? 200 : 201, {
+        proposal: created.proposal,
+        deduplicated: created.deduplicated
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/memory/remediations/scan') {
+      const body = await this.readOptionalJsonObject(req);
+      const result = this.runtime.runProactiveMemoryMonitor(caller, {
+        ...(Array.isArray(body.memoryIds) ? { memoryIds: body.memoryIds as string[] } : {}),
+        ...(typeof body.staleAfterDays === 'number' ? { staleAfterDays: body.staleAfterDays } : {}),
+        ...(typeof body.minConfidence === 'number' ? { minConfidence: body.minConfidence } : {}),
+        ...(typeof body.minRepeatedFailures === 'number' ? { minRepeatedFailures: body.minRepeatedFailures } : {}),
+        ...(typeof body.maxItems === 'number' ? { maxItems: body.maxItems } : {}),
+        ...(typeof body.proposeRemediations === 'boolean' ? { proposeRemediations: body.proposeRemediations } : {}),
+        ...(typeof body.includeStale === 'boolean' ? { includeStale: body.includeStale } : {})
+      });
+      this.sendJson(res, 200, result);
+      return;
+    }
+
+    match = /^\/api\/memory\/remediations\/([^/]+)$/.exec(pathname);
+    if (match && method === 'GET') {
+      const proposalId = decodePathParam(match[1]!);
+      const details = this.runtime.getRemediationProposal(caller, proposalId);
+      this.sendJson(res, 200, details);
+      return;
+    }
+
+    match = /^\/api\/memory\/remediations\/([^/]+)\/history$/.exec(pathname);
+    if (match && method === 'GET') {
+      const proposalId = decodePathParam(match[1]!);
+      const history = this.runtime.listRemediationHistory(caller, proposalId);
+      this.sendJson(res, 200, { history });
+      return;
+    }
+
+    match = /^\/api\/memory\/remediations\/([^/]+)\/approve$/.exec(pathname);
+    if (match && method === 'POST') {
+      const body = await this.readJsonObject(req);
+      const proposalId = decodePathParam(match[1]!);
+      const decision = body.decision as 'APPROVED' | 'REJECTED';
+      const reason = typeof body.reason === 'string' ? body.reason : undefined;
+      const enqueueExecution = body.enqueueExecution === undefined ? true : Boolean(body.enqueueExecution);
+      const result = this.runtime.approveRemediationProposal(caller, principal, proposalId, decision, {
+        reason,
+        enqueueExecution
+      });
+      this.sendJson(res, 200, result);
+      return;
+    }
+
+    match = /^\/api\/memory\/remediations\/([^/]+)\/cancel$/.exec(pathname);
+    if (match && method === 'POST') {
+      const body = await this.readOptionalJsonObject(req);
+      const proposalId = decodePathParam(match[1]!);
+      const reason = typeof body.reason === 'string' ? body.reason : undefined;
+      const proposal = this.runtime.cancelRemediationProposal(caller, proposalId, reason);
+      this.sendJson(res, 200, { proposal });
+      return;
+    }
+
     // --- Conversations ---
     if (method === 'POST' && pathname === '/api/conversations') {
       const body = await this.readOptionalJsonObject(req);
@@ -1133,6 +1256,7 @@ export class DotsHttpServer {
       err instanceof MemoryNotFoundError ||
       err instanceof ScheduleNotFoundError ||
       err instanceof BackgroundJobNotFoundError ||
+      err instanceof RemediationNotFoundError ||
       err instanceof ConversationNotFoundError ||
       err instanceof AgentNotFoundError
     ) {
@@ -1149,7 +1273,9 @@ export class DotsHttpServer {
       err instanceof ConcurrencyConflictError ||
       err instanceof MemoryConflictError ||
       err instanceof ScheduleConflictError ||
-      err instanceof BackgroundJobConflictError
+      err instanceof BackgroundJobConflictError ||
+      err instanceof RemediationConflictError ||
+      err instanceof LeaseFencingError
     ) {
       this.sendJson(res, 409, {
         error: {

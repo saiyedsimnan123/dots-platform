@@ -28,9 +28,14 @@ import type {
   MemoryStatus,
   MissedRunPolicy,
   ProposalDecision,
+  RemediationActionType,
+  RemediationFindingType,
+  RemediationStatus,
   ScheduleStatus,
   ScopeIdentifier,
-  TaskStatus
+  TaskStatus,
+  WorkerLeaseResourceType,
+  WorkerLeaseStatus
 } from '../domain/types.ts';
 import { ValidationError } from '../domain/errors.ts';
 import { defaultSecretScrubber } from '../model/secret-scrubber.ts';
@@ -66,7 +71,9 @@ const BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
   'hard',
   'require-approval',
   'paused',
-  'dead-lettered'
+  'dead-lettered',
+  'propose',
+  'no-enqueue'
 ]);
 
 function parseArgv(argv: readonly string[]): ParsedArgs {
@@ -246,6 +253,13 @@ function renderHelp(): string {
     '  background approve <id> [--reject]',
     '  background reports [--job-id <id>] [--schedule-id <id>] [--limit <n>] [--offset <n>]',
     '  background report <id>',
+    '  background leases [--status <ACTIVE|EXPIRED|RELEASED>] [--resource-type <type>] [--resource-id <id>] [--worker-id <id>] [--limit <n>] [--offset <n>]',
+    '  remediation list [--status <status>] [--finding-type <type>] [--action-type <action>] [--memory-id <id>] [--limit <n>] [--offset <n>]',
+    '  remediation get <id>',
+    '  remediation history <id>',
+    '  remediation scan [--stale-days <n>] [--propose]',
+    '  remediation approve <id> [--reject] [--reason <text>] [--no-enqueue]',
+    '  remediation cancel <id> [--reason <text>]',
     '  conversation create [--title <title>] [--agent <agentId>]',
     '  conversation list [--status <ACTIVE|ARCHIVED>] [--agent <agentId>] [--limit <n>]',
     '  conversation get <id> [--limit <n>]',
@@ -874,7 +888,73 @@ async function executeLocalCommand(
       const id = requireArg(positionals[2], 'reportId');
       return { report: runtime.getMaintenanceReport(caller, id) };
     }
+    if (sub === 'leases') {
+      const status = getStringFlag(flags, 'status') as WorkerLeaseStatus | undefined;
+      const resourceType = getStringFlag(flags, 'resource-type') as WorkerLeaseResourceType | undefined;
+      const resourceId = getStringFlag(flags, 'resource-id');
+      const workerId = getStringFlag(flags, 'worker-id');
+      const limit = getIntFlag(flags, 'limit');
+      const offset = getIntFlag(flags, 'offset');
+      return {
+        leases: runtime.listWorkerLeases(caller, { status, resourceType, resourceId, workerId, limit, offset })
+      };
+    }
     throw new ValidationError(`Unknown background subcommand '${sub}'.`);
+  }
+
+  if (cmd === 'remediation') {
+    const sub = requireArg(positionals[1], 'remediation subcommand');
+    if (sub === 'list') {
+      const status = getStringFlag(flags, 'status') as RemediationStatus | undefined;
+      const findingType = getStringFlag(flags, 'finding-type') as RemediationFindingType | undefined;
+      const actionType = getStringFlag(flags, 'action-type') as RemediationActionType | undefined;
+      const targetMemoryId = getStringFlag(flags, 'memory-id');
+      const limit = getIntFlag(flags, 'limit');
+      const offset = getIntFlag(flags, 'offset');
+      return {
+        remediations: runtime.listRemediations(caller, {
+          status,
+          findingType,
+          actionType,
+          targetMemoryId,
+          limit,
+          offset
+        })
+      };
+    }
+    if (sub === 'get') {
+      const id = requireArg(positionals[2], 'proposalId');
+      return runtime.getRemediationProposal(caller, id);
+    }
+    if (sub === 'history') {
+      const id = requireArg(positionals[2], 'proposalId');
+      return { history: runtime.listRemediationHistory(caller, id) };
+    }
+    if (sub === 'scan') {
+      const staleAfterDays = getIntFlag(flags, 'stale-days');
+      const proposeRemediations = flags.has('propose') ? true : true;
+      return runtime.runProactiveMemoryMonitor(caller, {
+        ...(staleAfterDays !== undefined ? { staleAfterDays } : {}),
+        proposeRemediations
+      });
+    }
+    if (sub === 'approve') {
+      const id = requireArg(positionals[2], 'proposalId');
+      const decision: 'APPROVED' | 'REJECTED' = getBoolFlag(flags, 'reject') ? 'REJECTED' : 'APPROVED';
+      const reason = getStringFlag(flags, 'reason');
+      const enqueueExecution = !getBoolFlag(flags, 'no-enqueue');
+      const principalId = caller.principalId ?? caller.actor;
+      return runtime.approveRemediationProposal(caller, principalId, id, decision, {
+        reason,
+        enqueueExecution
+      });
+    }
+    if (sub === 'cancel') {
+      const id = requireArg(positionals[2], 'proposalId');
+      const reason = getStringFlag(flags, 'reason');
+      return { proposal: runtime.cancelRemediationProposal(caller, id, reason) };
+    }
+    throw new ValidationError(`Unknown remediation subcommand '${sub}'.`);
   }
 
   if (cmd === 'conversation') {
@@ -1410,7 +1490,99 @@ async function executeRemoteCommand(
         scopeSpec
       );
     }
+    if (sub === 'leases') {
+      const qs = new URLSearchParams();
+      const status = getStringFlag(flags, 'status');
+      const resourceType = getStringFlag(flags, 'resource-type');
+      const resourceId = getStringFlag(flags, 'resource-id');
+      const workerId = getStringFlag(flags, 'worker-id');
+      const limit = getIntFlag(flags, 'limit');
+      const offset = getIntFlag(flags, 'offset');
+      if (status) qs.set('status', status);
+      if (resourceType) qs.set('resourceType', resourceType);
+      if (resourceId) qs.set('resourceId', resourceId);
+      if (workerId) qs.set('workerId', workerId);
+      if (limit !== undefined) qs.set('limit', String(limit));
+      if (offset !== undefined) qs.set('offset', String(offset));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return await callHttpApi(serverUrl, 'GET', `/api/background/leases${suffix}`, token, scopeSpec);
+    }
     throw new ValidationError(`Unknown background subcommand '${sub}'.`);
+  }
+
+  if (cmd === 'remediation') {
+    const sub = requireArg(positionals[1], 'remediation subcommand');
+    if (sub === 'list') {
+      const qs = new URLSearchParams();
+      const status = getStringFlag(flags, 'status');
+      const findingType = getStringFlag(flags, 'finding-type');
+      const actionType = getStringFlag(flags, 'action-type');
+      const memoryId = getStringFlag(flags, 'memory-id');
+      const limit = getIntFlag(flags, 'limit');
+      const offset = getIntFlag(flags, 'offset');
+      if (status) qs.set('status', status);
+      if (findingType) qs.set('findingType', findingType);
+      if (actionType) qs.set('actionType', actionType);
+      if (memoryId) qs.set('targetMemoryId', memoryId);
+      if (limit !== undefined) qs.set('limit', String(limit));
+      if (offset !== undefined) qs.set('offset', String(offset));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return await callHttpApi(serverUrl, 'GET', `/api/memory/remediations${suffix}`, token, scopeSpec);
+    }
+    if (sub === 'get') {
+      const id = requireArg(positionals[2], 'proposalId');
+      return await callHttpApi(
+        serverUrl,
+        'GET',
+        `/api/memory/remediations/${encodeURIComponent(id)}`,
+        token,
+        scopeSpec
+      );
+    }
+    if (sub === 'history') {
+      const id = requireArg(positionals[2], 'proposalId');
+      return await callHttpApi(
+        serverUrl,
+        'GET',
+        `/api/memory/remediations/${encodeURIComponent(id)}/history`,
+        token,
+        scopeSpec
+      );
+    }
+    if (sub === 'scan') {
+      const staleAfterDays = getIntFlag(flags, 'stale-days');
+      return await callHttpApi(serverUrl, 'POST', '/api/memory/remediations/scan', token, scopeSpec, {
+        ...(staleAfterDays !== undefined ? { staleAfterDays } : {}),
+        proposeRemediations: true
+      });
+    }
+    if (sub === 'approve') {
+      const id = requireArg(positionals[2], 'proposalId');
+      const decision = getBoolFlag(flags, 'reject') ? 'REJECTED' : 'APPROVED';
+      const reason = getStringFlag(flags, 'reason');
+      const enqueueExecution = !getBoolFlag(flags, 'no-enqueue');
+      return await callHttpApi(
+        serverUrl,
+        'POST',
+        `/api/memory/remediations/${encodeURIComponent(id)}/approve`,
+        token,
+        scopeSpec,
+        { decision, ...(reason ? { reason } : {}), enqueueExecution }
+      );
+    }
+    if (sub === 'cancel') {
+      const id = requireArg(positionals[2], 'proposalId');
+      const reason = getStringFlag(flags, 'reason');
+      return await callHttpApi(
+        serverUrl,
+        'POST',
+        `/api/memory/remediations/${encodeURIComponent(id)}/cancel`,
+        token,
+        scopeSpec,
+        reason ? { reason } : {}
+      );
+    }
+    throw new ValidationError(`Unknown remediation subcommand '${sub}'.`);
   }
 
   if (cmd === 'conversation') {
