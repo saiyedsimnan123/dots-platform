@@ -3011,3 +3011,325 @@ test('27. SQL conflictType filters match final JS classification for explicit+ve
   assert.equal(sumMix.contradictingEvidence.map((e) => e.evidenceId).join(','), eMixExp.id);
   assert.equal(sumMix.incomparableEvidence.length, 2);
 });
+
+// ============================================================================
+// 28. Regression (MEDIUM-01): Multi-assumptionsHash same-evidence tie parity (M1, M2, M9)
+// ============================================================================
+test('28. Multi-assumptionsHash same-evidence ties preserve OPPOSING_VERIFICATIONS, VERIFIED_CONTRADICTION, supportingEvidence, and 5-filter parity', async () => {
+  const env = setupConflictTestEnv();
+
+  const assertFiveFilterParity = (claimId: string, expectedType: ClaimConflictSummary['conflictType']) => {
+    const unfiltered = env.memoryService.listClaimConflicts(env.adminAlpha, { claimId });
+    assert.equal(unfiltered.total, 1, `Expected unfiltered total=1 for ${claimId}`);
+    assert.equal(unfiltered.conflicts.length, 1, `Expected unfiltered conflicts.length=1 for ${claimId}`);
+    const summary = unfiltered.conflicts[0]!;
+    assert.equal(summary.conflictType, expectedType);
+
+    for (const filterType of [
+      'EXPLICIT_CONTRADICTION',
+      'VERIFIED_CONTRADICTION',
+      'OPPOSING_VERIFICATIONS',
+      'VERIFIER_DISAGREEMENT',
+      'INCOMPARABLE_CONDITIONS'
+    ] as const) {
+      const filtered = env.memoryService.listClaimConflicts(env.adminAlpha, {
+        claimId,
+        conflictType: filterType
+      });
+      if (filterType === expectedType) {
+        assert.equal(filtered.total, 1, `Expected total=1 for ${filterType}`);
+        assert.equal(filtered.conflicts.length, 1, `Expected conflicts.length=1 for ${filterType}`);
+        assert.equal(filtered.conflicts[0]!.conflictType, filterType);
+      } else {
+        assert.equal(filtered.total, 0, `Expected total=0 for ${filterType} (actual=${expectedType})`);
+        assert.deepEqual(filtered.conflicts, []);
+      }
+    }
+
+    const bucketIds = [
+      ...summary.supportingEvidence.map((e) => e.evidenceId),
+      ...summary.contradictingEvidence.map((e) => e.evidenceId),
+      ...summary.limitationEvidence.map((e) => e.evidenceId),
+      ...summary.disputedEvidence.map((e) => e.evidenceId),
+      ...summary.incomparableEvidence.map((e) => e.evidenceId)
+    ];
+    assert.equal(new Set(bucketIds).size, bucketIds.length, 'Evidence buckets must remain mutually exclusive');
+    return summary;
+  };
+
+  const addDirectVerif = (
+    claimId: string,
+    evidenceId: string,
+    proposedRelationship: 'SUPPORTS' | 'CONTRADICTS' | 'LIMITATION' | 'AMBIGUOUS' | 'INSUFFICIENT',
+    verificationOutcome: 'PROPOSED' | 'AMBIGUOUS' | 'INSUFFICIENT',
+    verifierId: string,
+    assumptions: readonly string[]
+  ) =>
+    env.memoryRepo.addClaimVerification({
+      claimId,
+      evidenceId,
+      scopeType: env.scopeAlpha.scopeType,
+      scopeId: env.scopeAlpha.scopeId,
+      proposedRelationship,
+      verificationOutcome,
+      verifierId,
+      verifierVersion: '1.0',
+      promptPolicyVersion: 'v1',
+      promptPolicyHash: `policy-${verifierId}`,
+      assumptions,
+      confidence: 0.9,
+      explanation: `${verifierId}: ${proposedRelationship} under ${assumptions.join(',')}`,
+      reviewRecommended: false,
+      status: 'CURRENT'
+    });
+
+  // M1: Contradicting evidence E1 has CONTRADICTS[CondA] + (SUPPORTS/CONTRADICTS tie on CondB); E2 has SUPPORTS[CondA]
+  const m1Mem = env.memoryService.createMemory(env.agentAlpha, {
+    key: 'med01.case.m1',
+    content: 'Batch retry queue finishes within 2 seconds.',
+    category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    status: 'PENDING_APPROVAL',
+    claims: [{ originalText: 'Batch retry queue finishes within 2 seconds.' }],
+    evidence: [
+      { sourceType: 'TOOL_EXECUTION', snippet: 'Run 1 trace on shard config A/B.', relationship: 'SUPPORTS', targetClaimIndices: [0] },
+      { sourceType: 'DOCUMENTATION', snippet: 'Config A benchmark confirms 1.2s.', relationship: 'SUPPORTS', targetClaimIndices: [0] }
+    ]
+  });
+  const m1Claim = env.memoryService.getClaimsByMemoryId(env.adminAlpha, m1Mem.id)[0]!;
+  const m1Evs = env.memoryService.getEvidenceByMemoryId(env.adminAlpha, m1Mem.id);
+  const m1E1 = m1Evs.find((e) => e.snippet?.includes('Run 1 trace'))!;
+  const m1E2 = m1Evs.find((e) => e.snippet?.includes('Config A benchmark'))!;
+
+  addDirectVerif(m1Claim.id, m1E1.id, 'CONTRADICTS', 'PROPOSED', 'v-m1-1', ['CondA']);
+  addDirectVerif(m1Claim.id, m1E1.id, 'SUPPORTS', 'PROPOSED', 'v-m1-2', ['CondB']);
+  addDirectVerif(m1Claim.id, m1E1.id, 'CONTRADICTS', 'PROPOSED', 'v-m1-3', ['CondB']);
+  addDirectVerif(m1Claim.id, m1E2.id, 'SUPPORTS', 'PROPOSED', 'v-m1-4', ['CondA']);
+
+  const m1Summary = assertFiveFilterParity(m1Claim.id, 'OPPOSING_VERIFICATIONS');
+  assert.equal(m1Summary.contradictingEvidence.map((e) => e.evidenceId).join(','), m1E1.id);
+  assert.equal(m1Summary.supportingEvidence.map((e) => e.evidenceId).join(','), m1E2.id);
+  assert.deepEqual(m1Summary.disputedEvidence, []);
+  assert.equal(m1Summary.contradictingEvidence[0]!.hasVerifierDisagreement, true);
+  assert.equal(m1Summary.verifierDisagreements.length, 1);
+  assert.equal(m1Summary.verifierDisagreements[0]!.evidenceId, m1E1.id);
+
+  // M2: Single evidence E1 has CONTRADICTS[CondA] + (SUPPORTS/CONTRADICTS tie on CondB)
+  const m2Mem = env.memoryService.createMemory(env.agentAlpha, {
+    key: 'med01.case.m2',
+    content: 'Checkpoint compression drops CPU below 15%.',
+    category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    status: 'PENDING_APPROVAL',
+    claims: [{ originalText: 'Checkpoint compression drops CPU below 15%.' }],
+    evidence: [
+      { sourceType: 'TOOL_EXECUTION', snippet: 'Profiler report across CondA and CondB.', relationship: 'SUPPORTS', targetClaimIndices: [0] }
+    ]
+  });
+  const m2Claim = env.memoryService.getClaimsByMemoryId(env.adminAlpha, m2Mem.id)[0]!;
+  const m2E1 = env.memoryService.getEvidenceByMemoryId(env.adminAlpha, m2Mem.id)[0]!;
+
+  addDirectVerif(m2Claim.id, m2E1.id, 'CONTRADICTS', 'PROPOSED', 'v-m2-1', ['CondA']);
+  addDirectVerif(m2Claim.id, m2E1.id, 'SUPPORTS', 'PROPOSED', 'v-m2-2', ['CondB']);
+  addDirectVerif(m2Claim.id, m2E1.id, 'CONTRADICTS', 'PROPOSED', 'v-m2-3', ['CondB']);
+
+  const m2Summary = assertFiveFilterParity(m2Claim.id, 'VERIFIED_CONTRADICTION');
+  assert.equal(m2Summary.contradictingEvidence.map((e) => e.evidenceId).join(','), m2E1.id);
+  assert.deepEqual(m2Summary.supportingEvidence, []);
+  assert.deepEqual(m2Summary.disputedEvidence, []);
+  assert.equal(m2Summary.contradictingEvidence[0]!.hasVerifierDisagreement, true);
+  assert.equal(m2Summary.verifierDisagreements.length, 1);
+
+  // M9: Supporting evidence E1 has SUPPORTS[CondA] + (SUPPORTS/CONTRADICTS tie on CondB); E2 has CONTRADICTS[CondA]
+  const m9Mem = env.memoryService.createMemory(env.agentAlpha, {
+    key: 'med01.case.m9',
+    content: 'Write quorum always returns in under 20ms.',
+    category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    status: 'PENDING_APPROVAL',
+    claims: [{ originalText: 'Write quorum always returns in under 20ms.' }],
+    evidence: [
+      { sourceType: 'TOOL_EXECUTION', snippet: 'Telemetry run supporting CondA and tied on CondB.', relationship: 'SUPPORTS', targetClaimIndices: [0] },
+      { sourceType: 'DOCUMENTATION', snippet: 'Load test report contradicts under CondA.', relationship: 'SUPPORTS', targetClaimIndices: [0] }
+    ]
+  });
+  const m9Claim = env.memoryService.getClaimsByMemoryId(env.adminAlpha, m9Mem.id)[0]!;
+  const m9Evs = env.memoryService.getEvidenceByMemoryId(env.adminAlpha, m9Mem.id);
+  const m9E1 = m9Evs.find((e) => e.snippet?.includes('supporting CondA'))!;
+  const m9E2 = m9Evs.find((e) => e.snippet?.includes('Load test report'))!;
+
+  addDirectVerif(m9Claim.id, m9E1.id, 'SUPPORTS', 'PROPOSED', 'v-m9-1', ['CondA']);
+  addDirectVerif(m9Claim.id, m9E1.id, 'SUPPORTS', 'PROPOSED', 'v-m9-2', ['CondB']);
+  addDirectVerif(m9Claim.id, m9E1.id, 'CONTRADICTS', 'PROPOSED', 'v-m9-3', ['CondB']);
+  addDirectVerif(m9Claim.id, m9E2.id, 'CONTRADICTS', 'PROPOSED', 'v-m9-4', ['CondA']);
+
+  const m9Summary = assertFiveFilterParity(m9Claim.id, 'OPPOSING_VERIFICATIONS');
+  assert.equal(m9Summary.supportingEvidence.map((e) => e.evidenceId).join(','), m9E1.id);
+  assert.equal(m9Summary.contradictingEvidence.map((e) => e.evidenceId).join(','), m9E2.id);
+  assert.deepEqual(m9Summary.disputedEvidence, []);
+  assert.equal(m9Summary.supportingEvidence[0]!.hasVerifierDisagreement, true);
+  assert.equal(m9Summary.verifierDisagreements.length, 1);
+});
+
+// ============================================================================
+// 29. Regression (LOW-01): SUPPORTS + AMBIGUOUS verifier disagreements consistency
+// ============================================================================
+test('29. SUPPORTS + AMBIGUOUS verifier disagreements classify consistently into VERIFIER_DISAGREEMENT and disputedEvidence', async () => {
+  const env = setupConflictTestEnv();
+
+  const assertFiveFilterParity = (claimId: string, expectedType: ClaimConflictSummary['conflictType']) => {
+    const unfiltered = env.memoryService.listClaimConflicts(env.adminAlpha, { claimId });
+    assert.equal(unfiltered.total, 1);
+    assert.equal(unfiltered.conflicts.length, 1);
+    const summary = unfiltered.conflicts[0]!;
+    assert.equal(summary.conflictType, expectedType);
+
+    for (const filterType of [
+      'EXPLICIT_CONTRADICTION',
+      'VERIFIED_CONTRADICTION',
+      'OPPOSING_VERIFICATIONS',
+      'VERIFIER_DISAGREEMENT',
+      'INCOMPARABLE_CONDITIONS'
+    ] as const) {
+      const filtered = env.memoryService.listClaimConflicts(env.adminAlpha, {
+        claimId,
+        conflictType: filterType
+      });
+      if (filterType === expectedType) {
+        assert.equal(filtered.total, 1);
+        assert.equal(filtered.conflicts.length, 1);
+        assert.equal(filtered.conflicts[0]!.conflictType, filterType);
+      } else {
+        assert.equal(filtered.total, 0);
+        assert.deepEqual(filtered.conflicts, []);
+      }
+    }
+    return summary;
+  };
+
+  const addDirectVerif = (
+    claimId: string,
+    evidenceId: string,
+    proposedRelationship: 'SUPPORTS' | 'CONTRADICTS' | 'LIMITATION' | 'AMBIGUOUS' | 'INSUFFICIENT',
+    verificationOutcome: 'PROPOSED' | 'AMBIGUOUS' | 'INSUFFICIENT',
+    verifierId: string,
+    assumptions: readonly string[]
+  ) =>
+    env.memoryRepo.addClaimVerification({
+      claimId,
+      evidenceId,
+      scopeType: env.scopeAlpha.scopeType,
+      scopeId: env.scopeAlpha.scopeId,
+      proposedRelationship,
+      verificationOutcome,
+      verifierId,
+      verifierVersion: '1.0',
+      promptPolicyVersion: 'v1',
+      promptPolicyHash: `policy-${verifierId}`,
+      assumptions,
+      confidence: 0.7,
+      explanation: `${verifierId}: ${proposedRelationship}/${verificationOutcome}`,
+      reviewRecommended: verificationOutcome !== 'PROPOSED',
+      status: 'CURRENT'
+    });
+
+  // L1: Standalone SUPPORTS + AMBIGUOUS disagreement -> VERIFIER_DISAGREEMENT in disputedEvidence (not silently dropped)
+  const l1Mem = env.memoryService.createMemory(env.agentAlpha, {
+    key: 'low01.case.l1',
+    content: 'Zero-downtime rolling upgrades drain SSE connections.',
+    category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    status: 'PENDING_APPROVAL',
+    claims: [{ originalText: 'Zero-downtime rolling upgrades drain SSE connections.' }],
+    evidence: [
+      { sourceType: 'DOCUMENTATION', snippet: 'Graceful shutdown waits up to 30s before closing.', relationship: 'SUPPORTS', targetClaimIndices: [0] }
+    ]
+  });
+  const l1Claim = env.memoryService.getClaimsByMemoryId(env.adminAlpha, l1Mem.id)[0]!;
+  const l1E1 = env.memoryService.getEvidenceByMemoryId(env.adminAlpha, l1Mem.id)[0]!;
+
+  addDirectVerif(l1Claim.id, l1E1.id, 'SUPPORTS', 'PROPOSED', 'v-l1-a', ['Env1']);
+  addDirectVerif(l1Claim.id, l1E1.id, 'AMBIGUOUS', 'AMBIGUOUS', 'v-l1-b', ['Env1']);
+
+  const l1Summary = assertFiveFilterParity(l1Claim.id, 'VERIFIER_DISAGREEMENT');
+  assert.equal(l1Summary.disputedEvidence.map((e) => e.evidenceId).join(','), l1E1.id);
+  assert.deepEqual(l1Summary.limitationEvidence, []);
+  assert.deepEqual(l1Summary.supportingEvidence, []);
+  assert.equal(l1Summary.disputedEvidence[0]!.hasVerifierDisagreement, true);
+  assert.equal(l1Summary.verifierDisagreements.length, 1);
+
+  // Two agreeing AMBIGUOUS verifiers do NOT produce a VERIFIER_DISAGREEMENT conflict
+  const lAgreeMem = env.memoryService.createMemory(env.agentAlpha, {
+    key: 'low01.case.agree.ambig',
+    content: 'Worker idle timeout uses OS keepalive defaults.',
+    category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    status: 'PENDING_APPROVAL',
+    claims: [{ originalText: 'Worker idle timeout uses OS keepalive defaults.' }],
+    evidence: [
+      { sourceType: 'WEB_RESEARCH', snippet: 'Logs omit socket keepalive options.', relationship: 'SUPPORTS', targetClaimIndices: [0] }
+    ]
+  });
+  const lAgreeClaim = env.memoryService.getClaimsByMemoryId(env.adminAlpha, lAgreeMem.id)[0]!;
+  const lAgreeE1 = env.memoryService.getEvidenceByMemoryId(env.adminAlpha, lAgreeMem.id)[0]!;
+  addDirectVerif(lAgreeClaim.id, lAgreeE1.id, 'AMBIGUOUS', 'AMBIGUOUS', 'v-agree-1', ['Env1']);
+  addDirectVerif(lAgreeClaim.id, lAgreeE1.id, 'AMBIGUOUS', 'AMBIGUOUS', 'v-agree-2', ['Env1']);
+  assert.equal(env.memoryService.listClaimConflicts(env.adminAlpha, { claimId: lAgreeClaim.id }).total, 0);
+
+  // L2: Co-occurring SUPPORTS+AMBIGUOUS on E1 alongside explicit CONTRADICTS on E2 -> EXPLICIT_CONTRADICTION with E1 in disputedEvidence (not limitationEvidence)
+  const l2Mem = env.memoryService.createMemory(env.agentAlpha, {
+    key: 'low01.case.l2',
+    content: 'Rate limiter resets cleanly every minute.',
+    category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    status: 'PENDING_APPROVAL',
+    claims: [{ originalText: 'Rate limiter resets cleanly every minute.' }],
+    evidence: [
+      { sourceType: 'DOCUMENTATION', snippet: 'Token bucket docs mention 60s window.', relationship: 'SUPPORTS', targetClaimIndices: [0] },
+      { sourceType: 'TOOL_EXECUTION', snippet: 'Burst counter stayed blocked for 90s.', relationship: 'CONTRADICTS', targetClaimIndices: [0] }
+    ]
+  });
+  const l2Claim = env.memoryService.getClaimsByMemoryId(env.adminAlpha, l2Mem.id)[0]!;
+  const l2Evs = env.memoryService.getEvidenceByMemoryId(env.adminAlpha, l2Mem.id);
+  const l2Sup = l2Evs.find((e) => e.relationship === 'SUPPORTS')!;
+  const l2Con = l2Evs.find((e) => e.relationship === 'CONTRADICTS')!;
+  addDirectVerif(l2Claim.id, l2Sup.id, 'SUPPORTS', 'PROPOSED', 'v-l2-a', ['Env1']);
+  addDirectVerif(l2Claim.id, l2Sup.id, 'AMBIGUOUS', 'AMBIGUOUS', 'v-l2-b', ['Env1']);
+
+  const l2Summary = assertFiveFilterParity(l2Claim.id, 'EXPLICIT_CONTRADICTION');
+  assert.equal(l2Summary.contradictingEvidence.map((e) => e.evidenceId).join(','), l2Con.id);
+  assert.equal(l2Summary.disputedEvidence.map((e) => e.evidenceId).join(','), l2Sup.id);
+  assert.deepEqual(l2Summary.limitationEvidence, []);
+  assert.equal(l2Summary.disputedEvidence[0]!.hasVerifierDisagreement, true);
+  assert.equal(l2Summary.verifierDisagreements.length, 1);
+
+  // L3: Explicit CONTRADICTS verified SUPPORTS + AMBIGUOUS under same assumptions keeps EXPLICIT_CONTRADICTION while recording disagreement
+  const l3Mem = env.memoryService.createMemory(env.agentAlpha, {
+    key: 'low01.case.l3',
+    content: 'Compaction never blocks foreground reads.',
+    category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    status: 'PENDING_APPROVAL',
+    claims: [{ originalText: 'Compaction never blocks foreground reads.' }],
+    evidence: [
+      { sourceType: 'TOOL_EXECUTION', snippet: 'Trace shows stall during L0 compaction.', relationship: 'CONTRADICTS', targetClaimIndices: [0] }
+    ]
+  });
+  const l3Claim = env.memoryService.getClaimsByMemoryId(env.adminAlpha, l3Mem.id)[0]!;
+  const l3E1 = env.memoryService.getEvidenceByMemoryId(env.adminAlpha, l3Mem.id)[0]!;
+  addDirectVerif(l3Claim.id, l3E1.id, 'SUPPORTS', 'PROPOSED', 'v-l3-a', ['Env1']);
+  addDirectVerif(l3Claim.id, l3E1.id, 'AMBIGUOUS', 'AMBIGUOUS', 'v-l3-b', ['Env1']);
+
+  const l3Summary = assertFiveFilterParity(l3Claim.id, 'EXPLICIT_CONTRADICTION');
+  assert.equal(l3Summary.contradictingEvidence.map((e) => e.evidenceId).join(','), l3E1.id);
+  assert.deepEqual(l3Summary.disputedEvidence, []);
+  assert.equal(l3Summary.contradictingEvidence[0]!.hasVerifierDisagreement, true);
+  assert.equal(l3Summary.verifierDisagreements.length, 1);
+});

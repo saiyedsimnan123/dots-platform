@@ -2356,13 +2356,13 @@ export class MemoryRepository {
          AND cev_d2.scope_type = cev_d1.scope_type
          AND cev_d2.scope_id = cev_d1.scope_id
          AND cev_d2.assumptions_hash = cev_d1.assumptions_hash
-         AND cev_d2.proposed_relationship = 'CONTRADICTS'
-         AND cev_d2.verification_outcome = 'PROPOSED'${verifCond('cev_d2')}
+         AND (
+           cev_d2.verification_outcome <> cev_d1.verification_outcome
+           OR cev_d2.proposed_relationship <> cev_d1.proposed_relationship
+         )${verifCond('cev_d2')}
         WHERE cev_d1.claim_id = c.id
           AND cev_d1.scope_type = c.scope_type
-          AND cev_d1.scope_id = c.scope_id
-          AND cev_d1.proposed_relationship = 'SUPPORTS'
-          AND cev_d1.verification_outcome = 'PROPOSED'${verifCond('cev_d1')}
+          AND cev_d1.scope_id = c.scope_id${verifCond('cev_d1')}
       )
     `;
 
@@ -2855,6 +2855,8 @@ export class MemoryRepository {
       }));
 
       // Evaluate comparability strictly across undisputed verification findings
+      const comparableContradictsIds = new Set<string>();
+      const comparableSupportsIds = new Set<string>();
       const comparableOpposingIds = new Set<string>();
       const incomparablePairIds = new Set<string>();
       let hasOpposingDistinctEvidenceVerifications = false;
@@ -2868,6 +2870,8 @@ export class MemoryRepository {
             cEntry.assumptionsHash === sEntry.assumptionsHash
           ) {
             hasOpposingDistinctEvidenceVerifications = true;
+            comparableContradictsIds.add(cEntry.evidenceId);
+            comparableSupportsIds.add(sEntry.evidenceId);
             comparableOpposingIds.add(cEntry.evidenceId);
             comparableOpposingIds.add(sEntry.evidenceId);
           } else {
@@ -2887,14 +2891,12 @@ export class MemoryRepository {
 
       let hasExplicitContradiction = false;
       let hasVerifiedContradiction = false;
-      let hasSameEvidenceVerifierDisagreement = false;
+      const hasSameEvidenceVerifierDisagreement = verifierDisagreements.length > 0;
 
       for (const evRef of evidenceRefs) {
         const tieHashes = opposingDisagreementHashesByEvidenceId.get(evRef.evidenceId);
         const hasSameEvidenceOpposingTie = tieHashes !== undefined && tieHashes.size > 0;
-        if (hasSameEvidenceOpposingTie) {
-          hasSameEvidenceVerifierDisagreement = true;
-        }
+        const hasAnySameHashDisagreement = evidenceIdsWithDisagreement.has(evRef.evidenceId);
 
         const proposesContradicts = evRef.verifications.some(
           (v) => v.proposedRelationship === 'CONTRADICTS' && v.verificationOutcome === 'PROPOSED'
@@ -2905,54 +2907,49 @@ export class MemoryRepository {
         const hasUnresolvedVerif = evRef.verifications.some(
           (v) => v.verificationOutcome === 'INSUFFICIENT' || v.verificationOutcome === 'AMBIGUOUS'
         );
+        const isUncontestedContradiction = evRef.verifications.some(
+          (v) =>
+            v.proposedRelationship === 'CONTRADICTS' &&
+            v.verificationOutcome === 'PROPOSED' &&
+            !tieHashes?.has(v.assumptionsHash)
+        );
+        const isUnresolvedExplicitContradiction =
+          evRef.relationship === 'CONTRADICTS' &&
+          !hasSameEvidenceOpposingTie &&
+          (evRef.verifications.length === 0 || (hasUnresolvedVerif && !proposesContradicts));
 
-        // Strict mutually-exclusive bucket assignment
-        if (hasSameEvidenceOpposingTie) {
+        // Strict mutually-exclusive bucket assignment aligned with SQL classification precedence
+        if (comparableContradictsIds.has(evRef.evidenceId)) {
+          contradictingEvidence.push(evRef);
+        } else if (comparableSupportsIds.has(evRef.evidenceId)) {
+          supportingEvidence.push(evRef);
+        } else if (
+          isUncontestedContradiction &&
+          evRef.relationship !== 'LIMITATION' &&
+          !hasAnyUndisputedSupports
+        ) {
+          hasVerifiedContradiction = true;
+          contradictingEvidence.push(evRef);
+        } else if (isUnresolvedExplicitContradiction) {
+          hasExplicitContradiction = true;
+          contradictingEvidence.push(evRef);
+        } else if (hasAnySameHashDisagreement) {
           disputedEvidence.push(evRef);
         } else if (
           incomparablePairIds.has(evRef.evidenceId) &&
-          !comparableOpposingIds.has(evRef.evidenceId) &&
-          !(
-            evRef.relationship === 'CONTRADICTS' &&
-            (evRef.verifications.length === 0 || (hasUnresolvedVerif && !proposesContradicts))
-          )
+          !comparableOpposingIds.has(evRef.evidenceId)
         ) {
           incomparableEvidence.push(evRef);
         } else if (proposesContradicts) {
-          const isUncontestedContradiction = evRef.verifications.some(
-            (v) =>
-              v.proposedRelationship === 'CONTRADICTS' &&
-              v.verificationOutcome === 'PROPOSED' &&
-              !tieHashes?.has(v.assumptionsHash)
-          );
-          if (
-            isUncontestedContradiction &&
-            (comparableOpposingIds.has(evRef.evidenceId) ||
-              (evRef.relationship !== 'LIMITATION' && !hasAnyUndisputedSupports))
-          ) {
-            if (evRef.relationship !== 'LIMITATION' && !hasAnyUndisputedSupports) {
-              hasVerifiedContradiction = true;
-            }
-            contradictingEvidence.push(evRef);
-          } else {
-            limitationEvidence.push(evRef);
-          }
+          limitationEvidence.push(evRef);
         } else if (evRef.verifications.length === 0) {
-          if (evRef.relationship === 'CONTRADICTS') {
-            hasExplicitContradiction = true;
-            contradictingEvidence.push(evRef);
-          } else if (evRef.relationship === 'SUPPORTS') {
+          if (evRef.relationship === 'SUPPORTS') {
             supportingEvidence.push(evRef);
           } else {
             limitationEvidence.push(evRef);
           }
         } else if (evRef.relationship === 'CONTRADICTS') {
-          // Precedence: INSUFFICIENT/AMBIGUOUS leaves explicit CONTRADICTS unresolved (never discarded silently);
-          // resolved SUPPORTS or LIMITATION overrides the initial CONTRADICTS tag while preserving provenance.
-          if (hasUnresolvedVerif) {
-            hasExplicitContradiction = true;
-            contradictingEvidence.push(evRef);
-          } else if (proposesSupports) {
+          if (proposesSupports) {
             supportingEvidence.push(evRef);
           } else {
             limitationEvidence.push(evRef);
