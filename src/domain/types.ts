@@ -99,6 +99,21 @@ export type AuditEventType =
   | 'SCHEDULE_OCCURRENCE_SUCCEEDED'
   | 'SCHEDULE_OCCURRENCE_FAILED'
   | 'SCHEDULE_OCCURRENCE_RECOVERED'
+  | 'BACKGROUND_JOB_CREATED'
+  | 'BACKGROUND_JOB_SCHEDULED'
+  | 'BACKGROUND_JOB_STARTED'
+  | 'BACKGROUND_JOB_RETRY_SCHEDULED'
+  | 'BACKGROUND_JOB_PAUSED'
+  | 'BACKGROUND_JOB_RESUMED'
+  | 'BACKGROUND_JOB_CANCELLED'
+  | 'BACKGROUND_JOB_COMPLETED'
+  | 'BACKGROUND_JOB_FAILED'
+  | 'BACKGROUND_JOB_DEAD_LETTERED'
+  | 'BACKGROUND_JOB_APPROVAL_REQUESTED'
+  | 'BACKGROUND_JOB_APPROVAL_DECIDED'
+  | 'BACKGROUND_JOB_RECOVERED'
+  | 'MEMORY_MAINTENANCE_EXECUTED'
+  | 'MEMORY_MAINTENANCE_CONFLICT_DETECTED'
   | 'CONVERSATION_CREATED'
   | 'CONVERSATION_UPDATED'
   | 'CONVERSATION_ARCHIVED'
@@ -903,10 +918,11 @@ export interface MemoryPurgeResult {
  * Phase 8B - Persistent Scheduler Domain Types
  */
 
-export type ScheduleType = 'ONE_TIME' | 'INTERVAL';
+export type ScheduleType = 'ONE_TIME' | 'INTERVAL' | 'CRON';
 export type ScheduleStatus = 'ACTIVE' | 'PAUSED' | 'COMPLETED' | 'CANCELLED';
 export type MissedRunPolicy = 'SKIP' | 'RUN_ONCE';
 export type OverlapPolicy = 'SKIP';
+export type BackgroundJobKind = 'AGENT_TASK' | 'MEMORY_MAINTENANCE';
 export type OccurrenceStatus =
   | 'CLAIMED'
   | 'TASK_CREATED'
@@ -926,6 +942,16 @@ export interface Schedule {
   readonly status: ScheduleStatus;
   readonly runAt: string | null;
   readonly intervalMs: number | null;
+  readonly cronExpression?: string | null;
+  readonly timezone?: string;
+  readonly priority?: number;
+  readonly jobKind?: BackgroundJobKind;
+  readonly maintenanceConfigJson?: string | null;
+  readonly maxRetries?: number;
+  readonly retryBackoffMs?: number;
+  readonly executionTimeoutMs?: number;
+  readonly requireApproval?: boolean;
+  readonly ownerPrincipalId?: string | null;
   readonly missedRunPolicy: MissedRunPolicy;
   readonly overlapPolicy: OverlapPolicy;
   readonly maxConsecutiveFailures: number;
@@ -964,6 +990,16 @@ export interface CreateScheduleInput {
   readonly scheduleType: ScheduleType;
   readonly runAt?: string;
   readonly intervalMs?: number;
+  readonly cronExpression?: string;
+  readonly timezone?: string;
+  readonly priority?: number;
+  readonly active?: boolean;
+  readonly jobKind?: BackgroundJobKind;
+  readonly maintenanceConfig?: MemoryMaintenanceConfig;
+  readonly maxRetries?: number;
+  readonly retryBackoffMs?: number;
+  readonly executionTimeoutMs?: number;
+  readonly requireApproval?: boolean;
   readonly startAt?: string;
   readonly missedRunPolicy?: MissedRunPolicy;
   readonly overlapPolicy?: OverlapPolicy;
@@ -975,6 +1011,7 @@ export interface ListSchedulesFilter {
   readonly scopeType?: MemoryScopeType;
   readonly scopeId?: string;
   readonly status?: ScheduleStatus;
+  readonly jobKind?: BackgroundJobKind;
   readonly limit?: number;
   readonly offset?: number;
 }
@@ -1142,6 +1179,197 @@ export interface BusinessTaskResultView {
 export interface ListBusinessTasksFilter {
   readonly status?: TaskStatus;
   readonly agentId?: string;
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
+/**
+ * Phase 5A - Intelligent Background Agent & Scheduling Architecture
+ */
+
+export type BackgroundJobStatus =
+  | 'PENDING'
+  | 'SCHEDULED'
+  | 'RUNNING'
+  | 'RETRYING'
+  | 'PAUSED'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'CANCELLED';
+
+export type BackgroundJobExecutionStatus =
+  | 'RUNNING'
+  | 'SUCCEEDED'
+  | 'FAILED'
+  | 'TIMED_OUT'
+  | 'CANCELLED'
+  | 'AWAITING_APPROVAL';
+
+export type BackgroundJobApprovalStatus =
+  | 'NOT_REQUIRED'
+  | 'PENDING'
+  | 'APPROVED'
+  | 'REJECTED';
+
+export type BackgroundJobFailureCategory =
+  | 'TRANSIENT'
+  | 'TIMEOUT'
+  | 'RATE_LIMIT'
+  | 'CRASH_INTERRUPTED'
+  | 'APPROVAL_REJECTED'
+  | 'AUTHORIZATION'
+  | 'VALIDATION'
+  | 'PERMANENT';
+
+export type BackgroundJobCallerRole = 'ADMIN' | 'MEMBER' | 'VIEWER' | 'SYSTEM' | 'AGENT';
+
+export type MemoryMaintenanceOperation =
+  | 'VERIFY_MEMORIES'
+  | 'DETECT_STALE'
+  | 'CONSISTENCY_CHECK'
+  | 'MONITOR_CONFLICTS'
+  | 'RETRY_VERIFICATIONS';
+
+export interface MemoryMaintenanceConfig {
+  readonly operations?: readonly MemoryMaintenanceOperation[];
+  readonly memoryIds?: readonly string[];
+  readonly staleAfterDays?: number;
+  readonly maxItems?: number;
+  readonly retryLimit?: number;
+  readonly proposeArchiveForStale?: boolean;
+}
+
+export interface BackgroundJob {
+  readonly id: string;
+  readonly name: string;
+  readonly jobKind: BackgroundJobKind;
+  readonly goal: string;
+  readonly status: BackgroundJobStatus;
+  readonly priority: number;
+  readonly scheduleId: string | null;
+  readonly occurrenceId: string | null;
+  readonly taskId: string | null;
+  readonly scopeType: MemoryScopeType;
+  readonly scopeId: string;
+  readonly createdBy: string;
+  readonly ownerPrincipalId: string | null;
+  readonly callerRole: BackgroundJobCallerRole;
+  readonly idempotencyKey: string | null;
+  readonly timezone: string;
+  readonly scheduledFor: string;
+  readonly nextAttemptAt: string | null;
+  readonly startedAt: string | null;
+  readonly completedAt: string | null;
+  readonly pausedReason: string | null;
+  readonly requiresApproval: boolean;
+  readonly approvalStatus: BackgroundJobApprovalStatus;
+  readonly approvedBy: string | null;
+  readonly approvedAt: string | null;
+  readonly attemptCount: number;
+  readonly maxRetries: number;
+  readonly baseRetryDelayMs: number;
+  readonly maxRetryDelayMs: number;
+  readonly executionTimeoutMs: number;
+  readonly failureCategory: BackgroundJobFailureCategory | null;
+  readonly lastError: string | null;
+  readonly deadLettered: boolean;
+  readonly deadLetteredAt: string | null;
+  readonly workerId: string | null;
+  readonly payloadJson: string | null;
+  readonly resultJson: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface BackgroundJobExecution {
+  readonly id: string;
+  readonly jobId: string;
+  readonly attemptNumber: number;
+  readonly workerId: string;
+  readonly status: BackgroundJobExecutionStatus;
+  readonly taskId: string | null;
+  readonly failureCategory: BackgroundJobFailureCategory | null;
+  readonly errorSummary: string | null;
+  readonly resultSummaryJson: string | null;
+  readonly startedAt: string;
+  readonly completedAt: string | null;
+  readonly durationMs: number | null;
+  readonly createdAt: string;
+}
+
+export interface CreateBackgroundJobInput {
+  readonly id?: string;
+  readonly name: string;
+  readonly goal: string;
+  readonly jobKind?: BackgroundJobKind;
+  readonly priority?: number;
+  readonly scheduledFor?: string;
+  readonly timezone?: string;
+  readonly idempotencyKey?: string;
+  readonly maxRetries?: number;
+  readonly baseRetryDelayMs?: number;
+  readonly maxRetryDelayMs?: number;
+  readonly executionTimeoutMs?: number;
+  readonly requiresApproval?: boolean;
+  readonly maintenanceConfig?: MemoryMaintenanceConfig;
+  readonly payload?: Record<string, unknown>;
+}
+
+export interface ListBackgroundJobsFilter {
+  readonly scopeType?: MemoryScopeType;
+  readonly scopeId?: string;
+  readonly status?: BackgroundJobStatus;
+  readonly jobKind?: BackgroundJobKind;
+  readonly scheduleId?: string;
+  readonly deadLettered?: boolean;
+  readonly approvalStatus?: BackgroundJobApprovalStatus;
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
+export interface MemoryMaintenanceReportSummary {
+  readonly totalActiveMemoriesScanned: number;
+  readonly verifiedPairsCount: number;
+  readonly failedVerificationsCount: number;
+  readonly staleMemoriesDetected: number;
+  readonly inconsistenciesDetected: number;
+  readonly activeConflictsDetected: number;
+  readonly conflictsByType: Record<string, number>;
+  readonly retriedVerificationsCount: number;
+  readonly autoMutatedCount: number;
+  readonly pendingApprovalActionsCount: number;
+}
+
+export interface MemoryMaintenanceFinding {
+  readonly category: 'STALE_MEMORY' | 'INCONSISTENCY' | 'CONFLICT' | 'VERIFICATION_FAILED' | 'VERIFIED';
+  readonly severity: 'INFO' | 'LOW' | 'MEDIUM' | 'HIGH';
+  readonly memoryId?: string;
+  readonly claimId?: string;
+  readonly evidenceId?: string;
+  readonly message: string;
+  readonly details?: Record<string, unknown>;
+}
+
+export interface MemoryMaintenanceReport {
+  readonly id: string;
+  readonly jobId: string | null;
+  readonly scheduleId: string | null;
+  readonly scopeType: MemoryScopeType;
+  readonly scopeId: string;
+  readonly requestedBy: string;
+  readonly operations: readonly MemoryMaintenanceOperation[];
+  readonly status: 'COMPLETED' | 'PARTIAL' | 'AWAITING_APPROVAL' | 'FAILED';
+  readonly summary: MemoryMaintenanceReportSummary;
+  readonly findings: readonly MemoryMaintenanceFinding[];
+  readonly recommendations: readonly string[];
+  readonly createdAt: string;
+}
+
+export interface ListMaintenanceReportsFilter {
+  readonly scopeType?: MemoryScopeType;
+  readonly scopeId?: string;
+  readonly jobId?: string;
+  readonly scheduleId?: string;
   readonly limit?: number;
   readonly offset?: number;
 }

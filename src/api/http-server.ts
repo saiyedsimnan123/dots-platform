@@ -10,9 +10,13 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type {
   ApprovalDecision,
+  BackgroundJobApprovalStatus,
+  BackgroundJobKind,
+  BackgroundJobStatus,
   ClaimConflictType,
   ConversationMessageRole,
   ConversationStatus,
+  CreateBackgroundJobInput,
   CreateMemoryInput,
   CreateScheduleInput,
   ImportConflictStrategy,
@@ -29,6 +33,8 @@ import type {
 import {
   AgentCapabilityError,
   AgentNotFoundError,
+  BackgroundJobConflictError,
+  BackgroundJobNotFoundError,
   ConcurrencyConflictError,
   ConversationNotFoundError,
   ConversationScopeViolationError,
@@ -682,9 +688,10 @@ export class DotsHttpServer {
 
     if (method === 'GET' && pathname === '/api/schedules') {
       const status = (url.searchParams.get('status')?.trim() || undefined) as ScheduleStatus | undefined;
+      const jobKind = (url.searchParams.get('jobKind')?.trim() || undefined) as BackgroundJobKind | undefined;
       const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
       const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
-      const schedules = this.runtime.listSchedules(caller, { status, limit, offset });
+      const schedules = this.runtime.listSchedules(caller, { status, jobKind, limit, offset });
       this.sendJson(res, 200, { schedules });
       return;
     }
@@ -732,6 +739,146 @@ export class DotsHttpServer {
       const scheduleId = decodePathParam(match[1]!);
       const schedule = this.runtime.cancelSchedule(caller, scheduleId);
       this.sendJson(res, 200, { schedule });
+      return;
+    }
+
+    match = /^\/api\/schedules\/([^/]+)\/activate$/.exec(pathname);
+    if (match && method === 'POST') {
+      await this.readOptionalJsonObject(req);
+      const scheduleId = decodePathParam(match[1]!);
+      const schedule = this.runtime.activateSchedule(caller, scheduleId);
+      this.sendJson(res, 200, { schedule });
+      return;
+    }
+
+    match = /^\/api\/schedules\/([^/]+)\/deactivate$/.exec(pathname);
+    if (match && method === 'POST') {
+      const body = await this.readOptionalJsonObject(req);
+      const scheduleId = decodePathParam(match[1]!);
+      const reason = typeof body.reason === 'string' ? body.reason : undefined;
+      const schedule = this.runtime.deactivateSchedule(caller, scheduleId, reason);
+      this.sendJson(res, 200, { schedule });
+      return;
+    }
+
+    // --- Background Jobs & Intelligent Memory Maintenance (Phase 5A) ---
+    if (method === 'POST' && pathname === '/api/background/jobs') {
+      const body = await this.readJsonObject(req);
+      const job = this.runtime.submitBackgroundJob(caller, body as unknown as CreateBackgroundJobInput);
+      this.sendJson(res, 201, { job });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/background/jobs') {
+      const status = (url.searchParams.get('status')?.trim() || undefined) as BackgroundJobStatus | undefined;
+      const jobKind = (url.searchParams.get('jobKind')?.trim() || undefined) as BackgroundJobKind | undefined;
+      const scheduleId = url.searchParams.get('scheduleId')?.trim() || undefined;
+      const deadLettered = parseOptionalBool(url.searchParams.get('deadLettered'), 'deadLettered');
+      const approvalStatus = (url.searchParams.get('approvalStatus')?.trim() || undefined) as
+        | BackgroundJobApprovalStatus
+        | undefined;
+      const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
+      const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
+      const jobs = this.runtime.listBackgroundJobs(caller, {
+        status,
+        jobKind,
+        scheduleId,
+        deadLettered,
+        approvalStatus,
+        limit,
+        offset
+      });
+      this.sendJson(res, 200, { jobs });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/background/tick') {
+      const body = await this.readOptionalJsonObject(req);
+      const now = typeof body.now === 'string' ? new Date(body.now) : undefined;
+      if (now && isNaN(now.getTime())) {
+        throw new ValidationError("Field 'now' must be a valid ISO timestamp.");
+      }
+      await this.runtime.triggerBackgroundTick(caller, now);
+      this.sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    match = /^\/api\/background\/jobs\/([^/]+)$/.exec(pathname);
+    if (match && method === 'GET') {
+      const jobId = decodePathParam(match[1]!);
+      const job = this.runtime.getBackgroundJob(caller, jobId);
+      this.sendJson(res, 200, { job });
+      return;
+    }
+
+    match = /^\/api\/background\/jobs\/([^/]+)\/executions$/.exec(pathname);
+    if (match && method === 'GET') {
+      const jobId = decodePathParam(match[1]!);
+      const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit') ?? 50;
+      const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset') ?? 0;
+      const executions = this.runtime.listBackgroundJobExecutions(caller, jobId, limit, offset);
+      this.sendJson(res, 200, { executions });
+      return;
+    }
+
+    match = /^\/api\/background\/jobs\/([^/]+)\/pause$/.exec(pathname);
+    if (match && method === 'POST') {
+      const body = await this.readOptionalJsonObject(req);
+      const jobId = decodePathParam(match[1]!);
+      const reason = typeof body.reason === 'string' ? body.reason : undefined;
+      const job = this.runtime.pauseBackgroundJob(caller, jobId, reason);
+      this.sendJson(res, 200, { job });
+      return;
+    }
+
+    match = /^\/api\/background\/jobs\/([^/]+)\/resume$/.exec(pathname);
+    if (match && method === 'POST') {
+      await this.readOptionalJsonObject(req);
+      const jobId = decodePathParam(match[1]!);
+      const job = this.runtime.resumeBackgroundJob(caller, jobId);
+      this.sendJson(res, 200, { job });
+      return;
+    }
+
+    match = /^\/api\/background\/jobs\/([^/]+)\/cancel$/.exec(pathname);
+    if (match && method === 'POST') {
+      const body = await this.readOptionalJsonObject(req);
+      const jobId = decodePathParam(match[1]!);
+      const reason = typeof body.reason === 'string' ? body.reason : undefined;
+      const job = this.runtime.cancelBackgroundJob(caller, jobId, reason);
+      this.sendJson(res, 200, { job });
+      return;
+    }
+
+    match = /^\/api\/background\/jobs\/([^/]+)\/approve$/.exec(pathname);
+    if (match && method === 'POST') {
+      const body = await this.readJsonObject(req);
+      const jobId = decodePathParam(match[1]!);
+      const decision = body.decision as 'APPROVED' | 'REJECTED';
+      const job = this.runtime.approveBackgroundJob(caller, principal, jobId, decision);
+      this.sendJson(res, 200, { job });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/memory/maintenance/reports') {
+      const jobId = url.searchParams.get('jobId')?.trim() || undefined;
+      const scheduleId = url.searchParams.get('scheduleId')?.trim() || undefined;
+      const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
+      const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
+      const reports = this.runtime.listMaintenanceReports(caller, { jobId, scheduleId, limit, offset });
+      this.sendJson(res, 200, { reports });
+      return;
+    }
+
+    match = /^\/api\/memory\/maintenance\/reports\/([^/]+)$/.exec(pathname);
+    if (match && method === 'GET') {
+      const reportId = decodePathParam(match[1]!);
+      const report = this.runtime.getMaintenanceReport(caller, reportId);
+      if (!report) {
+        this.sendJson(res, 404, { error: { code: 'NOT_FOUND', message: `Maintenance report '${reportId}' was not found.` } });
+        return;
+      }
+      this.sendJson(res, 200, { report });
       return;
     }
 
@@ -985,6 +1132,7 @@ export class DotsHttpServer {
       err instanceof TaskNotFoundError ||
       err instanceof MemoryNotFoundError ||
       err instanceof ScheduleNotFoundError ||
+      err instanceof BackgroundJobNotFoundError ||
       err instanceof ConversationNotFoundError ||
       err instanceof AgentNotFoundError
     ) {
@@ -1000,7 +1148,8 @@ export class DotsHttpServer {
     if (
       err instanceof ConcurrencyConflictError ||
       err instanceof MemoryConflictError ||
-      err instanceof ScheduleConflictError
+      err instanceof ScheduleConflictError ||
+      err instanceof BackgroundJobConflictError
     ) {
       this.sendJson(res, 409, {
         error: {

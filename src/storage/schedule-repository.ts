@@ -18,7 +18,8 @@ import type {
   OverlapPolicy,
   OccurrenceStatus,
   MemoryScopeType,
-  ListSchedulesFilter
+  ListSchedulesFilter,
+  BackgroundJobKind
 } from '../domain/types.ts';
 import {
   ScheduleNotFoundError,
@@ -34,6 +35,16 @@ interface ScheduleDbRow {
   status: string;
   run_at: string | null;
   interval_ms: number | null;
+  cron_expression: string | null;
+  timezone: string;
+  priority: number;
+  job_kind: string;
+  maintenance_config_json: string | null;
+  max_retries: number;
+  retry_backoff_ms: number;
+  execution_timeout_ms: number;
+  require_approval: number;
+  owner_principal_id: string | null;
   missed_run_policy: string;
   overlap_policy: string;
   max_consecutive_failures: number;
@@ -73,6 +84,16 @@ export interface PersistScheduleParams {
   readonly status: ScheduleStatus;
   readonly runAt: string | null;
   readonly intervalMs: number | null;
+  readonly cronExpression?: string | null;
+  readonly timezone?: string;
+  readonly priority?: number;
+  readonly jobKind?: BackgroundJobKind;
+  readonly maintenanceConfigJson?: string | null;
+  readonly maxRetries?: number;
+  readonly retryBackoffMs?: number;
+  readonly executionTimeoutMs?: number;
+  readonly requireApproval?: boolean;
+  readonly ownerPrincipalId?: string | null;
   readonly missedRunPolicy: MissedRunPolicy;
   readonly overlapPolicy: OverlapPolicy;
   readonly maxConsecutiveFailures: number;
@@ -81,6 +102,7 @@ export interface PersistScheduleParams {
   readonly createdBy: string;
   readonly metadataJson: string | null;
   readonly nextRunAt: string | null;
+  readonly pausedReason?: string | null;
   readonly createdAt?: string;
 }
 
@@ -102,10 +124,12 @@ export class ScheduleRepository {
     const stmt = this.db.prepare(`
       INSERT INTO schedules (
         id, name, goal, schedule_type, status, run_at, interval_ms,
+        cron_expression, timezone, priority, job_kind, maintenance_config_json,
+        max_retries, retry_backoff_ms, execution_timeout_ms, require_approval, owner_principal_id,
         missed_run_policy, overlap_policy, max_consecutive_failures, consecutive_failures,
         scope_type, scope_id, created_by, metadata_json, next_run_at,
         last_run_at, last_task_id, paused_reason, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)
     `);
 
     stmt.run(
@@ -116,6 +140,16 @@ export class ScheduleRepository {
       params.status,
       params.runAt,
       params.intervalMs,
+      params.cronExpression ?? null,
+      params.timezone ?? 'UTC',
+      params.priority ?? 50,
+      params.jobKind ?? 'AGENT_TASK',
+      params.maintenanceConfigJson ?? null,
+      params.maxRetries ?? 0,
+      params.retryBackoffMs ?? 5000,
+      params.executionTimeoutMs ?? 300_000,
+      params.requireApproval ? 1 : 0,
+      params.ownerPrincipalId ?? null,
       params.missedRunPolicy,
       params.overlapPolicy,
       params.maxConsecutiveFailures,
@@ -124,6 +158,7 @@ export class ScheduleRepository {
       params.createdBy,
       params.metadataJson,
       params.nextRunAt,
+      params.pausedReason ?? null,
       now,
       now
     );
@@ -155,9 +190,13 @@ export class ScheduleRepository {
       clauses.push('status = ?');
       args.push(filter.status);
     }
+    if (filter.jobKind) {
+      clauses.push('job_kind = ?');
+      args.push(filter.jobKind);
+    }
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const sql = `SELECT * FROM schedules ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`;
+    const sql = `SELECT * FROM schedules ${where} ORDER BY priority DESC, created_at DESC LIMIT ? OFFSET ?`;
     args.push(limit, offset);
 
     const rows = this.db.prepare(sql).all(...args) as unknown as ScheduleDbRow[];
@@ -170,7 +209,7 @@ export class ScheduleRepository {
       WHERE status = 'ACTIVE'
         AND next_run_at IS NOT NULL
         AND next_run_at <= ?
-      ORDER BY next_run_at ASC
+      ORDER BY priority DESC, next_run_at ASC, id ASC
       LIMIT ?
     `);
     const rows = stmt.all(nowIso, limit) as unknown as ScheduleDbRow[];
@@ -522,6 +561,16 @@ export class ScheduleRepository {
       status: row.status as ScheduleStatus,
       runAt: row.run_at,
       intervalMs: row.interval_ms,
+      cronExpression: row.cron_expression,
+      timezone: row.timezone ?? 'UTC',
+      priority: typeof row.priority === 'number' ? row.priority : 50,
+      jobKind: (row.job_kind as BackgroundJobKind) ?? 'AGENT_TASK',
+      maintenanceConfigJson: row.maintenance_config_json ?? null,
+      maxRetries: typeof row.max_retries === 'number' ? row.max_retries : 0,
+      retryBackoffMs: typeof row.retry_backoff_ms === 'number' ? row.retry_backoff_ms : 5000,
+      executionTimeoutMs: typeof row.execution_timeout_ms === 'number' ? row.execution_timeout_ms : 300_000,
+      requireApproval: Boolean(row.require_approval),
+      ownerPrincipalId: row.owner_principal_id ?? null,
       missedRunPolicy: row.missed_run_policy as MissedRunPolicy,
       overlapPolicy: row.overlap_policy as OverlapPolicy,
       maxConsecutiveFailures: row.max_consecutive_failures,

@@ -17,7 +17,10 @@ export type RuntimeEventType =
   | 'approval.decided'
   | 'schedule.created'
   | 'schedule.updated'
-  | 'occurrence.updated';
+  | 'occurrence.updated'
+  | 'background_job.updated'
+  | 'maintenance.report_created'
+  | 'maintenance.conflict_detected';
 
 export interface RuntimeEvent {
   readonly id: string;

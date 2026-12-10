@@ -1,0 +1,1039 @@
+/**
+ * Next-Generation Dots AI Platform - Background Agent Orchestrator
+ * Phase 5A: Intelligent Background Agent & Scheduling Architecture
+ *
+ * Implements reliable lifecycle orchestration:
+ * PENDING -> SCHEDULED -> RUNNING -> COMPLETED | RETRYING | FAILED | PAUSED | CANCELLED
+ *
+ * Guarantees:
+ * - Controlled concurrent worker pool (configurable maxConcurrentWorkers).
+ * - Atomic SQLite-enforced job claiming (prevents duplicate execution across workers).
+ * - Idempotency key deduplication within scope.
+ * - Priority-based ordering and exponential backoff retries with dead-letter handling.
+ * - Execution timeout protection and crash-interruption restart recovery.
+ * - Strict caller ownership, scope isolation, approval non-bypass, and non-escalation
+ *   (background workers execute as scoped AGENT contexts locked to READ/WRITE — never APPROVE or DELETE).
+ */
+
+import { randomUUID } from 'node:crypto';
+import type {
+  BackgroundJob,
+  BackgroundJobCallerRole,
+  BackgroundJobExecution,
+  BackgroundJobFailureCategory,
+  BackgroundJobKind,
+  BackgroundJobStatus,
+  CallerContext,
+  CreateBackgroundJobInput,
+  ListBackgroundJobsFilter,
+  MemoryMaintenanceConfig,
+  Task
+} from '../domain/types.ts';
+import {
+  BackgroundJobConflictError,
+  BackgroundJobNotFoundError,
+  SecurityViolationError,
+  ValidationError
+} from '../domain/errors.ts';
+import { TaskStateMachine } from '../domain/state-machine.ts';
+import {
+  BackgroundJobRepository,
+  computeExponentialBackoffMs,
+  validateExecutionBudget,
+  type ClaimedBackgroundJob
+} from '../storage/background-job-repository.ts';
+import type { TaskRepository } from '../storage/task-repository.ts';
+import type { AuditRepository } from '../storage/audit-repository.ts';
+import type { TaskCoordinator } from '../orchestrator/coordinator.ts';
+import type { AuthenticatedPrincipal, MemoryAuthorizer } from '../security/memory-authorizer.ts';
+import { validateScope } from '../security/memory-authorizer.ts';
+import type { HostMemoryAuthority } from '../security/host-authority.ts';
+import type { OperationalLogger } from '../runtime/logger.ts';
+import type { RuntimeEventBus } from '../runtime/event-bus.ts';
+import { defaultSecretScrubber } from '../model/secret-scrubber.ts';
+import { validateTimezone } from './cron.ts';
+import {
+  MemoryMaintenanceService,
+  validateMaintenanceConfig
+} from '../memory/memory-maintenance-service.ts';
+
+const SYSTEM_BG_TASK_ID = '__system_background_orchestrator__';
+
+export interface BackgroundJobCustomRunner {
+  (ctx: {
+    readonly job: BackgroundJob;
+    readonly execution: BackgroundJobExecution;
+    readonly agentCaller: CallerContext;
+    readonly signal: AbortSignal;
+    readonly now: Date;
+  }): Promise<Record<string, unknown> | void>;
+}
+
+export interface BackgroundAgentOrchestratorOptions {
+  readonly backgroundJobRepo: BackgroundJobRepository;
+  readonly taskRepo: TaskRepository;
+  readonly auditRepo: AuditRepository;
+  readonly coordinator: TaskCoordinator;
+  readonly authorizer: MemoryAuthorizer;
+  readonly hostAuthority: HostMemoryAuthority;
+  readonly maintenanceService?: MemoryMaintenanceService;
+  readonly customRunners?: ReadonlyMap<string, BackgroundJobCustomRunner>;
+  readonly logger?: OperationalLogger;
+  readonly eventBus?: RuntimeEventBus;
+  readonly maxConcurrentWorkers?: number;
+  readonly pollIntervalMs?: number;
+  readonly defaultMaxRetries?: number;
+  readonly defaultBaseRetryDelayMs?: number;
+  readonly defaultMaxRetryDelayMs?: number;
+  readonly defaultExecutionTimeoutMs?: number;
+}
+
+class JobTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`Background job execution timed out after ${timeoutMs}ms.`);
+    this.name = 'JobTimeoutError';
+  }
+}
+
+function parseIsoUtc(value: unknown, fieldName: string): Date {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new ValidationError(`${fieldName} must be a non-empty ISO 8601 UTC timestamp.`);
+  }
+  const parsed = new Date(value);
+  if (isNaN(parsed.getTime()) || !value.endsWith('Z')) {
+    throw new ValidationError(`${fieldName} must be a valid ISO 8601 UTC timestamp ending with 'Z'.`);
+  }
+  return parsed;
+}
+
+function deriveCallerRole(caller: CallerContext): BackgroundJobCallerRole {
+  const perms = caller.permissions instanceof Set ? caller.permissions : new Set(caller.permissions);
+  if (caller.actor === 'SYSTEM') return 'SYSTEM';
+  if (caller.actor === 'AGENT') return 'AGENT';
+  if (perms.has('APPROVE') && perms.has('DELETE')) return 'ADMIN';
+  if (perms.has('WRITE')) return 'MEMBER';
+  return 'VIEWER';
+}
+
+export function categorizeBackgroundFailure(err: unknown): {
+  readonly category: BackgroundJobFailureCategory;
+  readonly retryable: boolean;
+  readonly message: string;
+} {
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const message = defaultSecretScrubber.scrub(rawMessage);
+
+  if (err instanceof JobTimeoutError || /\btimed?\s*out\b/i.test(rawMessage)) {
+    return { category: 'TIMEOUT', retryable: true, message };
+  }
+  if (err instanceof SecurityViolationError) {
+    return { category: 'AUTHORIZATION', retryable: false, message };
+  }
+  if (err instanceof ValidationError) {
+    return { category: 'VALIDATION', retryable: false, message };
+  }
+  if (/\b429\b|rate[-_\s]?limit|quota/i.test(rawMessage)) {
+    return { category: 'RATE_LIMIT', retryable: true, message };
+  }
+  if (/\bnon[-_\s]?retryable\b|permanent/i.test(rawMessage)) {
+    return { category: 'PERMANENT', retryable: false, message };
+  }
+
+  return { category: 'TRANSIENT', retryable: true, message };
+}
+
+export class BackgroundAgentOrchestrator {
+  private readonly backgroundJobRepo: BackgroundJobRepository;
+  private readonly taskRepo: TaskRepository;
+  private readonly auditRepo: AuditRepository;
+  private readonly coordinator: TaskCoordinator;
+  private readonly authorizer: MemoryAuthorizer;
+  private readonly hostAuthority: HostMemoryAuthority;
+  private readonly maintenanceService?: MemoryMaintenanceService;
+  private readonly customRunners?: ReadonlyMap<string, BackgroundJobCustomRunner>;
+  private readonly logger?: OperationalLogger;
+  private readonly eventBus?: RuntimeEventBus;
+  private readonly maxConcurrentWorkers: number;
+  private readonly pollIntervalMs: number;
+  private readonly defaultMaxRetries: number;
+  private readonly defaultBaseRetryDelayMs: number;
+  private readonly defaultMaxRetryDelayMs: number;
+  private readonly defaultExecutionTimeoutMs: number;
+
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private isStarted: boolean = false;
+  private isStopping: boolean = false;
+  private activeTickPromise: Promise<void> | null = null;
+  private readonly inFlightWorkers = new Set<Promise<void>>();
+  private systemTaskInitialized: boolean = false;
+
+  constructor(options: BackgroundAgentOrchestratorOptions) {
+    this.backgroundJobRepo = options.backgroundJobRepo;
+    this.taskRepo = options.taskRepo;
+    this.auditRepo = options.auditRepo;
+    this.coordinator = options.coordinator;
+    this.authorizer = options.authorizer;
+    this.hostAuthority = options.hostAuthority;
+    this.maintenanceService = options.maintenanceService;
+    this.customRunners = options.customRunners;
+    this.logger = options.logger;
+    this.eventBus = options.eventBus;
+    this.maxConcurrentWorkers = Math.max(1, Math.min(32, options.maxConcurrentWorkers ?? 3));
+    this.pollIntervalMs = Math.max(100, options.pollIntervalMs ?? 500);
+    this.defaultMaxRetries = options.defaultMaxRetries ?? 3;
+    this.defaultBaseRetryDelayMs = options.defaultBaseRetryDelayMs ?? 1000;
+    this.defaultMaxRetryDelayMs = options.defaultMaxRetryDelayMs ?? 60_000;
+    this.defaultExecutionTimeoutMs = options.defaultExecutionTimeoutMs ?? 300_000;
+  }
+
+  public getConcurrency(): number {
+    return this.maxConcurrentWorkers;
+  }
+
+  public async start(now: Date = new Date()): Promise<void> {
+    if (this.isStarted) {
+      return;
+    }
+    this.isStopping = false;
+    this.isStarted = true;
+
+    await this.recoverInterruptedJobs(now);
+
+    this.timer = setInterval(() => {
+      void this.tick();
+    }, this.pollIntervalMs);
+    this.timer.unref?.();
+
+    this.logger?.info('background_orchestrator', 'started', {
+      maxConcurrentWorkers: this.maxConcurrentWorkers,
+      pollIntervalMs: this.pollIntervalMs
+    });
+  }
+
+  public async stop(timeoutMs: number = 5000): Promise<void> {
+    this.isStopping = true;
+    this.isStarted = false;
+
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+
+    const waitWork = async (): Promise<void> => {
+      if (this.activeTickPromise) {
+        await this.activeTickPromise;
+      }
+      if (this.inFlightWorkers.size > 0) {
+        await Promise.allSettled(Array.from(this.inFlightWorkers));
+      }
+    };
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      waitWork(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, Math.max(10, timeoutMs));
+        timer.unref?.();
+      })
+    ]);
+    if (timer) {
+      clearTimeout(timer);
+    }
+
+    this.logger?.info('background_orchestrator', 'stopped');
+  }
+
+  // --- Job Management API ---
+
+  public submitJob(
+    caller: CallerContext,
+    input: CreateBackgroundJobInput,
+    options: { readonly now?: Date; readonly scheduleId?: string; readonly occurrenceId?: string } = {}
+  ): BackgroundJob {
+    const verified = this.verifyCaller(caller, 'WRITE');
+
+    if (!input || typeof input !== 'object') {
+      throw new ValidationError('CreateBackgroundJobInput must be an object.');
+    }
+    if (!input.name || typeof input.name !== 'string' || input.name.trim() === '') {
+      throw new ValidationError('Background job name must not be empty.');
+    }
+    if (!input.goal || typeof input.goal !== 'string' || input.goal.trim() === '') {
+      throw new ValidationError('Background job goal must not be empty.');
+    }
+
+    const jobKind: BackgroundJobKind = input.jobKind ?? 'AGENT_TASK';
+    if (jobKind !== 'AGENT_TASK' && jobKind !== 'MEMORY_MAINTENANCE') {
+      throw new ValidationError(`Unsupported background jobKind '${String(input.jobKind)}'.`);
+    }
+
+    const priority = input.priority ?? 50;
+    if (!Number.isInteger(priority) || priority < 0 || priority > 100) {
+      throw new ValidationError('Background job priority must be an integer between 0 and 100.');
+    }
+
+    const timezone = validateTimezone(input.timezone ?? 'UTC');
+    const now = options.now ?? new Date();
+    const nowIso = now.toISOString();
+    const scheduledFor = input.scheduledFor !== undefined
+      ? parseIsoUtc(input.scheduledFor, 'scheduledFor').toISOString()
+      : nowIso;
+
+    const maxRetries = input.maxRetries ?? this.defaultMaxRetries;
+    const baseRetryDelayMs = input.baseRetryDelayMs ?? this.defaultBaseRetryDelayMs;
+    const maxRetryDelayMs = input.maxRetryDelayMs ?? Math.max(baseRetryDelayMs, this.defaultMaxRetryDelayMs);
+    const executionTimeoutMs = input.executionTimeoutMs ?? this.defaultExecutionTimeoutMs;
+    validateExecutionBudget(maxRetries, baseRetryDelayMs, maxRetryDelayMs, executionTimeoutMs);
+
+    const validatedMaintenance = jobKind === 'MEMORY_MAINTENANCE'
+      ? validateMaintenanceConfig(input.maintenanceConfig)
+      : undefined;
+
+    const idempotencyKey = input.idempotencyKey !== undefined
+      ? input.idempotencyKey.trim()
+      : null;
+    if (input.idempotencyKey !== undefined && idempotencyKey === '') {
+      throw new ValidationError('idempotencyKey must be a non-empty string if provided.');
+    }
+
+    // Idempotency protection: return existing active/completed job in same scope if key already exists
+    if (idempotencyKey) {
+      const existing = this.backgroundJobRepo.getActiveOrCompletedJobByIdempotencyKey(
+        verified.scope.scopeType,
+        verified.scope.scopeId,
+        idempotencyKey
+      );
+      if (existing) {
+        return existing;
+      }
+    }
+
+    const requiresApproval = Boolean(
+      input.requiresApproval ||
+      validatedMaintenance?.proposeArchiveForStale
+    );
+
+    const isDueNow = new Date(scheduledFor).getTime() <= now.getTime();
+    const initialStatus: BackgroundJobStatus = requiresApproval
+      ? 'PAUSED'
+      : isDueNow
+        ? 'SCHEDULED'
+        : 'PENDING';
+
+    const payload = {
+      ...(input.payload ?? {}),
+      ...(validatedMaintenance ? { maintenanceConfig: validatedMaintenance } : {})
+    };
+
+    const job = this.backgroundJobRepo.db.transaction(() => {
+      // Double-check idempotency inside write transaction against concurrent submissions
+      if (idempotencyKey) {
+        const dup = this.backgroundJobRepo.getActiveOrCompletedJobByIdempotencyKey(
+          verified.scope.scopeType,
+          verified.scope.scopeId,
+          idempotencyKey
+        );
+        if (dup) {
+          return dup;
+        }
+      }
+
+      const created = this.backgroundJobRepo.createJob({
+        id: input.id,
+        name: input.name.trim(),
+        jobKind,
+        goal: input.goal.trim(),
+        status: initialStatus,
+        priority,
+        scheduleId: options.scheduleId ?? null,
+        occurrenceId: options.occurrenceId ?? null,
+        scopeType: verified.scope.scopeType,
+        scopeId: verified.scope.scopeId,
+        createdBy: verified.actor,
+        ownerPrincipalId: verified.principalId ?? verified.actor,
+        callerRole: deriveCallerRole(verified),
+        idempotencyKey,
+        timezone,
+        scheduledFor,
+        nextAttemptAt: initialStatus === 'SCHEDULED' ? scheduledFor : null,
+        pausedReason: requiresApproval ? 'Awaiting human approval prior to execution.' : null,
+        requiresApproval,
+        approvalStatus: requiresApproval ? 'PENDING' : 'NOT_REQUIRED',
+        maxRetries,
+        baseRetryDelayMs,
+        maxRetryDelayMs,
+        executionTimeoutMs,
+        payloadJson: Object.keys(payload).length > 0 ? JSON.stringify(payload) : null,
+        createdAt: nowIso
+      });
+
+      this.appendAudit(
+        'BACKGROUND_JOB_CREATED',
+        verified.actor === 'SYSTEM' ? 'SYSTEM' : 'USER',
+        {
+          jobId: created.id,
+          jobKind: created.jobKind,
+          status: created.status,
+          priority: created.priority,
+          scopeType: created.scopeType,
+          scopeId: created.scopeId,
+          ownerPrincipalId: created.ownerPrincipalId,
+          requiresApproval: created.requiresApproval,
+          scheduledFor: created.scheduledFor
+        },
+        created.taskId ?? undefined
+      );
+
+      if (requiresApproval) {
+        this.appendAudit(
+          'BACKGROUND_JOB_APPROVAL_REQUESTED',
+          'POLICY_ENGINE',
+          {
+            jobId: created.id,
+            jobKind: created.jobKind,
+            scopeType: created.scopeType,
+            scopeId: created.scopeId,
+            requestedBy: created.ownerPrincipalId
+          },
+          created.taskId ?? undefined
+        );
+      }
+
+      return created;
+    });
+
+    this.emitJobUpdated(job);
+    return job;
+  }
+
+  public getJob(caller: CallerContext, jobId: string): BackgroundJob {
+    const verified = this.verifyCaller(caller, 'READ');
+    const job = this.backgroundJobRepo.getJobById(jobId);
+    if (!job) {
+      throw new BackgroundJobNotFoundError(jobId);
+    }
+    this.assertJobScope(job, verified);
+    return job;
+  }
+
+  public listJobs(caller: CallerContext, filter: ListBackgroundJobsFilter = {}): BackgroundJob[] {
+    const verified = this.verifyCaller(caller, 'READ');
+    if (filter.scopeType && filter.scopeType !== verified.scope.scopeType) {
+      throw new SecurityViolationError(
+        `Requested scopeType '${filter.scopeType}' does not match caller scope.`,
+        'BACKGROUND_JOB_SCOPE_MISMATCH'
+      );
+    }
+    if (filter.scopeId && filter.scopeId !== verified.scope.scopeId) {
+      throw new SecurityViolationError(
+        `Requested scopeId '${filter.scopeId}' does not match caller scope.`,
+        'BACKGROUND_JOB_SCOPE_MISMATCH'
+      );
+    }
+
+    return this.backgroundJobRepo.listJobs({
+      ...filter,
+      scopeType: verified.scope.scopeType,
+      scopeId: verified.scope.scopeId
+    });
+  }
+
+  public listExecutions(
+    caller: CallerContext,
+    jobId: string,
+    limit: number = 50,
+    offset: number = 0
+  ): BackgroundJobExecution[] {
+    this.getJob(caller, jobId);
+    return this.backgroundJobRepo.listExecutionsByJobId(jobId, limit, offset);
+  }
+
+  public pauseJob(caller: CallerContext, jobId: string, reason: string = 'Paused by caller'): BackgroundJob {
+    const verified = this.verifyCaller(caller, 'WRITE');
+    const existing = this.getJob(caller, jobId);
+    this.assertJobOwnershipOrAdmin(existing, verified, 'pause');
+
+    const updated = this.backgroundJobRepo.db.transaction(() => {
+      const next = this.backgroundJobRepo.pauseJob(jobId, reason);
+      this.appendAudit(
+        'BACKGROUND_JOB_PAUSED',
+        verified.actor === 'SYSTEM' ? 'SYSTEM' : 'USER',
+        {
+          jobId,
+          reason: next.pausedReason,
+          actorPrincipal: verified.principalId ?? verified.actor
+        },
+        next.taskId ?? undefined
+      );
+      return next;
+    });
+
+    this.emitJobUpdated(updated);
+    return updated;
+  }
+
+  public resumeJob(caller: CallerContext, jobId: string, now: Date = new Date()): BackgroundJob {
+    const verified = this.verifyCaller(caller, 'WRITE');
+    const existing = this.getJob(caller, jobId);
+    this.assertJobOwnershipOrAdmin(existing, verified, 'resume');
+
+    if (existing.requiresApproval && existing.approvalStatus !== 'APPROVED') {
+      throw new SecurityViolationError(
+        `Background job '${jobId}' cannot be resumed without human approval (approvalStatus=${existing.approvalStatus}).`,
+        'APPROVAL_REQUIRED'
+      );
+    }
+
+    const nowIso = now.toISOString();
+    const isDue = new Date(existing.scheduledFor).getTime() <= now.getTime();
+    const targetStatus = isDue ? 'SCHEDULED' : 'PENDING';
+
+    const updated = this.backgroundJobRepo.db.transaction(() => {
+      const next = this.backgroundJobRepo.resumeJob(jobId, targetStatus, isDue ? nowIso : existing.scheduledFor, nowIso);
+      this.appendAudit(
+        'BACKGROUND_JOB_RESUMED',
+        verified.actor === 'SYSTEM' ? 'SYSTEM' : 'USER',
+        {
+          jobId,
+          status: next.status,
+          actorPrincipal: verified.principalId ?? verified.actor
+        },
+        next.taskId ?? undefined
+      );
+      return next;
+    });
+
+    this.emitJobUpdated(updated);
+    return updated;
+  }
+
+  public cancelJob(caller: CallerContext, jobId: string, reason: string = 'Cancelled by caller'): BackgroundJob {
+    const verified = this.verifyCaller(caller, 'WRITE');
+    const existing = this.getJob(caller, jobId);
+    this.assertJobOwnershipOrAdmin(existing, verified, 'cancel');
+
+    const updated = this.backgroundJobRepo.db.transaction(() => {
+      const next = this.backgroundJobRepo.cancelJob(jobId, reason);
+      if (next.taskId) {
+        const task = this.taskRepo.getTaskById(next.taskId);
+        if (task && !TaskStateMachine.isTerminal(task.status) && TaskStateMachine.canTransition(task.status, 'CANCELLED')) {
+          this.taskRepo.updateTaskStatus(task.id, task.status, 'CANCELLED', reason);
+        }
+      }
+      this.appendAudit(
+        'BACKGROUND_JOB_CANCELLED',
+        verified.actor === 'SYSTEM' ? 'SYSTEM' : 'USER',
+        {
+          jobId,
+          reason,
+          actorPrincipal: verified.principalId ?? verified.actor
+        },
+        next.taskId ?? undefined
+      );
+      return next;
+    });
+
+    this.emitJobUpdated(updated);
+    return updated;
+  }
+
+  public approveJob(
+    caller: CallerContext,
+    principal: AuthenticatedPrincipal | string,
+    jobId: string,
+    decision: 'APPROVED' | 'REJECTED',
+    now: Date = new Date()
+  ): BackgroundJob {
+    const verified = this.verifyCaller(caller, 'APPROVE');
+    if (decision !== 'APPROVED' && decision !== 'REJECTED') {
+      throw new ValidationError("Approval decision must be 'APPROVED' or 'REJECTED'.");
+    }
+
+    const existing = this.getJob(caller, jobId);
+    const decidedBy = typeof principal === 'string' ? principal : principal.principalId;
+    const nowIso = now.toISOString();
+
+    const updated = this.backgroundJobRepo.db.transaction(() => {
+      const next = this.backgroundJobRepo.recordApprovalDecision(jobId, decision, decidedBy, nowIso);
+      this.appendAudit(
+        'BACKGROUND_JOB_APPROVAL_DECIDED',
+        'USER',
+        {
+          jobId,
+          decision,
+          decidedBy,
+          newStatus: next.status,
+          scopeType: next.scopeType,
+          scopeId: next.scopeId
+        },
+        next.taskId ?? undefined
+      );
+      return next;
+    });
+
+    this.emitJobUpdated(updated);
+    return updated;
+  }
+
+  // --- Execution & Recovery ---
+
+  public async recoverInterruptedJobs(now: Date = new Date()): Promise<void> {
+    const nowIso = now.toISOString();
+    const stuckJobs = this.backgroundJobRepo.listRunningJobs();
+
+    for (const job of stuckJobs) {
+      const runningExec = this.backgroundJobRepo.getLatestRunningExecution(job.id);
+      const execId = runningExec?.id ?? null;
+
+      this.backgroundJobRepo.db.transaction(() => {
+        if (job.attemptCount <= job.maxRetries) {
+          const backoffMs = computeExponentialBackoffMs(
+            Math.max(1, job.attemptCount),
+            job.baseRetryDelayMs,
+            job.maxRetryDelayMs
+          );
+          const nextAttemptAt = new Date(now.getTime() + backoffMs).toISOString();
+          const recovered = this.backgroundJobRepo.scheduleJobRetry(job.id, execId ?? '', {
+            failureCategory: 'CRASH_INTERRUPTED',
+            errorSummary: 'Worker interrupted before job completion; scheduled for bounded recovery retry.',
+            nextAttemptAt,
+            nowIso,
+            executionStatus: 'FAILED'
+          });
+          this.appendAudit(
+            'BACKGROUND_JOB_RECOVERED',
+            'SYSTEM',
+            {
+              jobId: recovered.id,
+              attemptCount: recovered.attemptCount,
+              outcome: 'RETRY_SCHEDULED',
+              nextAttemptAt
+            },
+            recovered.taskId ?? undefined
+          );
+          this.emitJobUpdated(recovered);
+        } else {
+          const failed = this.backgroundJobRepo.failJobPermanently(job.id, execId, {
+            failureCategory: 'CRASH_INTERRUPTED',
+            errorSummary: 'Worker interrupted and max retries exhausted; moved to dead-letter queue.',
+            deadLetter: true,
+            nowIso
+          });
+          this.appendAudit(
+            'BACKGROUND_JOB_DEAD_LETTERED',
+            'SYSTEM',
+            {
+              jobId: failed.id,
+              attemptCount: failed.attemptCount,
+              failureCategory: 'CRASH_INTERRUPTED'
+            },
+            failed.taskId ?? undefined
+          );
+          this.emitJobUpdated(failed);
+        }
+      });
+    }
+  }
+
+  /**
+   * Advances PENDING -> SCHEDULED jobs and dispatches up to `maxConcurrentWorkers`
+   * due jobs concurrently across workers. Awaits all claimed workers for deterministic testing.
+   */
+  public async tick(now: Date = new Date()): Promise<void> {
+    if (this.isStopping || this.activeTickPromise) {
+      return;
+    }
+
+    const promise = this.runTickInternal(now);
+    this.activeTickPromise = promise;
+    try {
+      await promise;
+    } finally {
+      if (this.activeTickPromise === promise) {
+        this.activeTickPromise = null;
+      }
+    }
+  }
+
+  private async runTickInternal(now: Date): Promise<void> {
+    const nowIso = now.toISOString();
+
+    // 1. Transition PENDING jobs whose scheduledFor <= now into SCHEDULED
+    const promoted = this.backgroundJobRepo.promoteDuePendingJobs(nowIso);
+    for (const job of promoted) {
+      this.appendAudit(
+        'BACKGROUND_JOB_SCHEDULED',
+        'SYSTEM',
+        { jobId: job.id, scheduledFor: job.scheduledFor, priority: job.priority },
+        job.taskId ?? undefined
+      );
+      this.emitJobUpdated(job);
+    }
+
+    // 2. Claim up to maxConcurrentWorkers due jobs atomically
+    const claimedBatch: ClaimedBackgroundJob[] = [];
+    for (let i = 0; i < this.maxConcurrentWorkers; i++) {
+      if (this.isStopping) {
+        break;
+      }
+      const workerId = `worker-${i + 1}-${randomUUID().slice(0, 8)}`;
+      const claimed = this.backgroundJobRepo.tryClaimNextJob(workerId, nowIso);
+      if (!claimed) {
+        break;
+      }
+      claimedBatch.push(claimed);
+    }
+
+    if (claimedBatch.length === 0) {
+      return;
+    }
+
+    // 3. Execute claimed jobs concurrently within bounded worker pool
+    const workerPromises = claimedBatch.map((item) => {
+      const p = this.executeClaimedJob(item, now).finally(() => {
+        this.inFlightWorkers.delete(p);
+      });
+      this.inFlightWorkers.add(p);
+      return p;
+    });
+
+    await Promise.all(workerPromises);
+  }
+
+  private async executeClaimedJob(claimed: ClaimedBackgroundJob, now: Date): Promise<void> {
+    const { job, execution } = claimed;
+    const startIso = new Date().toISOString();
+
+    this.appendAudit(
+      'BACKGROUND_JOB_STARTED',
+      'SYSTEM',
+      {
+        jobId: job.id,
+        executionId: execution.id,
+        attemptNumber: execution.attemptNumber,
+        workerId: execution.workerId,
+        jobKind: job.jobKind
+      },
+      job.taskId ?? undefined
+    );
+    this.emitJobUpdated(job);
+
+    // Ensure a host-attested task exists in the exact owner scope so agent execution cannot escalate privileges
+    let taskId = job.taskId;
+    if (!taskId) {
+      const createdTask = this.hostAuthority.createTask(this.taskRepo, {
+        id: `bg_${job.id}_a${execution.attemptNumber}`,
+        goal: job.goal,
+        scope: { scopeType: job.scopeType, scopeId: job.scopeId },
+        ...(job.ownerPrincipalId ? { principalId: job.ownerPrincipalId } : {}),
+        metadata: {
+          backgroundJobId: job.id,
+          attemptNumber: execution.attemptNumber,
+          jobKind: job.jobKind,
+          ...(job.scheduleId ? { scheduleId: job.scheduleId } : {})
+        }
+      });
+      taskId = createdTask.id;
+      this.backgroundJobRepo.updateJobTaskLink(job.id, taskId, execution.id, startIso);
+    }
+
+    // Derive strictly non-escalating AGENT caller locked to the task's verified scope (READ + WRITE only)
+    const agentCaller = this.authorizer.authorizeAgent({
+      taskId,
+      agentId: `bg-${execution.workerId}`
+    });
+
+    const controller = new AbortController();
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timeoutHandle = setTimeout(() => {
+        const err = new JobTimeoutError(job.executionTimeoutMs);
+        controller.abort(err);
+        reject(err);
+      }, job.executionTimeoutMs);
+      timeoutHandle.unref?.();
+    });
+
+    try {
+      const result = await Promise.race([
+        this.runJobBody(job, execution, taskId, agentCaller, controller.signal, now),
+        timeoutPromise
+      ]);
+
+      // Job body might transition into PAUSED if an internal task requested human approval
+      const refreshed = this.backgroundJobRepo.getJobById(job.id);
+      if (refreshed && (refreshed.status === 'PAUSED' || refreshed.status === 'CANCELLED')) {
+        return;
+      }
+
+      const endIso = new Date().toISOString();
+      const completed = this.backgroundJobRepo.completeJobSuccess(
+        job.id,
+        execution.id,
+        result ? JSON.stringify(result) : null,
+        endIso
+      );
+
+      this.appendAudit(
+        'BACKGROUND_JOB_COMPLETED',
+        'SYSTEM',
+        {
+          jobId: completed.id,
+          executionId: execution.id,
+          attemptNumber: execution.attemptNumber,
+          taskId
+        },
+        taskId
+      );
+      this.emitJobUpdated(completed);
+    } catch (err) {
+      const endDate = new Date();
+      const endIso = endDate.toISOString();
+      const classified = categorizeBackgroundFailure(err);
+
+      const currentJob = this.backgroundJobRepo.getJobById(job.id);
+      if (!currentJob || currentJob.status === 'CANCELLED') {
+        return;
+      }
+
+      // Retry if failure is retryable and retry budget remains (attemptCount starts at 1, retry allowed while attemptCount <= maxRetries)
+      if (classified.retryable && job.attemptCount <= job.maxRetries) {
+        const delayMs = computeExponentialBackoffMs(
+          job.attemptCount,
+          job.baseRetryDelayMs,
+          job.maxRetryDelayMs
+        );
+        const nextAttemptAt = new Date(now.getTime() + delayMs).toISOString();
+        const retrying = this.backgroundJobRepo.scheduleJobRetry(job.id, execution.id, {
+          failureCategory: classified.category,
+          errorSummary: classified.message,
+          nextAttemptAt,
+          nowIso: endIso
+        });
+        this.appendAudit(
+          'BACKGROUND_JOB_RETRY_SCHEDULED',
+          'SYSTEM',
+          {
+            jobId: retrying.id,
+            executionId: execution.id,
+            attemptNumber: execution.attemptNumber,
+            failureCategory: classified.category,
+            delayMs,
+            nextAttemptAt
+          },
+          taskId
+        );
+        this.emitJobUpdated(retrying);
+      } else {
+        const failed = this.backgroundJobRepo.failJobPermanently(job.id, execution.id, {
+          failureCategory: classified.category,
+          errorSummary: classified.message,
+          deadLetter: true,
+          nowIso: endIso
+        });
+        this.appendAudit(
+          'BACKGROUND_JOB_FAILED',
+          'SYSTEM',
+          {
+            jobId: failed.id,
+            executionId: execution.id,
+            attemptNumber: execution.attemptNumber,
+            failureCategory: classified.category,
+            deadLettered: true
+          },
+          taskId
+        );
+        this.appendAudit(
+          'BACKGROUND_JOB_DEAD_LETTERED',
+          'SYSTEM',
+          {
+            jobId: failed.id,
+            failureCategory: classified.category,
+            attemptCount: failed.attemptCount
+          },
+          taskId
+        );
+        this.emitJobUpdated(failed);
+      }
+    } finally {
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+      }
+    }
+  }
+
+  private async runJobBody(
+    job: BackgroundJob,
+    execution: BackgroundJobExecution,
+    taskId: string,
+    agentCaller: CallerContext,
+    signal: AbortSignal,
+    now: Date
+  ): Promise<Record<string, unknown>> {
+    const payload = job.payloadJson
+      ? (JSON.parse(job.payloadJson) as Record<string, unknown>)
+      : {};
+
+    const customRunnerKey = typeof payload.runner === 'string' ? payload.runner : undefined;
+    if (customRunnerKey && this.customRunners?.has(customRunnerKey)) {
+      const out = await this.customRunners.get(customRunnerKey)!({
+        job,
+        execution,
+        agentCaller,
+        signal,
+        now
+      });
+      return (out ?? { ok: true }) as Record<string, unknown>;
+    }
+
+    if (job.jobKind === 'MEMORY_MAINTENANCE') {
+      if (!this.maintenanceService) {
+        throw new ValidationError('MemoryMaintenanceService is not configured on BackgroundAgentOrchestrator.');
+      }
+      const config = payload.maintenanceConfig as MemoryMaintenanceConfig | undefined;
+      const report = await this.maintenanceService.runMaintenance(agentCaller, {
+        jobId: job.id,
+        scheduleId: job.scheduleId,
+        config,
+        now,
+        throwOnTransientFailure: job.maxRetries > 0
+      });
+      return {
+        reportId: report.id,
+        status: report.status,
+        summary: report.summary
+      };
+    }
+
+    // Default AGENT_TASK: run via coordinator cleanly within attested task scope
+    const finalTask: Task = await this.coordinator.runToCompletion(taskId);
+    if (signal.aborted) {
+      throw signal.reason ?? new JobTimeoutError(job.executionTimeoutMs);
+    }
+
+    if (finalTask.status === 'AWAITING_APPROVAL') {
+      this.backgroundJobRepo.pauseJob(
+        job.id,
+        'Linked agent task is awaiting human approval.',
+        execution.id,
+        'AWAITING_APPROVAL',
+        new Date().toISOString()
+      );
+      this.eventBus?.emit({
+        type: 'approval.requested',
+        scope: { scopeType: job.scopeType, scopeId: job.scopeId },
+        taskId: finalTask.id,
+        data: { jobId: job.id, executionId: execution.id }
+      });
+      return { taskId: finalTask.id, status: finalTask.status };
+    }
+
+    if (finalTask.status !== 'COMPLETED') {
+      throw new Error(finalTask.errorSummary ?? `Agent task ended with status '${finalTask.status}'.`);
+    }
+
+    return {
+      taskId: finalTask.id,
+      status: finalTask.status,
+      completedAt: finalTask.completedAt
+    };
+  }
+
+  private verifyCaller(
+    caller: CallerContext,
+    permission: 'READ' | 'WRITE' | 'APPROVE'
+  ): CallerContext {
+    const verified = this.authorizer.verify(caller);
+    validateScope(verified.scope.scopeType, verified.scope.scopeId);
+
+    const perms = verified.permissions instanceof Set
+      ? verified.permissions
+      : new Set(verified.permissions);
+
+    if (!perms.has(permission)) {
+      throw new SecurityViolationError(
+        `Caller '${verified.actor}' lacks '${permission}' permission for background job operation.`,
+        'PERMISSION_DENIED'
+      );
+    }
+    return verified;
+  }
+
+  private assertJobScope(job: BackgroundJob, caller: CallerContext): void {
+    if (job.scopeType !== caller.scope.scopeType || job.scopeId !== caller.scope.scopeId) {
+      throw new SecurityViolationError(
+        `Background job '${job.id}' belongs to scope '${job.scopeType}:${job.scopeId}', not caller scope '${caller.scope.scopeType}:${caller.scope.scopeId}'.`,
+        'BACKGROUND_JOB_SCOPE_MISMATCH'
+      );
+    }
+  }
+
+  private assertJobOwnershipOrAdmin(
+    job: BackgroundJob,
+    caller: CallerContext,
+    action: string
+  ): void {
+    const perms = caller.permissions instanceof Set ? caller.permissions : new Set(caller.permissions);
+    const isAdmin = perms.has('APPROVE') && perms.has('DELETE');
+    const callerOwner = caller.principalId ?? caller.actor;
+    if (job.ownerPrincipalId && callerOwner !== job.ownerPrincipalId && !isAdmin && caller.actor !== 'SYSTEM') {
+      throw new SecurityViolationError(
+        `Caller '${callerOwner}' is not the owner of background job '${job.id}' and cannot '${action}' it.`,
+        'BACKGROUND_JOB_OWNERSHIP_VIOLATION'
+      );
+    }
+  }
+
+  private emitJobUpdated(job: BackgroundJob): void {
+    this.eventBus?.emit({
+      type: 'background_job.updated',
+      scope: { scopeType: job.scopeType, scopeId: job.scopeId },
+      scheduleId: job.scheduleId ?? undefined,
+      taskId: job.taskId ?? undefined,
+      data: { job }
+    });
+  }
+
+  private appendAudit(
+    eventType:
+      | 'BACKGROUND_JOB_CREATED'
+      | 'BACKGROUND_JOB_SCHEDULED'
+      | 'BACKGROUND_JOB_STARTED'
+      | 'BACKGROUND_JOB_RETRY_SCHEDULED'
+      | 'BACKGROUND_JOB_PAUSED'
+      | 'BACKGROUND_JOB_RESUMED'
+      | 'BACKGROUND_JOB_CANCELLED'
+      | 'BACKGROUND_JOB_COMPLETED'
+      | 'BACKGROUND_JOB_FAILED'
+      | 'BACKGROUND_JOB_DEAD_LETTERED'
+      | 'BACKGROUND_JOB_APPROVAL_REQUESTED'
+      | 'BACKGROUND_JOB_APPROVAL_DECIDED'
+      | 'BACKGROUND_JOB_RECOVERED',
+    actor: 'USER' | 'SYSTEM' | 'POLICY_ENGINE',
+    details: Record<string, unknown>,
+    preferredTaskId?: string
+  ): void {
+    const taskId = preferredTaskId ?? this.getOrCreateSystemTaskId();
+    this.auditRepo.appendEvent({
+      taskId,
+      eventType,
+      actor,
+      details
+    });
+  }
+
+  private getOrCreateSystemTaskId(): string {
+    if (!this.systemTaskInitialized) {
+      const existing = this.taskRepo.getTaskById(SYSTEM_BG_TASK_ID);
+      if (!existing) {
+        this.hostAuthority.createTask(this.taskRepo, {
+          id: SYSTEM_BG_TASK_ID,
+          goal: 'System background job orchestrator audit anchor',
+          scope: { scopeType: 'GLOBAL', scopeId: 'default' }
+        });
+      }
+      this.systemTaskInitialized = true;
+    }
+    return SYSTEM_BG_TASK_ID;
+  }
+}

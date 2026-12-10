@@ -12,13 +12,19 @@ import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import type {
   ApprovalDecision,
+  BackgroundJobApprovalStatus,
+  BackgroundJobKind,
+  BackgroundJobStatus,
   ClaimConflictType,
   ConversationMessageRole,
   ConversationStatus,
+  CreateBackgroundJobInput,
   CreateScheduleInput,
   ImportConflictStrategy,
   MemoryCategory,
   MemoryExportBundle,
+  MemoryMaintenanceConfig,
+  MemoryMaintenanceOperation,
   MemoryStatus,
   MissedRunPolicy,
   ProposalDecision,
@@ -57,7 +63,10 @@ const BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
   'include-archived',
   'include-historical',
   'dry-run',
-  'hard'
+  'hard',
+  'require-approval',
+  'paused',
+  'dead-lettered'
 ]);
 
 function parseArgv(argv: readonly string[]): ParsedArgs {
@@ -127,6 +136,10 @@ function getIntFlag(flags: Map<string, string | boolean>, key: string): number |
     throw new ValidationError(`Flag '--${key}' must be a non-negative integer.`);
   }
   return n;
+}
+
+function getBoolFlag(flags: Map<string, string | boolean>, key: string): boolean {
+  return flags.get(key) === true;
 }
 
 function parseConflictFlags(flags: Map<string, string | boolean>): {
@@ -214,13 +227,25 @@ function renderHelp(): string {
     '  memory export [--category <cat>] [--include-archived] [--out <file>]',
     '  memory import <file> [--strategy <FAIL|SKIP|OVERWRITE>]',
     '  memory purge [--ids a,b | --older-than <iso>] [--dry-run] [--max-batch <n>]',
-    '  schedule create --name <name> --goal <goal> (--run-at <iso> | --interval-ms <ms>) [--start-at <iso>] [--missed <SKIP|RUN_ONCE>]',
-    '  schedule list [--status <ACTIVE|PAUSED|COMPLETED|CANCELLED>]',
+    '  schedule create --name <name> --goal <goal> (--run-at <iso> | --interval-ms <ms> | --cron <expr>) [--timezone <tz>] [--priority <0-100>] [--job-kind <AGENT_TASK|MEMORY_MAINTENANCE>] [--operations <ops>] [--max-retries <n>] [--timeout-ms <ms>] [--require-approval] [--paused] [--start-at <iso>] [--missed <SKIP|RUN_ONCE>]',
+    '  schedule list [--status <ACTIVE|PAUSED|COMPLETED|CANCELLED>] [--job-kind <AGENT_TASK|MEMORY_MAINTENANCE>]',
     '  schedule get <id>',
     '  schedule occurrences <id> [--limit <n>]',
     '  schedule pause <id> [--reason <text>]',
     '  schedule resume <id>',
+    '  schedule activate <id>',
+    '  schedule deactivate <id> [--reason <text>]',
     '  schedule cancel <id>',
+    '  background create --name <name> --goal <goal> [--job-kind <AGENT_TASK|MEMORY_MAINTENANCE>] [--operations <ops>] [--scheduled-for <iso>] [--timezone <tz>] [--priority <0-100>] [--idempotency-key <key>] [--max-retries <n>] [--timeout-ms <ms>] [--require-approval]',
+    '  background list [--status <status>] [--job-kind <kind>] [--dead-lettered] [--limit <n>] [--offset <n>]',
+    '  background get <id>',
+    '  background history <id> [--limit <n>] [--offset <n>]',
+    '  background pause <id> [--reason <text>]',
+    '  background resume <id>',
+    '  background cancel <id> [--reason <text>]',
+    '  background approve <id> [--reject]',
+    '  background reports [--job-id <id>] [--schedule-id <id>] [--limit <n>] [--offset <n>]',
+    '  background report <id>',
     '  conversation create [--title <title>] [--agent <agentId>]',
     '  conversation list [--status <ACTIVE|ARCHIVED>] [--agent <agentId>] [--limit <n>]',
     '  conversation get <id> [--limit <n>]',
@@ -230,6 +255,101 @@ function renderHelp(): string {
     '  conversation delete <id> [--hard]',
     '  conversation messages <id> [--limit <n>] [--offset <n>] [--order <ASC|DESC>]'
   ].join('\n');
+}
+
+function parseMaintenanceConfigFlags(flags: Map<string, string | boolean>): MemoryMaintenanceConfig | undefined {
+  const opsRaw = getStringFlag(flags, 'operations');
+  const staleDays = getIntFlag(flags, 'stale-days');
+  const memoryIdsRaw = getStringFlag(flags, 'memory-ids');
+  const maxItems = getIntFlag(flags, 'max-items');
+  if (!opsRaw && staleDays === undefined && !memoryIdsRaw && maxItems === undefined) {
+    return undefined;
+  }
+  const operations = opsRaw
+    ? opsRaw.split(',').map((s) => s.trim()).filter(Boolean) as MemoryMaintenanceOperation[]
+    : undefined;
+  const memoryIds = memoryIdsRaw
+    ? memoryIdsRaw.split(',').map((s) => s.trim()).filter(Boolean)
+    : undefined;
+  return {
+    ...(operations ? { operations } : {}),
+    ...(memoryIds ? { memoryIds } : {}),
+    ...(staleDays !== undefined ? { staleAfterDays: staleDays } : {}),
+    ...(maxItems !== undefined ? { maxItems } : {})
+  };
+}
+
+function parseScheduleCreateFlags(flags: Map<string, string | boolean>): CreateScheduleInput {
+  const name = requireArg(getStringFlag(flags, 'name'), '--name');
+  const goal = requireArg(getStringFlag(flags, 'goal'), '--goal');
+  const runAt = getStringFlag(flags, 'run-at');
+  const intervalMs = getIntFlag(flags, 'interval-ms');
+  const cronExpression = getStringFlag(flags, 'cron');
+  const startAt = getStringFlag(flags, 'start-at');
+  const timezone = getStringFlag(flags, 'timezone');
+  const priority = getIntFlag(flags, 'priority');
+  const jobKind = getStringFlag(flags, 'job-kind') as BackgroundJobKind | undefined;
+  const maxRetries = getIntFlag(flags, 'max-retries');
+  const executionTimeoutMs = getIntFlag(flags, 'timeout-ms');
+  const requireApproval = getBoolFlag(flags, 'require-approval');
+  const paused = getBoolFlag(flags, 'paused');
+  const missedRunPolicy = getStringFlag(flags, 'missed') as MissedRunPolicy | undefined;
+  const maintenanceConfig = parseMaintenanceConfigFlags(flags);
+
+  const scheduleType = cronExpression !== undefined
+    ? 'CRON'
+    : intervalMs !== undefined
+      ? 'INTERVAL'
+      : 'ONE_TIME';
+
+  return {
+    name,
+    goal,
+    scheduleType,
+    ...(runAt !== undefined ? { runAt } : {}),
+    ...(intervalMs !== undefined ? { intervalMs } : {}),
+    ...(cronExpression !== undefined ? { cronExpression } : {}),
+    ...(startAt !== undefined ? { startAt } : {}),
+    ...(timezone !== undefined ? { timezone } : {}),
+    ...(priority !== undefined ? { priority } : {}),
+    ...(jobKind !== undefined ? { jobKind } : {}),
+    ...(maintenanceConfig !== undefined ? { maintenanceConfig } : {}),
+    ...(maxRetries !== undefined ? { maxRetries } : {}),
+    ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
+    ...(requireApproval ? { requireApproval: true } : {}),
+    ...(paused ? { active: false } : {}),
+    ...(missedRunPolicy !== undefined ? { missedRunPolicy } : {})
+  };
+}
+
+function parseBackgroundCreateFlags(flags: Map<string, string | boolean>): CreateBackgroundJobInput {
+  const name = requireArg(getStringFlag(flags, 'name'), '--name');
+  const goal = requireArg(getStringFlag(flags, 'goal'), '--goal');
+  const jobKind = getStringFlag(flags, 'job-kind') as BackgroundJobKind | undefined;
+  const scheduledFor = getStringFlag(flags, 'scheduled-for');
+  const timezone = getStringFlag(flags, 'timezone');
+  const priority = getIntFlag(flags, 'priority');
+  const idempotencyKey = getStringFlag(flags, 'idempotency-key');
+  const maxRetries = getIntFlag(flags, 'max-retries');
+  const baseRetryDelayMs = getIntFlag(flags, 'base-delay-ms');
+  const executionTimeoutMs = getIntFlag(flags, 'timeout-ms');
+  const requireApproval = getBoolFlag(flags, 'require-approval');
+  const maintenanceConfig = parseMaintenanceConfigFlags(flags);
+
+  return {
+    name,
+    goal,
+    ...(jobKind !== undefined ? { jobKind } : {}),
+    ...(scheduledFor !== undefined ? { scheduledFor } : {}),
+    ...(timezone !== undefined ? { timezone } : {}),
+    ...(priority !== undefined ? { priority } : {}),
+    ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+    ...(maxRetries !== undefined ? { maxRetries } : {}),
+    ...(baseRetryDelayMs !== undefined ? { baseRetryDelayMs } : {}),
+    ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
+    ...(requireApproval ? { requiresApproval: true } : {}),
+    ...(maintenanceConfig !== undefined ? { maintenanceConfig } : {})
+  };
 }
 
 async function callHttpApi(
@@ -650,27 +770,15 @@ async function executeLocalCommand(
   if (cmd === 'schedule') {
     const sub = requireArg(positionals[1], 'schedule subcommand');
     if (sub === 'create') {
-      const name = requireArg(getStringFlag(flags, 'name'), '--name');
-      const goal = requireArg(getStringFlag(flags, 'goal'), '--goal');
-      const runAt = getStringFlag(flags, 'run-at');
-      const intervalMs = getIntFlag(flags, 'interval-ms');
-      const startAt = getStringFlag(flags, 'start-at');
-      const missedRunPolicy = getStringFlag(flags, 'missed') as MissedRunPolicy | undefined;
-      const input: CreateScheduleInput = {
-        name,
-        goal,
-        scheduleType: intervalMs !== undefined ? 'INTERVAL' : 'ONE_TIME',
-        ...(runAt !== undefined ? { runAt } : {}),
-        ...(intervalMs !== undefined ? { intervalMs } : {}),
-        ...(startAt !== undefined ? { startAt } : {}),
-        ...(missedRunPolicy !== undefined ? { missedRunPolicy } : {})
-      };
+      const input = parseScheduleCreateFlags(flags);
       return { schedule: runtime.createSchedule(caller, input) };
     }
     if (sub === 'list') {
       const status = getStringFlag(flags, 'status') as ScheduleStatus | undefined;
+      const jobKind = getStringFlag(flags, 'job-kind') as BackgroundJobKind | undefined;
       const limit = getIntFlag(flags, 'limit');
-      return { schedules: runtime.listSchedules(caller, { status, limit }) };
+      const offset = getIntFlag(flags, 'offset');
+      return { schedules: runtime.listSchedules(caller, { status, jobKind, limit, offset }) };
     }
     if (sub === 'get') {
       const id = requireArg(positionals[2], 'scheduleId');
@@ -679,14 +787,15 @@ async function executeLocalCommand(
     if (sub === 'occurrences') {
       const id = requireArg(positionals[2], 'scheduleId');
       const limit = getIntFlag(flags, 'limit') ?? 50;
-      return { occurrences: runtime.listScheduleOccurrences(caller, id, limit, 0) };
+      const offset = getIntFlag(flags, 'offset') ?? 0;
+      return { occurrences: runtime.listScheduleOccurrences(caller, id, limit, offset) };
     }
-    if (sub === 'pause') {
+    if (sub === 'pause' || sub === 'deactivate') {
       const id = requireArg(positionals[2], 'scheduleId');
       const reason = getStringFlag(flags, 'reason');
       return { schedule: runtime.pauseSchedule(caller, id, reason) };
     }
-    if (sub === 'resume') {
+    if (sub === 'resume' || sub === 'activate') {
       const id = requireArg(positionals[2], 'scheduleId');
       return { schedule: runtime.resumeSchedule(caller, id) };
     }
@@ -695,6 +804,77 @@ async function executeLocalCommand(
       return { schedule: runtime.cancelSchedule(caller, id) };
     }
     throw new ValidationError(`Unknown schedule subcommand '${sub}'.`);
+  }
+
+  if (cmd === 'background') {
+    const sub = requireArg(positionals[1], 'background subcommand');
+    if (sub === 'create') {
+      const input = parseBackgroundCreateFlags(flags);
+      return { job: runtime.submitBackgroundJob(caller, input) };
+    }
+    if (sub === 'list') {
+      const status = getStringFlag(flags, 'status') as BackgroundJobStatus | undefined;
+      const jobKind = getStringFlag(flags, 'job-kind') as BackgroundJobKind | undefined;
+      const scheduleId = getStringFlag(flags, 'schedule-id');
+      const approvalStatus = getStringFlag(flags, 'approval-status') as BackgroundJobApprovalStatus | undefined;
+      const deadLettered = getBoolFlag(flags, 'dead-lettered') ? true : undefined;
+      const limit = getIntFlag(flags, 'limit');
+      const offset = getIntFlag(flags, 'offset');
+      return {
+        jobs: runtime.listBackgroundJobs(caller, {
+          status,
+          jobKind,
+          scheduleId,
+          approvalStatus,
+          deadLettered,
+          limit,
+          offset
+        })
+      };
+    }
+    if (sub === 'get') {
+      const id = requireArg(positionals[2], 'jobId');
+      return { job: runtime.getBackgroundJob(caller, id) };
+    }
+    if (sub === 'history') {
+      const id = requireArg(positionals[2], 'jobId');
+      const limit = getIntFlag(flags, 'limit') ?? 50;
+      const offset = getIntFlag(flags, 'offset') ?? 0;
+      return { executions: runtime.listBackgroundJobExecutions(caller, id, limit, offset) };
+    }
+    if (sub === 'pause') {
+      const id = requireArg(positionals[2], 'jobId');
+      const reason = getStringFlag(flags, 'reason');
+      return { job: runtime.pauseBackgroundJob(caller, id, reason) };
+    }
+    if (sub === 'resume') {
+      const id = requireArg(positionals[2], 'jobId');
+      return { job: runtime.resumeBackgroundJob(caller, id) };
+    }
+    if (sub === 'cancel') {
+      const id = requireArg(positionals[2], 'jobId');
+      const reason = getStringFlag(flags, 'reason');
+      return { job: runtime.cancelBackgroundJob(caller, id, reason) };
+    }
+    if (sub === 'approve') {
+      const id = requireArg(positionals[2], 'jobId');
+      const reject = getBoolFlag(flags, 'reject');
+      const decision: 'APPROVED' | 'REJECTED' = reject ? 'REJECTED' : 'APPROVED';
+      const principalId = caller.principalId ?? caller.actor;
+      return { job: runtime.approveBackgroundJob(caller, principalId, id, decision) };
+    }
+    if (sub === 'reports') {
+      const jobId = getStringFlag(flags, 'job-id');
+      const scheduleId = getStringFlag(flags, 'schedule-id');
+      const limit = getIntFlag(flags, 'limit');
+      const offset = getIntFlag(flags, 'offset');
+      return { reports: runtime.listMaintenanceReports(caller, { jobId, scheduleId, limit, offset }) };
+    }
+    if (sub === 'report') {
+      const id = requireArg(positionals[2], 'reportId');
+      return { report: runtime.getMaintenanceReport(caller, id) };
+    }
+    throw new ValidationError(`Unknown background subcommand '${sub}'.`);
   }
 
   if (cmd === 'conversation') {
@@ -1065,28 +1245,19 @@ async function executeRemoteCommand(
   if (cmd === 'schedule') {
     const sub = requireArg(positionals[1], 'schedule subcommand');
     if (sub === 'create') {
-      const name = requireArg(getStringFlag(flags, 'name'), '--name');
-      const goal = requireArg(getStringFlag(flags, 'goal'), '--goal');
-      const runAt = getStringFlag(flags, 'run-at');
-      const intervalMs = getIntFlag(flags, 'interval-ms');
-      const startAt = getStringFlag(flags, 'start-at');
-      const missedRunPolicy = getStringFlag(flags, 'missed');
-      return await callHttpApi(serverUrl, 'POST', '/api/schedules', token, scopeSpec, {
-        name,
-        goal,
-        scheduleType: intervalMs !== undefined ? 'INTERVAL' : 'ONE_TIME',
-        ...(runAt !== undefined ? { runAt } : {}),
-        ...(intervalMs !== undefined ? { intervalMs } : {}),
-        ...(startAt !== undefined ? { startAt } : {}),
-        ...(missedRunPolicy !== undefined ? { missedRunPolicy } : {})
-      });
+      const input = parseScheduleCreateFlags(flags);
+      return await callHttpApi(serverUrl, 'POST', '/api/schedules', token, scopeSpec, input);
     }
     if (sub === 'list') {
       const qs = new URLSearchParams();
       const status = getStringFlag(flags, 'status');
+      const jobKind = getStringFlag(flags, 'job-kind');
       const limit = getIntFlag(flags, 'limit');
+      const offset = getIntFlag(flags, 'offset');
       if (status) qs.set('status', status);
+      if (jobKind) qs.set('jobKind', jobKind);
       if (limit !== undefined) qs.set('limit', String(limit));
+      if (offset !== undefined) qs.set('offset', String(offset));
       const suffix = qs.toString() ? `?${qs.toString()}` : '';
       return await callHttpApi(serverUrl, 'GET', `/api/schedules${suffix}`, token, scopeSpec);
     }
@@ -1097,35 +1268,149 @@ async function executeRemoteCommand(
     if (sub === 'occurrences') {
       const id = requireArg(positionals[2], 'scheduleId');
       const limit = getIntFlag(flags, 'limit') ?? 50;
+      const offset = getIntFlag(flags, 'offset') ?? 0;
       return await callHttpApi(
         serverUrl,
         'GET',
-        `/api/schedules/${encodeURIComponent(id)}/occurrences?limit=${limit}`,
+        `/api/schedules/${encodeURIComponent(id)}/occurrences?limit=${limit}&offset=${offset}`,
         token,
         scopeSpec
       );
     }
-    if (sub === 'pause') {
+    if (sub === 'pause' || sub === 'deactivate') {
       const id = requireArg(positionals[2], 'scheduleId');
       const reason = getStringFlag(flags, 'reason');
       return await callHttpApi(
         serverUrl,
         'POST',
-        `/api/schedules/${encodeURIComponent(id)}/pause`,
+        `/api/schedules/${encodeURIComponent(id)}/${sub === 'deactivate' ? 'deactivate' : 'pause'}`,
         token,
         scopeSpec,
         reason ? { reason } : {}
       );
     }
-    if (sub === 'resume') {
+    if (sub === 'resume' || sub === 'activate') {
       const id = requireArg(positionals[2], 'scheduleId');
-      return await callHttpApi(serverUrl, 'POST', `/api/schedules/${encodeURIComponent(id)}/resume`, token, scopeSpec, {});
+      return await callHttpApi(
+        serverUrl,
+        'POST',
+        `/api/schedules/${encodeURIComponent(id)}/${sub === 'activate' ? 'activate' : 'resume'}`,
+        token,
+        scopeSpec,
+        {}
+      );
     }
     if (sub === 'cancel') {
       const id = requireArg(positionals[2], 'scheduleId');
       return await callHttpApi(serverUrl, 'POST', `/api/schedules/${encodeURIComponent(id)}/cancel`, token, scopeSpec, {});
     }
     throw new ValidationError(`Unknown schedule subcommand '${sub}'.`);
+  }
+
+  if (cmd === 'background') {
+    const sub = requireArg(positionals[1], 'background subcommand');
+    if (sub === 'create') {
+      const input = parseBackgroundCreateFlags(flags);
+      return await callHttpApi(serverUrl, 'POST', '/api/background/jobs', token, scopeSpec, input);
+    }
+    if (sub === 'list') {
+      const qs = new URLSearchParams();
+      const status = getStringFlag(flags, 'status');
+      const jobKind = getStringFlag(flags, 'job-kind');
+      const scheduleId = getStringFlag(flags, 'schedule-id');
+      const approvalStatus = getStringFlag(flags, 'approval-status');
+      const limit = getIntFlag(flags, 'limit');
+      const offset = getIntFlag(flags, 'offset');
+      if (status) qs.set('status', status);
+      if (jobKind) qs.set('jobKind', jobKind);
+      if (scheduleId) qs.set('scheduleId', scheduleId);
+      if (approvalStatus) qs.set('approvalStatus', approvalStatus);
+      if (getBoolFlag(flags, 'dead-lettered')) qs.set('deadLettered', 'true');
+      if (limit !== undefined) qs.set('limit', String(limit));
+      if (offset !== undefined) qs.set('offset', String(offset));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return await callHttpApi(serverUrl, 'GET', `/api/background/jobs${suffix}`, token, scopeSpec);
+    }
+    if (sub === 'get') {
+      const id = requireArg(positionals[2], 'jobId');
+      return await callHttpApi(serverUrl, 'GET', `/api/background/jobs/${encodeURIComponent(id)}`, token, scopeSpec);
+    }
+    if (sub === 'history') {
+      const id = requireArg(positionals[2], 'jobId');
+      const limit = getIntFlag(flags, 'limit') ?? 50;
+      const offset = getIntFlag(flags, 'offset') ?? 0;
+      return await callHttpApi(
+        serverUrl,
+        'GET',
+        `/api/background/jobs/${encodeURIComponent(id)}/executions?limit=${limit}&offset=${offset}`,
+        token,
+        scopeSpec
+      );
+    }
+    if (sub === 'pause') {
+      const id = requireArg(positionals[2], 'jobId');
+      const reason = getStringFlag(flags, 'reason');
+      return await callHttpApi(
+        serverUrl,
+        'POST',
+        `/api/background/jobs/${encodeURIComponent(id)}/pause`,
+        token,
+        scopeSpec,
+        reason ? { reason } : {}
+      );
+    }
+    if (sub === 'resume') {
+      const id = requireArg(positionals[2], 'jobId');
+      return await callHttpApi(serverUrl, 'POST', `/api/background/jobs/${encodeURIComponent(id)}/resume`, token, scopeSpec, {});
+    }
+    if (sub === 'cancel') {
+      const id = requireArg(positionals[2], 'jobId');
+      const reason = getStringFlag(flags, 'reason');
+      return await callHttpApi(
+        serverUrl,
+        'POST',
+        `/api/background/jobs/${encodeURIComponent(id)}/cancel`,
+        token,
+        scopeSpec,
+        reason ? { reason } : {}
+      );
+    }
+    if (sub === 'approve') {
+      const id = requireArg(positionals[2], 'jobId');
+      const decision = getBoolFlag(flags, 'reject') ? 'REJECTED' : 'APPROVED';
+      return await callHttpApi(
+        serverUrl,
+        'POST',
+        `/api/background/jobs/${encodeURIComponent(id)}/approve`,
+        token,
+        scopeSpec,
+        { decision }
+      );
+    }
+    if (sub === 'reports') {
+      const qs = new URLSearchParams();
+      const jobId = getStringFlag(flags, 'job-id');
+      const scheduleId = getStringFlag(flags, 'schedule-id');
+      const limit = getIntFlag(flags, 'limit');
+      const offset = getIntFlag(flags, 'offset');
+      if (jobId) qs.set('jobId', jobId);
+      if (scheduleId) qs.set('scheduleId', scheduleId);
+      if (limit !== undefined) qs.set('limit', String(limit));
+      if (offset !== undefined) qs.set('offset', String(offset));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return await callHttpApi(serverUrl, 'GET', `/api/memory/maintenance/reports${suffix}`, token, scopeSpec);
+    }
+    if (sub === 'report') {
+      const id = requireArg(positionals[2], 'reportId');
+      return await callHttpApi(
+        serverUrl,
+        'GET',
+        `/api/memory/maintenance/reports/${encodeURIComponent(id)}`,
+        token,
+        scopeSpec
+      );
+    }
+    throw new ValidationError(`Unknown background subcommand '${sub}'.`);
   }
 
   if (cmd === 'conversation') {

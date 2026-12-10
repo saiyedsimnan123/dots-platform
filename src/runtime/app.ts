@@ -11,6 +11,11 @@ import type {
   ApprovalDecision,
   ApprovalRequest,
   AuditEvent,
+  BackgroundJob,
+  BackgroundJobApprovalStatus,
+  BackgroundJobExecution,
+  BackgroundJobKind,
+  BackgroundJobStatus,
   BusinessTaskResultView,
   CallerContext,
   Conversation,
@@ -18,12 +23,16 @@ import type {
   ConversationMessageRole,
   ConversationResponse,
   ConversationStatus,
+  CreateBackgroundJobInput,
   CreateConversationInput,
   CreateScheduleInput,
+  ListBackgroundJobsFilter,
   ListBusinessTasksFilter,
   ListConversationsFilter,
+  ListMaintenanceReportsFilter,
   ListMessagesFilter,
   ListSchedulesFilter,
+  MemoryMaintenanceReport,
   PublicApprovalView,
   PublicTaskView,
   Schedule,
@@ -48,6 +57,9 @@ import { TaskRepository } from '../storage/task-repository.ts';
 import { AuditRepository } from '../storage/audit-repository.ts';
 import { MemoryRepository } from '../storage/memory-repository.ts';
 import { ScheduleRepository } from '../storage/schedule-repository.ts';
+import { BackgroundJobRepository } from '../storage/background-job-repository.ts';
+import { MemoryMaintenanceService } from '../memory/memory-maintenance-service.ts';
+import { BackgroundAgentOrchestrator } from '../scheduler/background-orchestrator.ts';
 import { ConversationRepository } from '../storage/conversation-repository.ts';
 import { ConversationService } from '../conversation/conversation-service.ts';
 import { TaskWorkflowService } from '../tasks/task-workflow-service.ts';
@@ -231,6 +243,9 @@ export class DotsRuntime {
   public readonly auditRepo: AuditRepository;
   public readonly memoryRepo: MemoryRepository;
   public readonly scheduleRepo: ScheduleRepository;
+  public readonly backgroundJobRepo: BackgroundJobRepository;
+  public readonly memoryMaintenance: MemoryMaintenanceService;
+  public readonly backgroundOrchestrator: BackgroundAgentOrchestrator;
   public readonly embeddingRepo: MemoryEmbeddingRepository;
   public readonly embeddingJobRepo: EmbeddingJobRepository;
   public readonly embeddingProvider: IEmbeddingProvider | null;
@@ -293,6 +308,7 @@ export class DotsRuntime {
     this.auditRepo = new AuditRepository(this.db);
     this.memoryRepo = new MemoryRepository(this.db);
     this.scheduleRepo = new ScheduleRepository(this.db);
+    this.backgroundJobRepo = new BackgroundJobRepository(this.db);
     this.embeddingRepo = new MemoryEmbeddingRepository(this.db);
     this.embeddingJobRepo = new EmbeddingJobRepository(this.db);
 
@@ -550,6 +566,31 @@ export class DotsRuntime {
     });
 
     this.crashRecovery = new CrashRecoveryEngine(this.taskRepo, this.auditRepo);
+    this.memoryMaintenance = new MemoryMaintenanceService({
+      memoryService: this.memoryService,
+      ...(this.config.enableEvidenceVerification && this.evidenceVerifier
+        ? { evidenceVerifier: this.evidenceVerifier }
+        : {}),
+      backgroundJobRepo: this.backgroundJobRepo,
+      auditRepo: this.auditRepo,
+      taskRepo: this.taskRepo,
+      authorizer: this.authorizer,
+      hostAuthority: this.hostAuthority,
+      eventBus: this.eventBus
+    });
+    this.backgroundOrchestrator = new BackgroundAgentOrchestrator({
+      backgroundJobRepo: this.backgroundJobRepo,
+      taskRepo: this.taskRepo,
+      auditRepo: this.auditRepo,
+      coordinator: this.coordinator,
+      authorizer: this.authorizer,
+      hostAuthority: this.hostAuthority,
+      maintenanceService: this.memoryMaintenance,
+      logger: this.logger,
+      eventBus: this.eventBus,
+      maxConcurrentWorkers: this.config.backgroundWorkerConcurrency,
+      pollIntervalMs: this.config.backgroundPollIntervalMs
+    });
     this.scheduler = new TaskScheduler({
       scheduleRepo: this.scheduleRepo,
       taskRepo: this.taskRepo,
@@ -557,9 +598,11 @@ export class DotsRuntime {
       coordinator: this.coordinator,
       authorizer: this.authorizer,
       hostAuthority: this.hostAuthority,
+      maintenanceService: this.memoryMaintenance,
       logger: this.logger,
       eventBus: this.eventBus,
-      pollIntervalMs: this.config.schedulerPollIntervalMs
+      pollIntervalMs: this.config.schedulerPollIntervalMs,
+      maxConcurrentSchedules: this.config.schedulerMaxConcurrent
     });
 
     this.conversationRepo = new ConversationRepository(this.db);
@@ -611,6 +654,7 @@ export class DotsRuntime {
 
     if (this.config.enableScheduler) {
       await this.scheduler.start();
+      await this.backgroundOrchestrator.start();
     }
 
     if (this.lifecycleManager) {
@@ -656,8 +700,9 @@ export class DotsRuntime {
     this.stopped = true;
     this.started = false;
 
-    // 1. Stop persistent scheduler loop
+    // 1. Stop persistent scheduler & background orchestrator loops
     await this.scheduler.stop();
+    await this.backgroundOrchestrator.stop(5000);
 
     // 2. Stop embedding lifecycle manager worker and drain in-flight operations
     if (this.lifecycleManager) {
@@ -871,9 +916,18 @@ export class DotsRuntime {
     });
 
     const shouldResume = options.resume ?? true;
-    const updatedTask = shouldResume
-      ? await this.runTask(verified, task.id)
-      : this.toPublicTask(this.taskRepo.getTaskById(task.id)!, scope);
+    const taskMeta = task.metadataJson
+      ? (JSON.parse(task.metadataJson) as Record<string, unknown>)
+      : {};
+    let updatedTask: PublicTaskView;
+    if (shouldResume && typeof taskMeta.scheduleId === 'string') {
+      await this.scheduler.recoverInterruptedOccurrences();
+      updatedTask = this.toPublicTask(this.taskRepo.getTaskById(task.id)!, scope);
+    } else if (shouldResume) {
+      updatedTask = await this.runTask(verified, task.id);
+    } else {
+      updatedTask = this.toPublicTask(this.taskRepo.getTaskById(task.id)!, scope);
+    }
 
     return {
       approval: publicApproval,
@@ -912,8 +966,81 @@ export class DotsRuntime {
     return this.scheduler.resumeSchedule(caller, scheduleId);
   }
 
+  public activateSchedule(caller: CallerContext, scheduleId: string): Schedule {
+    return this.scheduler.activateSchedule(caller, scheduleId);
+  }
+
+  public deactivateSchedule(caller: CallerContext, scheduleId: string, reason?: string): Schedule {
+    return this.scheduler.deactivateSchedule(caller, scheduleId, reason);
+  }
+
   public cancelSchedule(caller: CallerContext, scheduleId: string): Schedule {
     return this.scheduler.cancelSchedule(caller, scheduleId);
+  }
+
+  public async triggerSchedulerTick(caller: CallerContext, now?: Date): Promise<void> {
+    this.requirePermission(caller, 'WRITE');
+    await this.scheduler.tick(now);
+  }
+
+  // --- Background Jobs & Intelligent Memory Maintenance ---
+
+  public submitBackgroundJob(caller: CallerContext, input: CreateBackgroundJobInput): BackgroundJob {
+    return this.backgroundOrchestrator.submitJob(caller, input);
+  }
+
+  public getBackgroundJob(caller: CallerContext, jobId: string): BackgroundJob {
+    return this.backgroundOrchestrator.getJob(caller, jobId);
+  }
+
+  public listBackgroundJobs(caller: CallerContext, filter: ListBackgroundJobsFilter = {}): BackgroundJob[] {
+    return this.backgroundOrchestrator.listJobs(caller, filter);
+  }
+
+  public listBackgroundJobExecutions(
+    caller: CallerContext,
+    jobId: string,
+    limit: number = 50,
+    offset: number = 0
+  ): BackgroundJobExecution[] {
+    return this.backgroundOrchestrator.listExecutions(caller, jobId, limit, offset);
+  }
+
+  public pauseBackgroundJob(caller: CallerContext, jobId: string, reason?: string): BackgroundJob {
+    return this.backgroundOrchestrator.pauseJob(caller, jobId, reason);
+  }
+
+  public resumeBackgroundJob(caller: CallerContext, jobId: string): BackgroundJob {
+    return this.backgroundOrchestrator.resumeJob(caller, jobId);
+  }
+
+  public cancelBackgroundJob(caller: CallerContext, jobId: string, reason?: string): BackgroundJob {
+    return this.backgroundOrchestrator.cancelJob(caller, jobId, reason);
+  }
+
+  public approveBackgroundJob(
+    caller: CallerContext,
+    principal: AuthenticatedPrincipal | string,
+    jobId: string,
+    decision: 'APPROVED' | 'REJECTED'
+  ): BackgroundJob {
+    return this.backgroundOrchestrator.approveJob(caller, principal, jobId, decision);
+  }
+
+  public async triggerBackgroundTick(caller: CallerContext, now?: Date): Promise<void> {
+    this.requirePermission(caller, 'WRITE');
+    await this.backgroundOrchestrator.tick(now);
+  }
+
+  public listMaintenanceReports(
+    caller: CallerContext,
+    filter: Omit<ListMaintenanceReportsFilter, 'scopeType' | 'scopeId'> = {}
+  ): MemoryMaintenanceReport[] {
+    return this.memoryMaintenance.listReports(caller, filter);
+  }
+
+  public getMaintenanceReport(caller: CallerContext, reportId: string): MemoryMaintenanceReport | null {
+    return this.memoryMaintenance.getReport(caller, reportId);
   }
 
   // --- Conversations ---

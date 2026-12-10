@@ -7,7 +7,7 @@
  * host application code before committing to SQLite.
  */
 
-import type { TaskStatus } from './types.ts';
+import type { BackgroundJobStatus, TaskStatus } from './types.ts';
 import { InvalidStateTransitionError } from './errors.ts';
 
 /**
@@ -75,5 +75,46 @@ export class TaskStateMachine {
    */
   public static getAllowedNextStates(currentStatus: TaskStatus): readonly TaskStatus[] {
     return VALID_TRANSITIONS[currentStatus] ?? [];
+  }
+}
+
+export const BACKGROUND_JOB_VALID_TRANSITIONS: Record<
+  BackgroundJobStatus,
+  readonly BackgroundJobStatus[]
+> = {
+  PENDING: ['SCHEDULED', 'PAUSED', 'CANCELLED'],
+  SCHEDULED: ['RUNNING', 'PAUSED', 'CANCELLED', 'FAILED'],
+  RUNNING: ['COMPLETED', 'RETRYING', 'FAILED', 'PAUSED', 'CANCELLED'],
+  RETRYING: ['RUNNING', 'SCHEDULED', 'PAUSED', 'FAILED', 'CANCELLED'],
+  PAUSED: ['PENDING', 'SCHEDULED', 'FAILED', 'CANCELLED'],
+  COMPLETED: [],
+  FAILED: [],
+  CANCELLED: []
+};
+
+export const BACKGROUND_JOB_TERMINAL_STATES: ReadonlySet<BackgroundJobStatus> = new Set([
+  'COMPLETED',
+  'FAILED',
+  'CANCELLED'
+]);
+
+export class BackgroundJobStateMachine {
+  public static canTransition(from: BackgroundJobStatus, to: BackgroundJobStatus): boolean {
+    const allowed = BACKGROUND_JOB_VALID_TRANSITIONS[from];
+    return Boolean(allowed && allowed.includes(to));
+  }
+
+  public static assertCanTransition(
+    from: BackgroundJobStatus,
+    to: BackgroundJobStatus,
+    jobId?: string
+  ): void {
+    if (!this.canTransition(from, to)) {
+      throw new InvalidStateTransitionError(from, to, jobId);
+    }
+  }
+
+  public static isTerminal(status: BackgroundJobStatus): boolean {
+    return BACKGROUND_JOB_TERMINAL_STATES.has(status);
   }
 }

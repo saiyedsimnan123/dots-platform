@@ -16,9 +16,11 @@
 
 import { randomUUID } from 'node:crypto';
 import type {
+  BackgroundJobKind,
   CallerContext,
   CreateScheduleInput,
   ListSchedulesFilter,
+  MemoryMaintenanceConfig,
   MissedRunPolicy,
   Schedule,
   ScheduleOccurrence,
@@ -42,6 +44,8 @@ import type { OperationalLogger } from '../runtime/logger.ts';
 import type { RuntimeEventBus } from '../runtime/event-bus.ts';
 import { CrashRecoveryEngine } from '../storage/recovery.ts';
 import { defaultSecretScrubber } from '../model/secret-scrubber.ts';
+import { computeNextCronRun, evaluateCronWindow, parseCronExpression, validateTimezone } from './cron.ts';
+import { validateMaintenanceConfig, type MemoryMaintenanceService } from '../memory/memory-maintenance-service.ts';
 
 export interface SchedulerFaultHooks {
   readonly afterClaim?: (occurrence: ScheduleOccurrence) => void;
@@ -56,11 +60,13 @@ export interface TaskSchedulerOptions {
   readonly coordinator: TaskCoordinator;
   readonly authorizer: MemoryAuthorizer;
   readonly hostAuthority: HostMemoryAuthority;
+  readonly maintenanceService?: MemoryMaintenanceService;
   readonly logger?: OperationalLogger;
   readonly eventBus?: RuntimeEventBus;
   readonly pollIntervalMs?: number;
   readonly oneTimeMissedGraceMs?: number;
   readonly defaultMaxConsecutiveFailures?: number;
+  readonly maxConcurrentSchedules?: number;
   readonly _faultHooks?: SchedulerFaultHooks;
 }
 
@@ -89,11 +95,13 @@ export class TaskScheduler {
   private readonly coordinator: TaskCoordinator;
   private readonly authorizer: MemoryAuthorizer;
   private readonly hostAuthority: HostMemoryAuthority;
+  private readonly maintenanceService?: MemoryMaintenanceService;
   private readonly logger?: OperationalLogger;
   private readonly eventBus?: RuntimeEventBus;
   private readonly pollIntervalMs: number;
   private readonly oneTimeMissedGraceMs: number;
   private readonly defaultMaxConsecutiveFailures: number;
+  private readonly maxConcurrentSchedules: number;
   private readonly faultHooks?: SchedulerFaultHooks;
 
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -115,11 +123,13 @@ export class TaskScheduler {
     this.coordinator = options.coordinator;
     this.authorizer = options.authorizer;
     this.hostAuthority = options.hostAuthority;
+    this.maintenanceService = options.maintenanceService;
     this.logger = options.logger;
     this.eventBus = options.eventBus;
     this.pollIntervalMs = Math.max(100, options.pollIntervalMs ?? 1000);
     this.oneTimeMissedGraceMs = Math.max(0, options.oneTimeMissedGraceMs ?? 60_000);
     this.defaultMaxConsecutiveFailures = Math.max(1, options.defaultMaxConsecutiveFailures ?? 3);
+    this.maxConcurrentSchedules = Math.max(1, Math.min(16, options.maxConcurrentSchedules ?? 1));
     this.faultHooks = options._faultHooks;
   }
 
@@ -141,7 +151,7 @@ export class TaskScheduler {
 
     this.logger?.info('scheduler', 'started', {
       pollIntervalMs: this.pollIntervalMs,
-      concurrency: 1
+      concurrency: this.maxConcurrentSchedules
     });
   }
 
@@ -175,8 +185,10 @@ export class TaskScheduler {
     if (!input.goal || typeof input.goal !== 'string' || input.goal.trim() === '') {
       throw new ValidationError('Schedule goal must not be empty.');
     }
-    if (input.scheduleType !== 'ONE_TIME' && input.scheduleType !== 'INTERVAL') {
-      throw new ValidationError(`Unsupported scheduleType '${String(input.scheduleType)}'. Only ONE_TIME and INTERVAL are supported.`);
+    if (input.scheduleType !== 'ONE_TIME' && input.scheduleType !== 'INTERVAL' && input.scheduleType !== 'CRON') {
+      throw new ValidationError(
+        `Unsupported scheduleType '${String(input.scheduleType)}'. Only ONE_TIME, INTERVAL, and CRON are supported.`
+      );
     }
 
     const maxFailures = input.maxConsecutiveFailures ?? this.defaultMaxConsecutiveFailures;
@@ -184,22 +196,53 @@ export class TaskScheduler {
       throw new ValidationError('maxConsecutiveFailures must be an integer between 1 and 100.');
     }
 
+    const timezone = validateTimezone(input.timezone ?? 'UTC');
+    const priority = input.priority ?? 50;
+    if (!Number.isInteger(priority) || priority < 0 || priority > 100) {
+      throw new ValidationError('Schedule priority must be an integer between 0 and 100.');
+    }
+
+    const jobKind: BackgroundJobKind = input.jobKind ?? 'AGENT_TASK';
+    if (jobKind !== 'AGENT_TASK' && jobKind !== 'MEMORY_MAINTENANCE') {
+      throw new ValidationError(`Unsupported jobKind '${String(input.jobKind)}'.`);
+    }
+
+    const maintenanceConfig = jobKind === 'MEMORY_MAINTENANCE'
+      ? validateMaintenanceConfig(input.maintenanceConfig)
+      : undefined;
+
+    const maxRetries = input.maxRetries ?? 0;
+    if (!Number.isInteger(maxRetries) || maxRetries < 0 || maxRetries > 20) {
+      throw new ValidationError('maxRetries must be an integer between 0 and 20.');
+    }
+    const retryBackoffMs = input.retryBackoffMs ?? 5000;
+    if (!Number.isInteger(retryBackoffMs) || retryBackoffMs < 100 || retryBackoffMs > 3_600_000) {
+      throw new ValidationError('retryBackoffMs must be an integer between 100 and 3600000.');
+    }
+    const executionTimeoutMs = input.executionTimeoutMs ?? 300_000;
+    if (!Number.isInteger(executionTimeoutMs) || executionTimeoutMs < 100 || executionTimeoutMs > 3_600_000) {
+      throw new ValidationError('executionTimeoutMs must be an integer between 100 and 3600000.');
+    }
+    const requireApproval = Boolean(input.requireApproval || maintenanceConfig?.proposeArchiveForStale);
+    const initialStatus = input.active === false ? 'PAUSED' : 'ACTIVE';
+
     let runAt: string | null = null;
     let intervalMs: number | null = null;
+    let cronExpression: string | null = null;
     let nextRunAt: string;
     let missedRunPolicy: MissedRunPolicy;
 
     if (input.scheduleType === 'ONE_TIME') {
-      if (input.intervalMs !== undefined) {
-        throw new ValidationError('ONE_TIME schedule must not specify intervalMs.');
+      if (input.intervalMs !== undefined || input.cronExpression !== undefined) {
+        throw new ValidationError('ONE_TIME schedule must not specify intervalMs or cronExpression.');
       }
       const runDate = parseIsoUtc(input.runAt, 'runAt');
       runAt = runDate.toISOString();
       nextRunAt = runAt;
       missedRunPolicy = input.missedRunPolicy ?? 'RUN_ONCE';
-    } else {
-      if (input.runAt !== undefined) {
-        throw new ValidationError('INTERVAL schedule must not specify runAt.');
+    } else if (input.scheduleType === 'INTERVAL') {
+      if (input.runAt !== undefined || input.cronExpression !== undefined) {
+        throw new ValidationError('INTERVAL schedule must not specify runAt or cronExpression.');
       }
       if (
         typeof input.intervalMs !== 'number' ||
@@ -215,6 +258,17 @@ export class TaskScheduler {
         nextRunAt = new Date(Date.now() + intervalMs).toISOString();
       }
       missedRunPolicy = input.missedRunPolicy ?? 'SKIP';
+    } else {
+      if (input.runAt !== undefined || input.intervalMs !== undefined) {
+        throw new ValidationError('CRON schedule must not specify runAt or intervalMs.');
+      }
+      const parsedCron = parseCronExpression(input.cronExpression);
+      cronExpression = parsedCron.normalized;
+      const anchorDate = input.startAt !== undefined
+        ? new Date(parseIsoUtc(input.startAt, 'startAt').getTime() - 1000)
+        : new Date();
+      nextRunAt = computeNextCronRun(parsedCron, anchorDate, timezone).toISOString();
+      missedRunPolicy = input.missedRunPolicy ?? 'SKIP';
     }
 
     if (missedRunPolicy !== 'SKIP' && missedRunPolicy !== 'RUN_ONCE') {
@@ -222,6 +276,7 @@ export class TaskScheduler {
     }
 
     const metadataJson = input.metadata ? JSON.stringify(input.metadata) : null;
+    const maintenanceConfigJson = maintenanceConfig ? JSON.stringify(maintenanceConfig) : null;
 
     const schedule = this.scheduleRepo.db.transaction(() => {
       const created = this.scheduleRepo.createSchedule({
@@ -229,9 +284,19 @@ export class TaskScheduler {
         name: input.name.trim(),
         goal: input.goal.trim(),
         scheduleType: input.scheduleType,
-        status: 'ACTIVE',
+        status: initialStatus,
         runAt,
         intervalMs,
+        cronExpression,
+        timezone,
+        priority,
+        jobKind,
+        maintenanceConfigJson,
+        maxRetries,
+        retryBackoffMs,
+        executionTimeoutMs,
+        requireApproval,
+        ownerPrincipalId: verified.principalId ?? verified.actor,
         missedRunPolicy,
         overlapPolicy: 'SKIP',
         maxConsecutiveFailures: maxFailures,
@@ -239,12 +304,16 @@ export class TaskScheduler {
         scopeId: verified.scope.scopeId,
         createdBy: verified.actor,
         metadataJson,
-        nextRunAt
+        nextRunAt,
+        pausedReason: initialStatus === 'PAUSED' ? 'Created deactivated (active=false).' : null
       });
 
       this.appendSchedulerAudit('SCHEDULE_CREATED', verified.actor === 'SYSTEM' ? 'SYSTEM' : 'USER', {
         scheduleId: created.id,
         scheduleType: created.scheduleType,
+        jobKind: created.jobKind,
+        timezone: created.timezone,
+        priority: created.priority,
         scopeType: created.scopeType,
         scopeId: created.scopeId,
         nextRunAt: created.nextRunAt
@@ -316,6 +385,7 @@ export class TaskScheduler {
   public pauseSchedule(caller: CallerContext, scheduleId: string, reason?: string): Schedule {
     const verified = this.verifyCaller(caller, 'WRITE');
     const existing = this.getSchedule(caller, scheduleId);
+    this.assertScheduleOwnershipOrAdmin(existing, verified, 'pause');
 
     if (existing.status === 'PAUSED') {
       return existing;
@@ -342,9 +412,14 @@ export class TaskScheduler {
     return updated;
   }
 
+  public deactivateSchedule(caller: CallerContext, scheduleId: string, reason?: string): Schedule {
+    return this.pauseSchedule(caller, scheduleId, reason ?? 'Deactivated by user');
+  }
+
   public resumeSchedule(caller: CallerContext, scheduleId: string, now: Date = new Date()): Schedule {
     const verified = this.verifyCaller(caller, 'WRITE');
     const existing = this.getSchedule(caller, scheduleId);
+    this.assertScheduleOwnershipOrAdmin(existing, verified, 'resume');
 
     if (existing.status === 'ACTIVE') {
       return existing;
@@ -362,6 +437,15 @@ export class TaskScheduler {
       const nextMs = nextRunAt ? new Date(nextRunAt).getTime() : 0;
       if (!nextRunAt || nextMs <= now.getTime()) {
         nextRunAt = new Date(now.getTime() + existing.intervalMs).toISOString();
+      }
+    } else if (existing.scheduleType === 'CRON' && existing.cronExpression) {
+      const nextMs = nextRunAt ? new Date(nextRunAt).getTime() : 0;
+      if (!nextRunAt || nextMs <= now.getTime()) {
+        nextRunAt = computeNextCronRun(
+          existing.cronExpression,
+          now,
+          existing.timezone ?? 'UTC'
+        ).toISOString();
       }
     }
 
@@ -389,9 +473,14 @@ export class TaskScheduler {
     return updated;
   }
 
+  public activateSchedule(caller: CallerContext, scheduleId: string, now: Date = new Date()): Schedule {
+    return this.resumeSchedule(caller, scheduleId, now);
+  }
+
   public cancelSchedule(caller: CallerContext, scheduleId: string): Schedule {
     const verified = this.verifyCaller(caller, 'WRITE');
     const existing = this.getSchedule(caller, scheduleId);
+    this.assertScheduleOwnershipOrAdmin(existing, verified, 'cancel');
 
     if (existing.status === 'CANCELLED') {
       return existing;
@@ -480,15 +569,26 @@ export class TaskScheduler {
       await this.reconcileSingleOccurrence(occ, now);
     }
 
-    // 2. Process due active schedules sequentially (concurrency = 1)
+    // 2. Process due active schedules with bounded worker concurrency
     const nowIso = now.toISOString();
-    const dueSchedules = this.scheduleRepo.listDueSchedules(nowIso, 20);
+    const dueSchedules = this.scheduleRepo.listDueSchedules(nowIso, Math.max(20, this.maxConcurrentSchedules * 4));
 
-    for (const schedule of dueSchedules) {
+    if (this.maxConcurrentSchedules <= 1) {
+      for (const schedule of dueSchedules) {
+        if (this.isStopping) {
+          return;
+        }
+        await this.processDueSchedule(schedule, now);
+      }
+      return;
+    }
+
+    for (let i = 0; i < dueSchedules.length; i += this.maxConcurrentSchedules) {
       if (this.isStopping) {
         return;
       }
-      await this.processDueSchedule(schedule, now);
+      const chunk = dueSchedules.slice(i, i + this.maxConcurrentSchedules);
+      await Promise.all(chunk.map((schedule) => this.processDueSchedule(schedule, now)));
     }
   }
 
@@ -517,6 +617,15 @@ export class TaskScheduler {
               this.scheduleRepo.advanceNextRunAt(
                 schedule.id,
                 this.computeNextFutureSlot(dueMs, schedule.intervalMs, now.getTime()),
+                now.toISOString()
+              );
+            }
+          } else if (schedule.scheduleType === 'CRON' && schedule.cronExpression) {
+            const dueDate = new Date(currentOcc.scheduledFor);
+            if (!schedule.nextRunAt || new Date(schedule.nextRunAt).getTime() <= dueDate.getTime()) {
+              this.scheduleRepo.advanceNextRunAt(
+                schedule.id,
+                computeNextCronRun(schedule.cronExpression, now, schedule.timezone ?? 'UTC').toISOString(),
                 now.toISOString()
               );
             }
@@ -618,6 +727,9 @@ export class TaskScheduler {
         if (schedule.scheduleType === 'INTERVAL' && schedule.intervalMs) {
           const nextSlot = this.computeNextFutureSlot(dueMs, schedule.intervalMs, nowMs);
           this.scheduleRepo.advanceNextRunAt(schedule.id, nextSlot, now.toISOString());
+        } else if (schedule.scheduleType === 'CRON' && schedule.cronExpression) {
+          const nextSlot = computeNextCronRun(schedule.cronExpression, now, schedule.timezone ?? 'UTC').toISOString();
+          this.scheduleRepo.advanceNextRunAt(schedule.id, nextSlot, now.toISOString());
         } else {
           this.scheduleRepo.advanceNextRunAt(schedule.id, null, now.toISOString());
         }
@@ -662,6 +774,42 @@ export class TaskScheduler {
         return;
       }
       nextFutureRunAt = null;
+    } else if (schedule.scheduleType === 'CRON' && schedule.cronExpression) {
+      const cronWindow = evaluateCronWindow(
+        schedule.cronExpression,
+        new Date(dueMs),
+        now,
+        schedule.timezone ?? 'UTC'
+      );
+      if (cronWindow.missedCount >= 1) {
+        if (schedule.missedRunPolicy === 'SKIP') {
+          const missKey = `missed:${schedule.nextRunAt}`;
+          const nextSlot = cronWindow.nextFutureSlot.toISOString();
+          this.scheduleRepo.db.transaction(() => {
+            this.scheduleRepo.recordSkippedOccurrence({
+              scheduleId: schedule.id,
+              occurrenceKey: missKey,
+              scheduledFor: schedule.nextRunAt!,
+              status: 'SKIPPED_MISSED',
+              reason: `Skipped ${cronWindow.missedCount} missed cron slot(s) under missedRunPolicy=SKIP.`,
+              nowIso: now.toISOString()
+            });
+            this.scheduleRepo.advanceNextRunAt(schedule.id, nextSlot, now.toISOString());
+            this.appendSchedulerAudit('SCHEDULE_OCCURRENCE_SKIPPED', 'SYSTEM', {
+              scheduleId: schedule.id,
+              occurrenceKey: missKey,
+              missedIntervals: cronWindow.missedCount,
+              reason: 'MISSED_CRON_SKIP',
+              nextRunAt: nextSlot
+            });
+          });
+          return;
+        }
+        scheduledFor = cronWindow.latestDueSlot.toISOString();
+        nextFutureRunAt = cronWindow.nextFutureSlot.toISOString();
+      } else {
+        nextFutureRunAt = cronWindow.nextFutureSlot.toISOString();
+      }
     } else if (schedule.intervalMs) {
       const missedIntervals = Math.floor((nowMs - dueMs) / schedule.intervalMs);
       if (missedIntervals >= 1) {
@@ -724,6 +872,12 @@ export class TaskScheduler {
         this.scheduleRepo.advanceNextRunAt(
           schedule.id,
           this.computeNextFutureSlot(dueMs, schedule.intervalMs, nowMs),
+          now.toISOString()
+        );
+      } else if (schedule.scheduleType === 'CRON' && schedule.cronExpression) {
+        this.scheduleRepo.advanceNextRunAt(
+          schedule.id,
+          computeNextCronRun(schedule.cronExpression, now, schedule.timezone ?? 'UTC').toISOString(),
           now.toISOString()
         );
       } else if (schedule.scheduleType === 'ONE_TIME' && claimResult.reason === 'DUPLICATE_KEY') {
@@ -807,6 +961,12 @@ export class TaskScheduler {
           this.computeNextFutureSlot(dueMs, schedule.intervalMs, now.getTime()),
           now.toISOString()
         );
+      } else if (schedule.scheduleType === 'CRON' && schedule.cronExpression) {
+        this.scheduleRepo.advanceNextRunAt(
+          schedule.id,
+          computeNextCronRun(schedule.cronExpression, now, schedule.timezone ?? 'UTC').toISOString(),
+          now.toISOString()
+        );
       }
 
       this.appendSchedulerAudit(
@@ -844,13 +1004,152 @@ export class TaskScheduler {
       data: { occurrenceId: occ.id, status: 'RUNNING' }
     });
 
+    let currentTask = this.taskRepo.getTaskById(initialTask.id) ?? initialTask;
+
+    // Schedule-level human approval gate (never auto-approve)
+    if (schedule.requireApproval) {
+      const approvals = this.taskRepo.getApprovalRequestsByTaskId(currentTask.id);
+      const gateApproval = approvals.find((a) => a.actionSummary.startsWith('Approve scheduled '));
+      if (!gateApproval) {
+        this.scheduleRepo.db.transaction(() => {
+          const gateStep = this.taskRepo.createStep({
+            taskId: currentTask.id,
+            stepOrder: 0,
+            description: `Human approval gate for scheduled ${schedule.jobKind ?? 'AGENT_TASK'} '${schedule.name}'`,
+            toolName: schedule.jobKind === 'MEMORY_MAINTENANCE' ? 'memory_maintenance' : 'scheduled_execution',
+            toolArguments: { scheduleId: schedule.id, occurrenceId: occ.id },
+            maxRetries: 0
+          });
+          this.taskRepo.updateStepStatus(gateStep.id, 'VERIFIED');
+          const approval = this.taskRepo.createApprovalRequest({
+            taskId: currentTask.id,
+            stepId: gateStep.id,
+            riskTier: 'TIER_3',
+            actionSummary: `Approve scheduled ${schedule.jobKind ?? 'AGENT_TASK'}: ${schedule.name}`,
+            targetResource: `schedule:${schedule.id}`,
+            parameterDiff: {
+              scheduleId: schedule.id,
+              occurrenceId: occ.id,
+              jobKind: schedule.jobKind ?? 'AGENT_TASK',
+              scopeType: schedule.scopeType,
+              scopeId: schedule.scopeId
+            },
+            expiresAt: new Date(Math.max(Date.now(), now.getTime()) + 60 * 60_000).toISOString()
+          });
+          if (currentTask.status === 'SUBMITTED') {
+            this.taskRepo.updateTaskStatus(currentTask.id, 'SUBMITTED', 'PLANNING');
+            currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'PLANNING', 'AWAITING_APPROVAL');
+          }
+          this.scheduleRepo.updateOccurrenceStatus(occ.id, 'AWAITING_APPROVAL', {
+            updatedAt: new Date().toISOString()
+          });
+          this.appendSchedulerAudit('BACKGROUND_JOB_APPROVAL_REQUESTED', 'POLICY_ENGINE', {
+            scheduleId: schedule.id,
+            occurrenceId: occ.id,
+            approvalId: approval.id,
+            taskId: currentTask.id
+          }, currentTask.id);
+        });
+        this.eventBus?.emit({
+          type: 'approval.requested',
+          scope: { scopeType: schedule.scopeType, scopeId: schedule.scopeId },
+          scheduleId: schedule.id,
+          taskId: currentTask.id,
+          data: { occurrenceId: occ.id, status: 'AWAITING_APPROVAL' }
+        });
+        return;
+      }
+
+      if (gateApproval.decision === 'PENDING') {
+        if (occ.status !== 'AWAITING_APPROVAL') {
+          this.scheduleRepo.updateOccurrenceStatus(occ.id, 'AWAITING_APPROVAL', {
+            updatedAt: new Date().toISOString()
+          });
+        }
+        return;
+      }
+
+      if (gateApproval.decision === 'REJECTED' || gateApproval.decision === 'EXPIRED') {
+        if (currentTask.status === 'AWAITING_APPROVAL') {
+          currentTask = this.taskRepo.updateTaskStatus(
+            currentTask.id,
+            'AWAITING_APPROVAL',
+            'CANCELLED',
+            `Schedule approval ${gateApproval.decision.toLowerCase()}.`
+          );
+        }
+        this.finalizeFromTerminalTask(schedule, occ, currentTask, new Date());
+        return;
+      }
+
+      // APPROVED: advance out of AWAITING_APPROVAL for planning or maintenance execution
+      if (currentTask.status === 'AWAITING_APPROVAL') {
+        currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'AWAITING_APPROVAL', 'EXECUTING');
+        if (schedule.jobKind !== 'MEMORY_MAINTENANCE') {
+          currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'EXECUTING', 'VERIFYING');
+          currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'VERIFYING', 'PLANNING');
+        }
+      }
+    }
+
+    const timeoutMs = schedule.executionTimeoutMs ?? 300_000;
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timeoutHandle = setTimeout(() => {
+        reject(new Error(`Scheduled execution '${schedule.id}' timed out after ${timeoutMs}ms.`));
+      }, timeoutMs);
+      timeoutHandle.unref?.();
+    });
+
     let finalTask: Task;
     try {
-      finalTask = await this.coordinator.runToCompletion(initialTask.id);
+      if (schedule.jobKind === 'MEMORY_MAINTENANCE') {
+        if (!this.maintenanceService) {
+          throw new ValidationError('MemoryMaintenanceService is not configured on TaskScheduler.');
+        }
+        if (currentTask.status === 'SUBMITTED') {
+          currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'SUBMITTED', 'PLANNING');
+          currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'PLANNING', 'EXECUTING');
+        } else if (currentTask.status === 'PLANNING') {
+          currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'PLANNING', 'EXECUTING');
+        }
+        const agentCaller = this.authorizer.authorizeAgent({
+          taskId: currentTask.id,
+          agentId: 'scheduled-maintenance'
+        });
+        const config = schedule.maintenanceConfigJson
+          ? (JSON.parse(schedule.maintenanceConfigJson) as MemoryMaintenanceConfig)
+          : undefined;
+
+        await Promise.race([
+          this.maintenanceService.runMaintenance(agentCaller, {
+            scheduleId: schedule.id,
+            config,
+            now
+          }),
+          timeoutPromise
+        ]);
+
+        currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'EXECUTING', 'VERIFYING');
+        finalTask = this.taskRepo.updateTaskStatus(currentTask.id, 'VERIFYING', 'COMPLETED');
+      } else {
+        finalTask = await Promise.race([
+          this.coordinator.runToCompletion(currentTask.id),
+          timeoutPromise
+        ]);
+      }
     } catch (err) {
       const msg = defaultSecretScrubber.scrub(err instanceof Error ? err.message : String(err));
+      const latest = this.taskRepo.getTaskById(currentTask.id);
+      if (latest && !TaskStateMachine.isTerminal(latest.status) && TaskStateMachine.canTransition(latest.status, 'FAILED')) {
+        this.taskRepo.updateTaskStatus(latest.id, latest.status, 'FAILED', msg);
+      }
       this.finalizeOccurrence(schedule, occ, 'FAILED', msg, new Date());
       return;
+    } finally {
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+      }
     }
 
     this.faultHooks?.beforeFinalize?.(occ, finalTask);
@@ -1013,6 +1312,18 @@ export class TaskScheduler {
     }
   }
 
+  private assertScheduleOwnershipOrAdmin(schedule: Schedule, caller: CallerContext, action: string): void {
+    const perms = caller.permissions instanceof Set ? caller.permissions : new Set(caller.permissions);
+    const isAdmin = perms.has('APPROVE') && perms.has('DELETE');
+    const callerOwner = caller.principalId ?? caller.actor;
+    if (schedule.ownerPrincipalId && callerOwner !== schedule.ownerPrincipalId && !isAdmin && caller.actor !== 'SYSTEM') {
+      throw new SecurityViolationError(
+        `Caller '${callerOwner}' is not the owner of schedule '${schedule.id}' and cannot '${action}' it.`,
+        'SCHEDULE_OWNERSHIP_VIOLATION'
+      );
+    }
+  }
+
   private appendSchedulerAudit(
     eventType:
       | 'SCHEDULE_CREATED'
@@ -1025,8 +1336,9 @@ export class TaskScheduler {
       | 'SCHEDULE_OCCURRENCE_SKIPPED'
       | 'SCHEDULE_OCCURRENCE_SUCCEEDED'
       | 'SCHEDULE_OCCURRENCE_FAILED'
-      | 'SCHEDULE_OCCURRENCE_RECOVERED',
-    actor: 'USER' | 'SYSTEM',
+      | 'SCHEDULE_OCCURRENCE_RECOVERED'
+      | 'BACKGROUND_JOB_APPROVAL_REQUESTED',
+    actor: 'USER' | 'SYSTEM' | 'POLICY_ENGINE',
     details: Record<string, unknown>,
     preferredTaskId?: string
   ): void {

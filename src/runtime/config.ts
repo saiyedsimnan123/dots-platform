@@ -40,6 +40,9 @@ export interface DotsRuntimeConfig {
   readonly silentLogs: boolean;
   readonly maxBodyBytes: number;
   readonly schedulerPollIntervalMs: number;
+  readonly schedulerMaxConcurrent: number;
+  readonly backgroundWorkerConcurrency: number;
+  readonly backgroundPollIntervalMs: number;
   readonly maxTaskBudgetUsd: number;
   readonly autoApproveTier2: boolean;
   readonly autoApproveTier3: boolean;
@@ -76,6 +79,9 @@ export interface LoadRuntimeConfigOverrides {
   readonly silentLogs?: boolean;
   readonly maxBodyBytes?: number;
   readonly schedulerPollIntervalMs?: number;
+  readonly schedulerMaxConcurrent?: number;
+  readonly backgroundWorkerConcurrency?: number;
+  readonly backgroundPollIntervalMs?: number;
   readonly maxTaskBudgetUsd?: number;
   readonly autoApproveTier2?: boolean;
   readonly autoApproveTier3?: boolean;
@@ -447,6 +453,12 @@ export function loadRuntimeConfig(overrides: LoadRuntimeConfigOverrides = {}): D
     maxBodyBytes: overrides.maxBodyBytes ?? parsePositiveInt(env.DOTS_MAX_BODY_BYTES, 1_048_576, 'DOTS_MAX_BODY_BYTES'),
     schedulerPollIntervalMs:
       overrides.schedulerPollIntervalMs ?? parsePositiveInt(env.DOTS_SCHEDULER_POLL_MS, 1000, 'DOTS_SCHEDULER_POLL_MS'),
+    schedulerMaxConcurrent:
+      overrides.schedulerMaxConcurrent ?? parsePositiveInt(env.DOTS_SCHEDULER_MAX_CONCURRENT, 2, 'DOTS_SCHEDULER_MAX_CONCURRENT'),
+    backgroundWorkerConcurrency:
+      overrides.backgroundWorkerConcurrency ?? parsePositiveInt(env.DOTS_BACKGROUND_WORKER_CONCURRENCY, 3, 'DOTS_BACKGROUND_WORKER_CONCURRENCY'),
+    backgroundPollIntervalMs:
+      overrides.backgroundPollIntervalMs ?? parsePositiveInt(env.DOTS_BACKGROUND_POLL_MS, 500, 'DOTS_BACKGROUND_POLL_MS'),
     maxTaskBudgetUsd:
       overrides.maxTaskBudgetUsd ?? parsePositiveFloat(env.DOTS_MAX_TASK_BUDGET_USD, 0.5, 'DOTS_MAX_TASK_BUDGET_USD'),
     autoApproveTier2: overrides.autoApproveTier2 ?? parseBoolean(env.DOTS_AUTO_APPROVE_TIER2, true),

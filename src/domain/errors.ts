@@ -387,6 +387,30 @@ export class EmbeddingNotFoundError extends DomainError {
   }
 }
 
+/**
+ * Thrown when a requested background job entity cannot be found.
+ */
+export class BackgroundJobNotFoundError extends DomainError {
+  public readonly jobId: string;
+
+  constructor(jobId: string) {
+    super(`Background job with ID '${jobId}' was not found.`, 'BACKGROUND_JOB_NOT_FOUND', { jobId });
+    this.jobId = jobId;
+  }
+}
+
+/**
+ * Thrown when a background job operation conflicts with current lifecycle or idempotency state.
+ */
+export class BackgroundJobConflictError extends DomainError {
+  public readonly jobId?: string;
+
+  constructor(message: string, jobId?: string, details: Record<string, unknown> = {}) {
+    super(message, 'BACKGROUND_JOB_CONFLICT', { ...(jobId ? { jobId } : {}), ...details });
+    this.jobId = jobId;
+  }
+}
+
 
 
 
