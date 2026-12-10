@@ -80,7 +80,10 @@ export * from './agents/developer-agent.ts';
 
 // Phase 8: Persistent Scheduler, Runtime, API & CLI
 export * from './storage/schedule-repository.ts';
+export * from './storage/lease-adapter.ts';
 export * from './storage/worker-lease-repository.ts';
+export * from './storage/postgres-lease-adapter.ts';
+export * from './storage/event-journal-repository.ts';
 export * from './storage/background-job-repository.ts';
 export * from './storage/remediation-repository.ts';
 export * from './scheduler/cron.ts';

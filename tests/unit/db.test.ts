@@ -503,7 +503,7 @@ test('DatabaseManager - ordinary migrations execute with FK enforcement enabled 
 
   // Verify all migrations recorded in order
   const applied = db.prepare('SELECT version FROM schema_migrations ORDER BY id ASC').all() as Array<{ version: string }>;
-  assert.equal(applied.length, 17);
+  assert.equal(applied.length, 18);
   assert.equal(applied[7].version, '008_memory_supersession');
   assert.equal(applied[8].version, '009_memory_evidence');
   assert.equal(applied[9].version, '010_memory_claims');
@@ -514,6 +514,7 @@ test('DatabaseManager - ordinary migrations execute with FK enforcement enabled 
   assert.equal(applied[14].version, '015_phase5a_background_scheduling');
   assert.equal(applied[15].version, '016_phase5b_worker_leases_and_remediation');
   assert.equal(applied[16].version, '017_phase5c_scheduled_remediation_and_policies');
+  assert.equal(applied[17].version, '018_phase5d_sse_event_journal');
   db.close();
 
   // 2. Existing database migration upgrade from 007 to 008 with populated child records

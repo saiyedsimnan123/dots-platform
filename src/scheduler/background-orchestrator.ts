@@ -56,6 +56,7 @@ import { validateScope } from '../security/memory-authorizer.ts';
 import type { HostMemoryAuthority } from '../security/host-authority.ts';
 import type { OperationalLogger } from '../runtime/logger.ts';
 import type { RuntimeEventBus } from '../runtime/event-bus.ts';
+import type { DistributedLeaseAdapter } from '../storage/lease-adapter.ts';
 import { defaultSecretScrubber } from '../model/secret-scrubber.ts';
 import { validateTimezone } from './cron.ts';
 import {
@@ -88,6 +89,7 @@ export interface BackgroundAgentOrchestratorOptions {
   readonly coordinator: TaskCoordinator;
   readonly authorizer: MemoryAuthorizer;
   readonly hostAuthority: HostMemoryAuthority;
+  readonly leaseAdapter?: DistributedLeaseAdapter;
   readonly maintenanceService?: MemoryMaintenanceService;
   readonly remediationService?: MemoryRemediationService;
   readonly customRunners?: ReadonlyMap<string, BackgroundJobCustomRunner>;
@@ -185,6 +187,7 @@ export class BackgroundAgentOrchestrator {
   private readonly coordinator: TaskCoordinator;
   private readonly authorizer: MemoryAuthorizer;
   private readonly hostAuthority: HostMemoryAuthority;
+  private readonly leaseAdapter: DistributedLeaseAdapter;
   private readonly maintenanceService?: MemoryMaintenanceService;
   private readonly remediationService?: MemoryRemediationService;
   private readonly customRunners?: ReadonlyMap<string, BackgroundJobCustomRunner>;
@@ -214,6 +217,7 @@ export class BackgroundAgentOrchestrator {
     this.coordinator = options.coordinator;
     this.authorizer = options.authorizer;
     this.hostAuthority = options.hostAuthority;
+    this.leaseAdapter = options.leaseAdapter ?? options.backgroundJobRepo.leaseAdapter;
     this.maintenanceService = options.maintenanceService;
     this.remediationService = options.remediationService;
     this.customRunners = options.customRunners;
@@ -515,6 +519,23 @@ export class BackgroundAgentOrchestrator {
     });
 
     // Scope isolation: filter leases strictly to caller's authorized scope
+    return this.filterLeasesByScope(all, verified);
+  }
+
+  public async listLeasesAsync(
+    caller: CallerContext,
+    filter: ListWorkerLeasesFilter = {}
+  ): Promise<WorkerLease[]> {
+    const verified = this.verifyCaller(caller, 'READ');
+    const all = await this.leaseAdapter.listLeases({
+      ...filter,
+      limit: Math.max(1, Math.min(200, filter.limit ?? 100)),
+      offset: filter.offset ?? 0
+    });
+    return this.filterLeasesByScope(all, verified);
+  }
+
+  private filterLeasesByScope(all: WorkerLease[], verified: CallerContext): WorkerLease[] {
     return all.filter((lease) => {
       if (lease.metadataJson) {
         try {
@@ -667,7 +688,7 @@ export class BackgroundAgentOrchestrator {
     const nowIso = now.toISOString();
 
     // 1. Reclaim only expired leases (never steal active leases held by live peer processes!)
-    const reclaimedFromExpiredLeases = this.backgroundJobRepo.reclaimExpiredJobLeases(nowIso);
+    const reclaimedFromExpiredLeases = await this.backgroundJobRepo.reclaimExpiredJobLeasesWithAdapter(nowIso);
     for (const job of reclaimedFromExpiredLeases) {
       if (job.status === 'RETRYING') {
         this.appendAudit(
@@ -800,7 +821,7 @@ export class BackgroundAgentOrchestrator {
         break;
       }
       const workerId = `${this.workerIdPrefix}-w${i + 1}-${randomUUID().slice(0, 8)}`;
-      const claimed = this.backgroundJobRepo.tryClaimNextJob(workerId, nowIso, {
+      const claimed = await this.backgroundJobRepo.tryClaimNextJobWithAdapter(workerId, nowIso, {
         leaseDurationMs: this.leaseDurationMs,
         maxGlobalConcurrent: this.maxConcurrentWorkers
       });
@@ -904,28 +925,34 @@ export class BackgroundAgentOrchestrator {
     });
 
     const leaseLostPromise = new Promise<never>((_resolve, reject) => {
+      let renewing = false;
       renewHandle = setInterval(() => {
-        if (controller.signal.aborted || this.isStopping) {
+        if (controller.signal.aborted || this.isStopping || renewing) {
           return;
         }
-        try {
-          const renewed = this.backgroundJobRepo.renewJobLease(
-            job.id,
-            leaseCreds,
-            this.leaseDurationMs,
-            simNowIso()
-          );
-          if (!renewed.renewed) {
-            const lostErr = new LeaseLostError(
-              `Worker '${leaseCreds.workerId}' lost lease on job '${job.id}' (${renewed.reason ?? 'UNKNOWN'}).`
+        renewing = true;
+        void (async () => {
+          try {
+            const renewed = await this.backgroundJobRepo.renewJobLeaseWithAdapter(
+              job.id,
+              leaseCreds,
+              this.leaseDurationMs,
+              simNowIso()
             );
-            controller.abort(lostErr);
-            reject(lostErr);
+            if (!renewed.renewed) {
+              const lostErr = new LeaseLostError(
+                `Worker '${leaseCreds.workerId}' lost lease on job '${job.id}' (${renewed.reason ?? 'UNKNOWN'}).`
+              );
+              controller.abort(lostErr);
+              reject(lostErr);
+            }
+          } catch (renewErr) {
+            controller.abort(renewErr);
+            reject(renewErr);
+          } finally {
+            renewing = false;
           }
-        } catch (renewErr) {
-          controller.abort(renewErr);
-          reject(renewErr);
-        }
+        })();
       }, this.leaseRenewIntervalMs);
       renewHandle.unref?.();
     });
@@ -944,7 +971,7 @@ export class BackgroundAgentOrchestrator {
       }
 
       const endIso = simNowIso();
-      const completed = this.backgroundJobRepo.completeJobSuccess(
+      const completed = await this.backgroundJobRepo.completeJobSuccessWithAdapter(
         job.id,
         execution.id,
         result ? JSON.stringify(result) : null,
@@ -1023,7 +1050,7 @@ export class BackgroundAgentOrchestrator {
             job.maxRetryDelayMs
           );
           const nextAttemptAt = new Date(now.getTime() + delayMs).toISOString();
-          const retrying = this.backgroundJobRepo.scheduleJobRetry(job.id, execution.id, {
+          const retrying = await this.backgroundJobRepo.scheduleJobRetryWithAdapter(job.id, execution.id, {
             failureCategory: classified.category,
             errorSummary: classified.message,
             nextAttemptAt,
@@ -1045,7 +1072,7 @@ export class BackgroundAgentOrchestrator {
           );
           this.emitJobUpdated(retrying);
         } else {
-          const failed = this.backgroundJobRepo.failJobPermanently(job.id, execution.id, {
+          const failed = await this.backgroundJobRepo.failJobPermanentlyWithAdapter(job.id, execution.id, {
             failureCategory: classified.category,
             errorSummary: classified.message,
             deadLetter: true,
@@ -1197,7 +1224,7 @@ export class BackgroundAgentOrchestrator {
         throw new ValidationError('MemoryRemediationService is not configured on BackgroundAgentOrchestrator.');
       }
       const cfg = (payload.remediationMaintenanceConfig ?? payload) as RemediationMaintenanceConfig;
-      const maintRun = this.remediationService.runRemediationMaintenance(agentCaller, {
+      const maintRun = await this.remediationService.runRemediationMaintenanceAsync(agentCaller, {
         config: cfg,
         scheduleId: job.scheduleId,
         backgroundJobId: job.id,
@@ -1239,7 +1266,7 @@ export class BackgroundAgentOrchestrator {
     }
 
     if (finalTask.status === 'AWAITING_APPROVAL') {
-      this.backgroundJobRepo.pauseJob(
+      await this.backgroundJobRepo.pauseJobWithAdapter(
         job.id,
         'Linked agent task is awaiting human approval.',
         execution.id,

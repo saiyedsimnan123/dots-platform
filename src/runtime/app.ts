@@ -68,6 +68,8 @@ import type {
   WorkerLease
 } from '../domain/types.ts';
 import {
+  EventCursorExpiredError,
+  EventCursorUnknownError,
   SecurityViolationError,
   TaskNotFoundError,
   ValidationError
@@ -78,7 +80,19 @@ import { TaskRepository } from '../storage/task-repository.ts';
 import { AuditRepository } from '../storage/audit-repository.ts';
 import { MemoryRepository } from '../storage/memory-repository.ts';
 import { ScheduleRepository } from '../storage/schedule-repository.ts';
-import { WorkerLeaseRepository } from '../storage/worker-lease-repository.ts';
+import { SqliteLeaseAdapter, WorkerLeaseRepository } from '../storage/worker-lease-repository.ts';
+import type { DistributedLeaseAdapter } from '../storage/lease-adapter.ts';
+import {
+  PostgresLeaseAdapter,
+  type PostgresQueryExecutor
+} from '../storage/postgres-lease-adapter.ts';
+import {
+  EventJournalRepository,
+  parseEventCursor,
+  type EventJournalStats,
+  type PersistedJournalEvent,
+  type ReplayCursorCheck
+} from '../storage/event-journal-repository.ts';
 import { BackgroundJobRepository } from '../storage/background-job-repository.ts';
 import { RemediationRepository } from '../storage/remediation-repository.ts';
 import { MemoryMaintenanceService } from '../memory/memory-maintenance-service.ts';
@@ -215,6 +229,8 @@ export interface DotsRuntimeOptions extends Omit<LoadRuntimeConfigOverrides, 'we
   readonly logger?: OperationalLogger;
   readonly eventBus?: RuntimeEventBus;
   readonly agentRegistry?: AgentRegistry;
+  readonly leaseAdapter?: DistributedLeaseAdapter;
+  readonly postgresExecutor?: PostgresQueryExecutor;
 }
 
 export function scrubPublicData(value: unknown, depth: number = 0): unknown {
@@ -276,6 +292,8 @@ export class DotsRuntime {
   public readonly memoryRepo: MemoryRepository;
   public readonly scheduleRepo: ScheduleRepository;
   public readonly workerLeaseRepo: WorkerLeaseRepository;
+  public readonly leaseAdapter: DistributedLeaseAdapter;
+  public readonly eventJournalRepo: EventJournalRepository;
   public readonly backgroundJobRepo: BackgroundJobRepository;
   public readonly remediationRepo: RemediationRepository;
   public readonly memoryMaintenance: MemoryMaintenanceService;
@@ -307,6 +325,7 @@ export class DotsRuntime {
   private readonly hostAuthority: HostMemoryAuthority;
   private readonly initialEvidenceVerificationStatus: EvidenceVerificationRuntimeStatus;
   private readonly startedAtMs: number = Date.now();
+  private eventPruneTimer: ReturnType<typeof setInterval> | null = null;
   private started: boolean = false;
   private stopped: boolean = false;
 
@@ -315,6 +334,8 @@ export class DotsRuntime {
       webSearchProvider: searchOverride,
       embeddingProvider: embeddingOverride,
       lifecycleManager: customLifecycleManager,
+      leaseAdapter: customLeaseAdapter,
+      postgresExecutor: customPostgresExecutor,
       ...configOverrides
     } = options;
     const searchMode =
@@ -339,12 +360,30 @@ export class DotsRuntime {
     this.eventBus = options.eventBus ?? new RuntimeEventBus();
 
     this.db = new DatabaseManager(this.config.dbPath);
+    this.eventJournalRepo = new EventJournalRepository(this.db);
+    this.eventBus.attachJournal(this.eventJournalRepo, this.logger);
     this.taskRepo = new TaskRepository(this.db);
     this.auditRepo = new AuditRepository(this.db);
     this.memoryRepo = new MemoryRepository(this.db);
     this.scheduleRepo = new ScheduleRepository(this.db);
     this.workerLeaseRepo = new WorkerLeaseRepository(this.db);
-    this.backgroundJobRepo = new BackgroundJobRepository(this.db, this.workerLeaseRepo);
+    if (customLeaseAdapter) {
+      this.leaseAdapter = customLeaseAdapter;
+    } else if (this.config.leaseBackend === 'postgres') {
+      if (!customPostgresExecutor) {
+        throw new ValidationError(
+          "Configured leaseBackend='postgres' requires options.leaseAdapter or options.postgresExecutor because no built-in PostgreSQL client driver is bundled."
+        );
+      }
+      this.leaseAdapter = new PostgresLeaseAdapter(customPostgresExecutor);
+    } else {
+      this.leaseAdapter = new SqliteLeaseAdapter(this.workerLeaseRepo);
+    }
+    this.backgroundJobRepo = new BackgroundJobRepository(
+      this.db,
+      this.workerLeaseRepo,
+      this.leaseAdapter
+    );
     this.remediationRepo = new RemediationRepository(this.db, this.config.hostSecret);
     this.embeddingRepo = new MemoryEmbeddingRepository(this.db);
     this.embeddingJobRepo = new EmbeddingJobRepository(this.db);
@@ -627,6 +666,7 @@ export class DotsRuntime {
       taskRepo: this.taskRepo,
       authorizer: this.authorizer,
       hostAuthority: this.hostAuthority,
+      leaseAdapter: this.leaseAdapter,
       eventBus: this.eventBus
     });
     this.backgroundOrchestrator = new BackgroundAgentOrchestrator({
@@ -636,6 +676,7 @@ export class DotsRuntime {
       coordinator: this.coordinator,
       authorizer: this.authorizer,
       hostAuthority: this.hostAuthority,
+      leaseAdapter: this.leaseAdapter,
       maintenanceService: this.memoryMaintenance,
       remediationService: this.memoryRemediation,
       logger: this.logger,
@@ -655,6 +696,7 @@ export class DotsRuntime {
       maintenanceService: this.memoryMaintenance,
       remediationService: this.memoryRemediation,
       workerLeaseRepo: this.workerLeaseRepo,
+      leaseAdapter: this.leaseAdapter,
       logger: this.logger,
       eventBus: this.eventBus,
       pollIntervalMs: this.config.schedulerPollIntervalMs,
@@ -699,6 +741,20 @@ export class DotsRuntime {
       return;
     }
     this.started = true;
+
+    await this.leaseAdapter.initialize?.();
+
+    const pruneIntervalMs = Math.max(1000, this.config.eventJournalPruneIntervalMs);
+    this.eventPruneTimer = setInterval(() => {
+      try {
+        this.pruneEventJournal();
+      } catch (err) {
+        this.logger.warn('runtime', 'event_journal_prune_failed', {
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+    }, pruneIntervalMs);
+    this.eventPruneTimer.unref?.();
 
     const recovery = this.crashRecovery.reconcileInterruptedTasks();
     if (recovery.scannedCount > 0) {
@@ -756,9 +812,17 @@ export class DotsRuntime {
     this.stopped = true;
     this.started = false;
 
+    if (this.eventPruneTimer) {
+      clearInterval(this.eventPruneTimer);
+      this.eventPruneTimer = null;
+    }
+
     // 1. Stop persistent scheduler & background orchestrator loops
     await this.scheduler.stop();
     await this.backgroundOrchestrator.stop(5000);
+
+    // 2. Close distributed lease adapter (if external pool/connections exist)
+    await this.leaseAdapter.close?.();
 
     // 2. Stop embedding lifecycle manager worker and drain in-flight operations
     if (this.lifecycleManager) {
@@ -833,7 +897,144 @@ export class DotsRuntime {
       embeddingWorkerActive: Boolean(this.lifecycleManager?.active),
       evidenceVerificationEnabled: verificationStatus.enabled,
       evidenceVerificationStatus: verificationStatus.status,
-      evidenceVerification: verificationStatus
+      evidenceVerification: verificationStatus,
+      leaseBackend: this.leaseAdapter.backend,
+      eventJournal: this.eventJournalRepo.getStats(),
+      eventBus: this.eventBus.getJournalHealth()
+    };
+  }
+
+  // --- Durable Event Journal & Replay (Phase 5D) ---
+
+  public pruneEventJournal(nowMs: number = Date.now()): {
+    readonly deletedCount: number;
+    readonly highestPrunedSeq: number;
+  } {
+    const olderThanIso = new Date(nowMs - this.config.eventJournalRetentionMs).toISOString();
+    return this.eventJournalRepo.prune({
+      olderThanIso,
+      maxRetainedRows: this.config.eventJournalMaxRows,
+      nowIso: new Date(nowMs).toISOString()
+    });
+  }
+
+  public getEventJournalStats(caller: CallerContext): {
+    readonly journal: EventJournalStats;
+    readonly bus: ReturnType<RuntimeEventBus['getJournalHealth']>;
+  } {
+    this.requirePermission(caller, 'READ');
+    return {
+      journal: this.eventJournalRepo.getStats(),
+      bus: this.eventBus.getJournalHealth()
+    };
+  }
+
+  public validateEventStreamCursor(
+    caller: CallerContext,
+    rawLastEventId?: string,
+    onExpiredMode: 'error' | 'reset' = 'error'
+  ): {
+    readonly requestedCursor: number | null;
+    readonly cursorCheck: ReplayCursorCheck | null;
+    readonly catchUpAfterSeq: number;
+  } {
+    this.requirePermission(caller, 'READ');
+    if (rawLastEventId === undefined) {
+      return {
+        requestedCursor: null,
+        cursorCheck: null,
+        catchUpAfterSeq: 0
+      };
+    }
+
+    const requestedCursor = parseEventCursor(rawLastEventId);
+    const cursorCheck = this.eventJournalRepo.checkReplayCursor(requestedCursor);
+    if (cursorCheck.status === 'UNKNOWN') {
+      throw new EventCursorUnknownError(requestedCursor, { ...cursorCheck });
+    }
+    if (cursorCheck.status === 'EXPIRED') {
+      if (onExpiredMode !== 'reset') {
+        throw new EventCursorExpiredError(requestedCursor, { ...cursorCheck });
+      }
+      return {
+        requestedCursor,
+        cursorCheck,
+        catchUpAfterSeq: cursorCheck.highestPrunedSeq
+      };
+    }
+    return {
+      requestedCursor,
+      cursorCheck,
+      catchUpAfterSeq: requestedCursor
+    };
+  }
+
+  public replayEventJournal(
+    caller: CallerContext,
+    params: {
+      readonly lastEventIdRaw?: string | null;
+      readonly afterSeq?: number;
+      readonly taskId?: string;
+      readonly scheduleId?: string;
+      readonly types?: ReadonlySet<string> | null;
+      readonly limit?: number;
+      readonly onExpired?: 'error' | 'reset';
+    } = {}
+  ): {
+    readonly replayStatus: 'OK' | 'RESET';
+    readonly afterSeq: number;
+    readonly cursorCheck: ReplayCursorCheck | null;
+    readonly events: PersistedJournalEvent[];
+    readonly stats: EventJournalStats;
+  } {
+    const verified = this.requirePermission(caller, 'READ');
+    let afterSeq = params.afterSeq ?? 0;
+    let cursorCheck: ReplayCursorCheck | null = null;
+    let replayStatus: 'OK' | 'RESET' = 'OK';
+
+    const cursorToValidate =
+      params.lastEventIdRaw !== undefined && params.lastEventIdRaw !== null
+        ? parseEventCursor(params.lastEventIdRaw)
+        : params.afterSeq !== undefined && params.afterSeq > 0
+          ? params.afterSeq
+          : null;
+
+    if (cursorToValidate !== null) {
+      cursorCheck = this.eventJournalRepo.checkReplayCursor(cursorToValidate);
+      if (cursorCheck.status === 'UNKNOWN') {
+        throw new EventCursorUnknownError(cursorToValidate, { ...cursorCheck });
+      }
+      if (cursorCheck.status === 'EXPIRED') {
+        if ((params.onExpired ?? 'error') !== 'reset') {
+          throw new EventCursorExpiredError(cursorToValidate, { ...cursorCheck });
+        }
+        replayStatus = 'RESET';
+        afterSeq = cursorCheck.highestPrunedSeq;
+      } else {
+        afterSeq = cursorToValidate;
+      }
+    }
+
+    const events = this.eventJournalRepo
+      .listEventsAfter({
+        scope: verified.scope,
+        afterSeq,
+        taskId: params.taskId,
+        scheduleId: params.scheduleId,
+        types: params.types,
+        limit: params.limit
+      })
+      .map((ev) => ({
+        ...ev,
+        data: scrubPublicData(ev.data) as Record<string, unknown>
+      }));
+
+    return {
+      replayStatus,
+      afterSeq,
+      cursorCheck,
+      events,
+      stats: this.eventJournalRepo.getStats()
     };
   }
 
@@ -1112,6 +1313,13 @@ export class DotsRuntime {
     return this.backgroundOrchestrator.listLeases(caller, filter);
   }
 
+  public async listWorkerLeasesAsync(
+    caller: CallerContext,
+    filter: ListWorkerLeasesFilter = {}
+  ): Promise<WorkerLease[]> {
+    return await this.backgroundOrchestrator.listLeasesAsync(caller, filter);
+  }
+
   // --- Proactive Memory Monitoring & Approval-Backed Remediation (Phase 5B) ---
 
   public runProactiveMemoryMonitor(
@@ -1224,6 +1432,13 @@ export class DotsRuntime {
     options: { readonly config?: RemediationMaintenanceConfig; readonly now?: Date } = {}
   ): RemediationMaintenanceRun {
     return this.memoryRemediation.runRemediationMaintenance(caller, options);
+  }
+
+  public async runRemediationMaintenanceAsync(
+    caller: CallerContext,
+    options: { readonly config?: RemediationMaintenanceConfig; readonly now?: Date } = {}
+  ): Promise<RemediationMaintenanceRun> {
+    return await this.memoryRemediation.runRemediationMaintenanceAsync(caller, options);
   }
 
   public listRemediationMaintenanceRuns(

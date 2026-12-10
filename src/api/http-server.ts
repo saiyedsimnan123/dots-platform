@@ -50,6 +50,9 @@ import {
   ConversationNotFoundError,
   ConversationScopeViolationError,
   DomainError,
+  EventCursorExpiredError,
+  EventCursorUnknownError,
+  EventPersistenceError,
   LeaseFencingError,
   MemoryConflictError,
   MemoryNotFoundError,
@@ -67,6 +70,7 @@ import { BudgetExceededError } from '../model/budget-tracker.ts';
 import { defaultSecretScrubber } from '../model/secret-scrubber.ts';
 import { sanitizeProposalMetadata } from '../tools/memory-tools.ts';
 import type { RuntimeEvent } from '../runtime/event-bus.ts';
+import type { ReplayCursorCheck } from '../storage/event-journal-repository.ts';
 import { parseScopeSpec } from '../runtime/config.ts';
 import {
   DotsRuntime,
@@ -212,12 +216,13 @@ export class DotsHttpServer {
 
   public async stop(): Promise<void> {
     for (const client of Array.from(this.sseClients)) {
-      this.closeSseClient(client);
+      this.closeSseClient(client, true);
     }
 
     const server = this.server;
     this.server = null;
     if (server) {
+      server.closeIdleConnections?.();
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
       });
@@ -226,14 +231,21 @@ export class DotsHttpServer {
     await this.runtime.stop();
   }
 
-  private closeSseClient(client: SseClient): void {
+  private closeSseClient(client: SseClient, destroySocket: boolean = false): void {
     if (!this.sseClients.has(client)) {
       return;
     }
     this.sseClients.delete(client);
     clearInterval(client.heartbeat);
     client.unsubscribe();
-    if (!client.res.writableEnded) {
+    if (destroySocket) {
+      if (!client.res.destroyed) {
+        client.res.destroy();
+      }
+      if (client.res.socket && !client.res.socket.destroyed) {
+        client.res.socket.destroy();
+      }
+    } else if (!client.res.writableEnded) {
       client.res.end();
     }
   }
@@ -321,6 +333,119 @@ export class DotsHttpServer {
       ? new Set(typeParam.split(',').map((t) => t.trim()).filter(Boolean))
       : null;
 
+    const headerLastEventId = getHeaderSingle(req, 'last-event-id');
+    const queryLastEventId = url.searchParams.get('lastEventId');
+    const rawLastEventId =
+      headerLastEventId !== undefined
+        ? headerLastEventId
+        : queryLastEventId !== null
+          ? queryLastEventId
+          : undefined;
+
+    const onExpiredRaw = url.searchParams.get('onExpired')?.trim().toLowerCase();
+    if (onExpiredRaw !== undefined && onExpiredRaw !== '' && onExpiredRaw !== 'error' && onExpiredRaw !== 'reset') {
+      throw new ValidationError("Query parameter 'onExpired' must be 'error' or 'reset'.");
+    }
+    const onExpiredMode = onExpiredRaw === 'reset' ? 'reset' : 'error';
+
+    const {
+      requestedCursor,
+      cursorCheck,
+      catchUpAfterSeq
+    }: {
+      readonly requestedCursor: number | null;
+      readonly cursorCheck: ReplayCursorCheck | null;
+      readonly catchUpAfterSeq: number;
+    } = this.runtime.validateEventStreamCursor(session.caller, rawLastEventId, onExpiredMode);
+
+    const scope = session.caller.scope;
+    const maxBufferBytes = this.runtime.config.sseMaxClientBufferBytes;
+    const maxPendingLive = 2048;
+
+    let replaying = requestedCursor !== null;
+    let lastDeliveredSeq = catchUpAfterSeq;
+    const pendingLive: RuntimeEvent[] = [];
+    let closed = false;
+
+    const matchesFilters = (event: {
+      readonly scope: ScopeIdentifier;
+      readonly taskId?: string;
+      readonly scheduleId?: string;
+      readonly type: string;
+    }): boolean => {
+      // Strict scope isolation: never leak events from another scope
+      if (event.scope.scopeType !== scope.scopeType || event.scope.scopeId !== scope.scopeId) {
+        return false;
+      }
+      if (filterTaskId && event.taskId !== filterTaskId) {
+        return false;
+      }
+      if (filterScheduleId && event.scheduleId !== filterScheduleId) {
+        return false;
+      }
+      if (filterTypes && !filterTypes.has(event.type)) {
+        return false;
+      }
+      return true;
+    };
+
+    const getBufferedBytes = (): number =>
+      Math.max(res.writableLength, res.socket?.writableLength ?? 0);
+
+    const writeChunk = (chunk: string): boolean => {
+      if (closed || res.writableEnded || res.destroyed) {
+        return false;
+      }
+      if (getBufferedBytes() > maxBufferBytes) {
+        this.closeSseClient(client, true);
+        return false;
+      }
+      const ok = res.write(chunk);
+      if (getBufferedBytes() > maxBufferBytes || (!ok && getBufferedBytes() >= maxBufferBytes)) {
+        this.closeSseClient(client, true);
+        return false;
+      }
+      return true;
+    };
+
+    const emitSseEvent = (event: {
+      readonly id: string;
+      readonly seq?: number;
+      readonly type: string;
+      readonly timestamp: string;
+      readonly scope: ScopeIdentifier;
+      readonly taskId?: string;
+      readonly scheduleId?: string;
+      readonly schemaVersion?: number;
+      readonly data: Record<string, unknown>;
+    }): boolean => {
+      const seqNum = typeof event.seq === 'number' ? event.seq : Number(event.id);
+      if (Number.isSafeInteger(seqNum)) {
+        if (seqNum <= lastDeliveredSeq) {
+          return true;
+        }
+        lastDeliveredSeq = seqNum;
+      }
+      const safePayload = JSON.stringify(scrubPublicData(event));
+      return writeChunk(`id: ${event.id}\nevent: ${event.type}\ndata: ${safePayload}\n\n`);
+    };
+
+    // Subscribe BEFORE running replay query so concurrent emissions never fall into a replay-to-live gap.
+    const unsubscribe = this.runtime.eventBus.subscribe((event: RuntimeEvent) => {
+      if (closed || !matchesFilters(event)) {
+        return;
+      }
+      if (replaying) {
+        if (pendingLive.length >= maxPendingLive) {
+          this.closeSseClient(client, true);
+          return;
+        }
+        pendingLive.push(event);
+        return;
+      }
+      emitSseEvent(event);
+    });
+
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
@@ -328,42 +453,79 @@ export class DotsHttpServer {
       'X-Accel-Buffering': 'no'
     });
 
-    res.write(': connected\n\n');
-
-    const scope = session.caller.scope;
-    const unsubscribe = this.runtime.eventBus.subscribe((event: RuntimeEvent) => {
-      // Strict scope isolation: never leak events from another scope
-      if (event.scope.scopeType !== scope.scopeType || event.scope.scopeId !== scope.scopeId) {
-        return;
-      }
-      if (filterTaskId && event.taskId !== filterTaskId) {
-        return;
-      }
-      if (filterScheduleId && event.scheduleId !== filterScheduleId) {
-        return;
-      }
-      if (filterTypes && !filterTypes.has(event.type)) {
-        return;
-      }
-      if (res.writableEnded) {
-        return;
-      }
-      const safePayload = JSON.stringify(scrubPublicData(event));
-      res.write(`id: ${event.id}\nevent: ${event.type}\ndata: ${safePayload}\n\n`);
-    });
-
     const heartbeat = setInterval(() => {
-      if (!res.writableEnded) {
-        res.write(': heartbeat\n\n');
+      if (closed || res.writableEnded || res.destroyed) {
+        this.closeSseClient(client);
+        return;
       }
+      if (getBufferedBytes() > maxBufferBytes) {
+        this.closeSseClient(client, true);
+        return;
+      }
+      res.write(': heartbeat\n\n');
     }, this.sseHeartbeatMs);
     heartbeat.unref?.();
 
-    const client: SseClient = { res, unsubscribe, heartbeat };
+    const client: SseClient = {
+      res,
+      unsubscribe: () => {
+        closed = true;
+        unsubscribe();
+      },
+      heartbeat
+    };
     this.sseClients.add(client);
 
     req.on('close', () => this.closeSseClient(client));
     res.on('error', () => this.closeSseClient(client));
+
+    writeChunk(': connected\n\n');
+
+    if (cursorCheck?.status === 'EXPIRED' && onExpiredMode === 'reset') {
+      const resetPayload = JSON.stringify(
+        scrubPublicData({
+          reason: 'CURSOR_EXPIRED',
+          requestedCursor: cursorCheck.requestedCursor,
+          earliestAvailableSeq: cursorCheck.earliestAvailableSeq,
+          latestAvailableSeq: cursorCheck.latestAvailableSeq,
+          highWaterSeq: cursorCheck.highWaterSeq,
+          highestPrunedSeq: cursorCheck.highestPrunedSeq
+        })
+      );
+      writeChunk(`event: stream.reset\ndata: ${resetPayload}\n\n`);
+    }
+
+    if (replaying) {
+      let pageAfterSeq = catchUpAfterSeq;
+      while (!closed) {
+        const chunk = this.runtime.eventJournalRepo.listEventsAfter({
+          scope,
+          afterSeq: pageAfterSeq,
+          taskId: filterTaskId,
+          scheduleId: filterScheduleId,
+          types: filterTypes,
+          limit: 200
+        });
+        if (chunk.length === 0) {
+          break;
+        }
+        for (const ev of chunk) {
+          if (!emitSseEvent(ev)) {
+            break;
+          }
+          pageAfterSeq = ev.seq;
+        }
+        if (chunk.length < 200) {
+          break;
+        }
+      }
+
+      while (!closed && pendingLive.length > 0) {
+        const liveEv = pendingLive.shift()!;
+        emitSseEvent(liveEv);
+      }
+      replaying = false;
+    }
   }
 
   private async routeApi(
@@ -375,6 +537,56 @@ export class DotsHttpServer {
     session: AuthenticatedSession
   ): Promise<void> {
     const { caller, principal } = session;
+
+    // --- Event Journal Replay & Stats (Phase 5D) ---
+    if (method === 'GET' && pathname === '/api/events/replay') {
+      const headerLastEventId = getHeaderSingle(req, 'last-event-id');
+      const queryLastEventId = url.searchParams.get('lastEventId');
+      const lastEventIdRaw =
+        headerLastEventId !== undefined
+          ? headerLastEventId
+          : queryLastEventId !== null
+            ? queryLastEventId
+            : undefined;
+      const afterSeq =
+        lastEventIdRaw === undefined
+          ? parseOptionalInt(url.searchParams.get('afterSeq'), 'afterSeq')
+          : undefined;
+      const onExpiredRaw = url.searchParams.get('onExpired')?.trim().toLowerCase();
+      if (onExpiredRaw !== undefined && onExpiredRaw !== '' && onExpiredRaw !== 'error' && onExpiredRaw !== 'reset') {
+        throw new ValidationError("Query parameter 'onExpired' must be 'error' or 'reset'.");
+      }
+      const typeParam = url.searchParams.get('type')?.trim();
+      const types = typeParam
+        ? new Set(typeParam.split(',').map((t) => t.trim()).filter(Boolean))
+        : null;
+      const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
+      const result = this.runtime.replayEventJournal(caller, {
+        lastEventIdRaw,
+        afterSeq,
+        taskId: url.searchParams.get('taskId')?.trim() || undefined,
+        scheduleId: url.searchParams.get('scheduleId')?.trim() || undefined,
+        types,
+        limit,
+        onExpired: onExpiredRaw === 'reset' ? 'reset' : 'error'
+      });
+      this.sendJson(res, 200, {
+        replayStatus: result.replayStatus,
+        afterSeq: result.afterSeq,
+        cursorCheck: result.cursorCheck,
+        events: result.events,
+        count: result.events.length,
+        hasMore: limit !== undefined ? result.events.length >= Math.min(1000, Math.max(1, limit)) : false,
+        stats: result.stats
+      });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/events/journal/stats') {
+      const stats = this.runtime.getEventJournalStats(caller);
+      this.sendJson(res, 200, stats);
+      return;
+    }
 
     // --- Tasks ---
     if (method === 'POST' && pathname === '/api/tasks') {
@@ -914,7 +1126,7 @@ export class DotsHttpServer {
       const workerId = url.searchParams.get('workerId')?.trim() || undefined;
       const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
       const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
-      const leases = this.runtime.listWorkerLeases(caller, {
+      const leases = await this.runtime.listWorkerLeasesAsync(caller, {
         status,
         resourceType,
         resourceId,
@@ -1054,7 +1266,7 @@ export class DotsHttpServer {
 
     if (method === 'POST' && pathname === '/api/memory/remediations/maintenance/run') {
       const body = await this.readOptionalJsonObject(req);
-      const run = this.runtime.runRemediationMaintenance(caller, {
+      const run = await this.runtime.runRemediationMaintenanceAsync(caller, {
         config: body as unknown as RemediationMaintenanceConfig
       });
       this.sendJson(res, 200, { run });
@@ -1361,9 +1573,32 @@ export class DotsHttpServer {
       err instanceof BackgroundJobNotFoundError ||
       err instanceof RemediationNotFoundError ||
       err instanceof ConversationNotFoundError ||
-      err instanceof AgentNotFoundError
+      err instanceof AgentNotFoundError ||
+      err instanceof EventCursorUnknownError
     ) {
       this.sendJson(res, 404, {
+        error: {
+          code: err.code,
+          message: defaultSecretScrubber.scrub(err.message),
+          ...(err instanceof EventCursorUnknownError ? { details: err.details } : {})
+        }
+      });
+      return;
+    }
+
+    if (err instanceof EventCursorExpiredError) {
+      this.sendJson(res, 410, {
+        error: {
+          code: err.code,
+          message: defaultSecretScrubber.scrub(err.message),
+          details: err.details
+        }
+      });
+      return;
+    }
+
+    if (err instanceof EventPersistenceError) {
+      this.sendJson(res, 500, {
         error: {
           code: err.code,
           message: defaultSecretScrubber.scrub(err.message)

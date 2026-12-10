@@ -447,8 +447,45 @@ export class RemediationConflictError extends DomainError {
   }
 }
 
+/**
+ * Thrown when persisting a runtime event to the durable journal fails.
+ */
+export class EventPersistenceError extends DomainError {
+  constructor(message: string, details: Record<string, unknown> = {}) {
+    super(message, 'EVENT_PERSISTENCE_ERROR', details);
+  }
+}
 
+/**
+ * Thrown when an SSE client requests Last-Event-ID older than retained journal history.
+ */
+export class EventCursorExpiredError extends DomainError {
+  public readonly requestedCursor: number;
 
+  constructor(requestedCursor: number, details: Record<string, unknown> = {}) {
+    super(
+      `Requested SSE cursor '${requestedCursor}' is older than retained event journal history.`,
+      'EVENT_CURSOR_EXPIRED',
+      { requestedCursor, resetRecommended: true, ...details }
+    );
+    this.requestedCursor = requestedCursor;
+  }
+}
 
+/**
+ * Thrown when an SSE client requests a sequence cursor ahead of any allocated event ID.
+ */
+export class EventCursorUnknownError extends DomainError {
+  public readonly requestedCursor: number;
+
+  constructor(requestedCursor: number, details: Record<string, unknown> = {}) {
+    super(
+      `Requested SSE cursor '${requestedCursor}' has not been allocated in the event journal.`,
+      'EVENT_CURSOR_UNKNOWN',
+      { requestedCursor, ...details }
+    );
+    this.requestedCursor = requestedCursor;
+  }
+}
 
 

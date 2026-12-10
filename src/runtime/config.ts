@@ -25,6 +25,7 @@ import {
 export type ConfiguredProviderMode = 'mock' | 'gemini';
 export type ConfiguredWebSearchProviderMode = 'duckduckgo' | 'searxng' | 'mock' | 'none';
 export type ConfiguredEmbeddingProviderMode = 'none' | 'local' | 'mock';
+export type ConfiguredLeaseBackendMode = 'sqlite' | 'postgres';
 
 export interface DotsRuntimeConfig {
   readonly dbPath: string;
@@ -65,6 +66,12 @@ export interface DotsRuntimeConfig {
   readonly embeddingJobRetentionMs: number;
   readonly embeddingJobMaintenanceIntervalMs: number;
   readonly embeddingJobPruneBatchSize: number;
+  readonly eventJournalRetentionMs: number;
+  readonly eventJournalMaxRows: number;
+  readonly eventJournalPruneIntervalMs: number;
+  readonly sseMaxClientBufferBytes: number;
+  readonly leaseBackend: ConfiguredLeaseBackendMode;
+  readonly postgresLeaseUrl?: string;
 }
 
 export interface LoadRuntimeConfigOverrides {
@@ -106,6 +113,12 @@ export interface LoadRuntimeConfigOverrides {
   readonly embeddingJobRetentionMs?: number;
   readonly embeddingJobMaintenanceIntervalMs?: number;
   readonly embeddingJobPruneBatchSize?: number;
+  readonly eventJournalRetentionMs?: number;
+  readonly eventJournalMaxRows?: number;
+  readonly eventJournalPruneIntervalMs?: number;
+  readonly sseMaxClientBufferBytes?: number;
+  readonly leaseBackend?: ConfiguredLeaseBackendMode;
+  readonly postgresLeaseUrl?: string;
   readonly requireTokens?: boolean;
   readonly env?: Record<string, string | undefined>;
 }
@@ -442,6 +455,17 @@ export function loadRuntimeConfig(overrides: LoadRuntimeConfigOverrides = {}): D
     enableEvidenceVerification = parseBoolean(env.DOTS_ENABLE_EVIDENCE_VERIFICATION, false);
   }
 
+  const leaseBackendRaw = (
+    overrides.leaseBackend ??
+    env.DOTS_LEASE_BACKEND?.trim() ??
+    'sqlite'
+  ).toLowerCase();
+  if (leaseBackendRaw !== 'sqlite' && leaseBackendRaw !== 'postgres') {
+    throw new ValidationError(`Invalid leaseBackend '${leaseBackendRaw}'. Must be 'sqlite' or 'postgres'.`);
+  }
+  const postgresLeaseUrl =
+    overrides.postgresLeaseUrl ?? (env.DOTS_POSTGRES_LEASE_URL?.trim() || env.DATABASE_URL?.trim() || undefined);
+
   return {
     dbPath,
     workspaceRoot,
@@ -489,6 +513,20 @@ export function loadRuntimeConfig(overrides: LoadRuntimeConfigOverrides = {}): D
     embeddingMinSemanticConfidence,
     embeddingJobRetentionMs,
     embeddingJobMaintenanceIntervalMs,
-    embeddingJobPruneBatchSize
+    embeddingJobPruneBatchSize,
+    eventJournalRetentionMs:
+      overrides.eventJournalRetentionMs ??
+      parsePositiveInt(env.DOTS_EVENT_JOURNAL_RETENTION_MS, 7 * 24 * 60 * 60_000, 'DOTS_EVENT_JOURNAL_RETENTION_MS'),
+    eventJournalMaxRows:
+      overrides.eventJournalMaxRows ??
+      parsePositiveInt(env.DOTS_EVENT_JOURNAL_MAX_ROWS, 50_000, 'DOTS_EVENT_JOURNAL_MAX_ROWS'),
+    eventJournalPruneIntervalMs:
+      overrides.eventJournalPruneIntervalMs ??
+      parsePositiveInt(env.DOTS_EVENT_JOURNAL_PRUNE_INTERVAL_MS, 60_000, 'DOTS_EVENT_JOURNAL_PRUNE_INTERVAL_MS'),
+    sseMaxClientBufferBytes:
+      overrides.sseMaxClientBufferBytes ??
+      parsePositiveInt(env.DOTS_SSE_MAX_BUFFER_BYTES, 524_288, 'DOTS_SSE_MAX_BUFFER_BYTES'),
+    leaseBackend: leaseBackendRaw as ConfiguredLeaseBackendMode,
+    postgresLeaseUrl
   };
 }

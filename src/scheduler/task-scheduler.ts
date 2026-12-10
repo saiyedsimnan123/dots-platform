@@ -40,7 +40,8 @@ import { TaskStateMachine } from '../domain/state-machine.ts';
 import type { TaskRepository } from '../storage/task-repository.ts';
 import type { AuditRepository } from '../storage/audit-repository.ts';
 import type { ScheduleRepository } from '../storage/schedule-repository.ts';
-import type { WorkerLeaseRepository } from '../storage/worker-lease-repository.ts';
+import { SqliteLeaseAdapter, type WorkerLeaseRepository } from '../storage/worker-lease-repository.ts';
+import type { DistributedLeaseAdapter } from '../storage/lease-adapter.ts';
 import type { MemoryAuthorizer } from '../security/memory-authorizer.ts';
 import { validateScope } from '../security/memory-authorizer.ts';
 import type { HostMemoryAuthority } from '../security/host-authority.ts';
@@ -73,6 +74,7 @@ export interface TaskSchedulerOptions {
   readonly maintenanceService?: MemoryMaintenanceService;
   readonly remediationService?: MemoryRemediationService;
   readonly workerLeaseRepo?: WorkerLeaseRepository;
+  readonly leaseAdapter?: DistributedLeaseAdapter;
   readonly logger?: OperationalLogger;
   readonly eventBus?: RuntimeEventBus;
   readonly pollIntervalMs?: number;
@@ -110,6 +112,7 @@ export class TaskScheduler {
   private readonly maintenanceService?: MemoryMaintenanceService;
   private readonly remediationService?: MemoryRemediationService;
   private readonly workerLeaseRepo?: WorkerLeaseRepository;
+  private readonly leaseAdapter?: DistributedLeaseAdapter;
   private readonly logger?: OperationalLogger;
   private readonly eventBus?: RuntimeEventBus;
   private readonly pollIntervalMs: number;
@@ -140,6 +143,9 @@ export class TaskScheduler {
     this.maintenanceService = options.maintenanceService;
     this.remediationService = options.remediationService;
     this.workerLeaseRepo = options.workerLeaseRepo;
+    this.leaseAdapter =
+      options.leaseAdapter ??
+      (options.workerLeaseRepo ? new SqliteLeaseAdapter(options.workerLeaseRepo) : undefined);
     this.logger = options.logger;
     this.eventBus = options.eventBus;
     this.pollIntervalMs = Math.max(100, options.pollIntervalMs ?? 1000);
@@ -1335,13 +1341,19 @@ export class TaskScheduler {
         const workerId = `sched-${schedule.id.slice(0, 8)}-${occ.id.slice(0, 8)}`;
         const leaseResourceId = `schedule:${schedule.id}`;
         let heldLease: { leaseToken: string; fencingToken: number } | null = null;
-        if (this.workerLeaseRepo) {
-          const acq = this.workerLeaseRepo.acquireLease({
+        if (this.leaseAdapter) {
+          const acq = await this.leaseAdapter.acquireLease({
             resourceType: 'MAINTENANCE_SWEEP',
             resourceId: leaseResourceId,
             workerId,
             leaseDurationMs: Math.max(5000, timeoutMs),
-            nowIso: now.toISOString()
+            nowIso: now.toISOString(),
+            metadata: {
+              scopeType: schedule.scopeType,
+              scopeId: schedule.scopeId,
+              scheduleId: schedule.id,
+              jobKind: schedule.jobKind
+            }
           });
           if (!acq.acquired || !acq.lease) {
             throw new LeaseFencingError(
@@ -1381,21 +1393,19 @@ export class TaskScheduler {
           } else {
             const maintCfg = rawConfig as RemediationMaintenanceConfig;
             await Promise.race([
-              Promise.resolve().then(() =>
-                this.remediationService!.runRemediationMaintenance(agentCaller, {
-                  config: maintCfg,
-                  scheduleId: schedule.id,
-                  workerId,
-                  ...(heldLease ? { leaseToken: heldLease.leaseToken, fencingToken: heldLease.fencingToken, leaseResourceId } : {}),
-                  now
-                })
-              ),
+              this.remediationService!.runRemediationMaintenanceAsync(agentCaller, {
+                config: maintCfg,
+                scheduleId: schedule.id,
+                workerId,
+                ...(heldLease ? { leaseToken: heldLease.leaseToken, fencingToken: heldLease.fencingToken, leaseResourceId } : {}),
+                now
+              }),
               timeoutPromise
             ]);
           }
 
-          if (this.workerLeaseRepo && heldLease) {
-            this.workerLeaseRepo.assertValidLease({
+          if (this.leaseAdapter && heldLease) {
+            await this.leaseAdapter.assertValidLease({
               resourceType: 'MAINTENANCE_SWEEP',
               resourceId: leaseResourceId,
               workerId,
@@ -1424,8 +1434,8 @@ export class TaskScheduler {
           }
           throw err;
         } finally {
-          if (this.workerLeaseRepo && heldLease) {
-            this.workerLeaseRepo.releaseLease({
+          if (this.leaseAdapter && heldLease) {
+            await this.leaseAdapter.releaseLease({
               resourceType: 'MAINTENANCE_SWEEP',
               resourceId: leaseResourceId,
               workerId,

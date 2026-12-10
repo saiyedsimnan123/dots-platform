@@ -73,6 +73,7 @@ import type { AuthenticatedPrincipal, MemoryAuthorizer } from '../security/memor
 import { validateScope } from '../security/memory-authorizer.ts';
 import type { HostMemoryAuthority } from '../security/host-authority.ts';
 import type { RuntimeEventBus } from '../runtime/event-bus.ts';
+import type { DistributedLeaseAdapter } from '../storage/lease-adapter.ts';
 import { defaultSecretScrubber } from '../model/secret-scrubber.ts';
 
 const SYSTEM_REMEDIATION_TASK_ID = '__system_memory_remediation__';
@@ -227,6 +228,7 @@ export interface MemoryRemediationServiceOptions {
   readonly taskRepo: TaskRepository;
   readonly authorizer: MemoryAuthorizer;
   readonly hostAuthority: HostMemoryAuthority;
+  readonly leaseAdapter?: DistributedLeaseAdapter;
   readonly eventBus?: RuntimeEventBus;
 }
 
@@ -250,6 +252,7 @@ export class MemoryRemediationService {
   private readonly taskRepo: TaskRepository;
   private readonly authorizer: MemoryAuthorizer;
   private readonly hostAuthority: HostMemoryAuthority;
+  private readonly leaseAdapter: DistributedLeaseAdapter;
   private readonly eventBus?: RuntimeEventBus;
   private systemTaskInitialized: boolean = false;
 
@@ -263,6 +266,7 @@ export class MemoryRemediationService {
     this.taskRepo = options.taskRepo;
     this.authorizer = options.authorizer;
     this.hostAuthority = options.hostAuthority;
+    this.leaseAdapter = options.leaseAdapter ?? options.backgroundJobRepo.leaseAdapter;
     this.eventBus = options.eventBus;
   }
 
@@ -405,7 +409,14 @@ export class MemoryRemediationService {
     });
 
     const assertScanLeaseIfAny = () => {
-      if (options.leaseToken && options.fencingToken !== undefined && options.fencingToken !== null && options.workerId && options.leaseResourceId) {
+      if (
+        this.leaseAdapter.isLocalSqlite &&
+        options.leaseToken &&
+        options.fencingToken !== undefined &&
+        options.fencingToken !== null &&
+        options.workerId &&
+        options.leaseResourceId
+      ) {
         this.backgroundJobRepo.leaseRepo.assertValidLease({
           resourceType: 'MAINTENANCE_SWEEP',
           resourceId: options.leaseResourceId,
@@ -1503,6 +1514,11 @@ export class MemoryRemediationService {
       readonly now?: Date;
     } = {}
   ): RemediationMaintenanceRun {
+    if (!this.leaseAdapter.isLocalSqlite) {
+      throw new ValidationError(
+        `Synchronous runRemediationMaintenance is only supported with local SQLite leases (backend='${this.leaseAdapter.backend}'); use runRemediationMaintenanceAsync().`
+      );
+    }
     const verified = this.verifyCaller(caller, 'WRITE');
     const scope = verified.scope;
     const policy = this.remediationRepo.getApprovalPolicy(scope.scopeType, scope.scopeId);
@@ -1571,71 +1587,20 @@ export class MemoryRemediationService {
 
       if (config.expireStaleProposals ?? true) {
         assertMaintLease();
-        const { expiredProposals, expiredApprovalsCount: expApp } =
-          this.remediationRepo.expireStaleProposalsAndApprovals(currentNowIso(), scope);
-        expiredProposalsCount = expiredProposals.length;
-        expiredApprovalsCount = expApp;
-        if (expiredProposalsCount > 0) {
-          this.appendAudit(verified, 'REMEDIATION_PROPOSALS_EXPIRED', {
-            scopeType: scope.scopeType,
-            scopeId: scope.scopeId,
-            expiredProposalsCount,
-            expiredApprovalsCount,
-            proposalIds: expiredProposals.map((p) => p.id)
-          });
-          for (const p of expiredProposals) {
-            this.eventBus?.emit({
-              type: 'remediation.expired',
-              scope,
-              scheduleId: p.scheduleId ?? undefined,
-              data: {
-                proposalId: p.id,
-                targetMemoryId: p.targetMemoryId,
-                actionType: p.actionType,
-                expiresAt: p.expiresAt,
-                status: 'EXPIRED'
-              }
-            });
-          }
-        }
+        const expiredRes = this.runMaintenanceExpireProposalsStep(verified, scope, currentNowIso());
+        expiredProposalsCount = expiredRes.expiredProposalsCount;
+        expiredApprovalsCount = expiredRes.expiredApprovalsCount;
       }
 
       if (config.recoverAbandonedExecutions ?? true) {
         assertMaintLease();
         const reclaimedJobs = this.backgroundJobRepo.reclaimExpiredJobLeases(currentNowIso());
-        const scopedReclaimed = reclaimedJobs.filter(
-          (j) => j.scopeType === scope.scopeType && j.scopeId === scope.scopeId
-        );
-        retriedJobsCount = scopedReclaimed.filter((j) => j.status === 'RETRYING').length;
-
-        const abandonTimeoutMs = config.executionAbandonmentTimeoutMs ?? 60_000;
-        const staleBeforeIso = new Date(now.getTime() - abandonTimeoutMs).toISOString();
-        const recovered = this.remediationRepo.recoverAbandonedExecutions({
-          scopeType: scope.scopeType,
-          scopeId: scope.scopeId,
-          staleBeforeIso,
-          nowIso: currentNowIso()
-        });
-        abandonedExecutionsRecoveredCount = recovered.length;
-        for (const rec of recovered) {
-          if (rec.status === 'RETRYING') {
-            try {
-              const retryJob = this.enqueueExecutionJobInternal(verified, rec, now);
-              this.remediationRepo.linkBackgroundJob(rec.id, retryJob.id, currentNowIso());
-            } catch (enqErr) {
-              errors.push(`enqueueRetry(${rec.id}): ${enqErr instanceof Error ? enqErr.message : String(enqErr)}`);
-            }
-          }
-        }
+        const recRes = this.runMaintenanceRecoverStep(verified, scope, config, reclaimedJobs, now, currentNowIso(), errors);
+        retriedJobsCount = recRes.retriedJobsCount;
+        abandonedExecutionsRecoveredCount = recRes.abandonedExecutionsRecoveredCount;
       }
 
-      const failedJobs = this.backgroundJobRepo.listJobs({
-        scopeType: scope.scopeType,
-        scopeId: scope.scopeId,
-        deadLettered: true,
-        limit: 200
-      });
-      permanentlyFailedJobsCount = failedJobs.length;
+      permanentlyFailedJobsCount = this.countDeadLetterJobsInScope(scope);
 
       if (config.cleanupExpiredLeases ?? true) {
         assertMaintLease();
@@ -1649,13 +1614,9 @@ export class MemoryRemediationService {
       }
 
       assertMaintLease();
-      const completedIso = currentNowIso();
-      const run = this.remediationRepo.createMaintenanceRun({
+      return this.recordCompletedMaintenanceRun(verified, scope, {
         scheduleId: options.scheduleId ?? null,
         backgroundJobId: options.backgroundJobId ?? null,
-        scopeType: scope.scopeType,
-        scopeId: scope.scopeId,
-        status: errors.length > 0 ? 'PARTIAL' : 'COMPLETED',
         workerId,
         fencingToken: activeFencingToken,
         expiredProposalsCount,
@@ -1665,40 +1626,10 @@ export class MemoryRemediationService {
         permanentlyFailedJobsCount,
         cleanedLeasesCount,
         errors,
-        startedAt: startedIso,
-        completedAt: completedIso,
+        startedIso,
+        completedIso: currentNowIso(),
         durationMs: Math.max(0, Date.now() - startWallMs)
       });
-
-      this.appendAudit(verified, 'REMEDIATION_MAINTENANCE_COMPLETED', {
-        maintenanceRunId: run.id,
-        scopeType: scope.scopeType,
-        scopeId: scope.scopeId,
-        expiredProposalsCount,
-        expiredApprovalsCount,
-        abandonedExecutionsRecoveredCount,
-        retriedJobsCount,
-        permanentlyFailedJobsCount,
-        cleanedLeasesCount
-      });
-
-      this.eventBus?.emit({
-        type: 'remediation.maintenance_completed',
-        scope,
-        scheduleId: options.scheduleId ?? undefined,
-        data: {
-          maintenanceRunId: run.id,
-          expiredProposalsCount,
-          expiredApprovalsCount,
-          abandonedExecutionsRecoveredCount,
-          retriedJobsCount,
-          permanentlyFailedJobsCount,
-          cleanedLeasesCount,
-          durationMs: run.durationMs
-        }
-      });
-
-      return run;
     } finally {
       if (acquiredOwnLease) {
         this.backgroundJobRepo.leaseRepo.releaseLease({
@@ -1711,6 +1642,294 @@ export class MemoryRemediationService {
         });
       }
     }
+  }
+
+  public async runRemediationMaintenanceAsync(
+    caller: CallerContext,
+    options: {
+      readonly config?: RemediationMaintenanceConfig;
+      readonly scheduleId?: string | null;
+      readonly backgroundJobId?: string | null;
+      readonly workerId?: string;
+      readonly leaseToken?: string;
+      readonly fencingToken?: number;
+      readonly leaseResourceId?: string;
+      readonly now?: Date;
+    } = {}
+  ): Promise<RemediationMaintenanceRun> {
+    if (this.leaseAdapter.isLocalSqlite) {
+      return this.runRemediationMaintenance(caller, options);
+    }
+    const verified = this.verifyCaller(caller, 'WRITE');
+    const scope = verified.scope;
+    const policy = this.remediationRepo.getApprovalPolicy(scope.scopeType, scope.scopeId);
+    const config = validateRemediationMaintenanceConfig(options.config);
+    const now = options.now ?? new Date();
+    const startWallMs = Date.now();
+    const startedIso = now.toISOString();
+    const currentNowIso = (): string =>
+      new Date(now.getTime() + Math.max(0, Date.now() - startWallMs)).toISOString();
+
+    const workerId = options.workerId ?? `remed-maint-${randomUUID().slice(0, 8)}`;
+    const leaseResourceId = options.leaseResourceId ?? `maint:${scope.scopeType}:${scope.scopeId}`;
+    let acquiredOwnLease: { leaseToken: string; fencingToken: number } | null = null;
+
+    if (options.leaseToken && options.fencingToken !== undefined) {
+      await this.leaseAdapter.assertValidLease({
+        resourceType: 'MAINTENANCE_SWEEP',
+        resourceId: leaseResourceId,
+        workerId,
+        leaseToken: options.leaseToken,
+        fencingToken: options.fencingToken,
+        nowIso: currentNowIso()
+      });
+    } else {
+      const acq = await this.leaseAdapter.acquireLease({
+        resourceType: 'MAINTENANCE_SWEEP',
+        resourceId: leaseResourceId,
+        workerId,
+        leaseDurationMs: 30_000,
+        nowIso: startedIso
+      });
+      if (!acq.acquired || !acq.lease) {
+        throw new RemediationConflictError(
+          `Another worker currently holds maintenance lease for scope '${scope.scopeType}:${scope.scopeId}'.`,
+          leaseResourceId
+        );
+      }
+      acquiredOwnLease = {
+        leaseToken: acq.lease.leaseToken,
+        fencingToken: acq.lease.fencingToken
+      };
+    }
+
+    const activeLeaseToken = options.leaseToken ?? acquiredOwnLease!.leaseToken;
+    const activeFencingToken = options.fencingToken ?? acquiredOwnLease!.fencingToken;
+
+    const assertMaintLease = async () => {
+      await this.leaseAdapter.assertValidLease({
+        resourceType: 'MAINTENANCE_SWEEP',
+        resourceId: leaseResourceId,
+        workerId,
+        leaseToken: activeLeaseToken,
+        fencingToken: activeFencingToken,
+        nowIso: currentNowIso()
+      });
+    };
+
+    try {
+      const errors: string[] = [];
+      let expiredProposalsCount = 0;
+      let expiredApprovalsCount = 0;
+      let abandonedExecutionsRecoveredCount = 0;
+      let retriedJobsCount = 0;
+      let permanentlyFailedJobsCount = 0;
+      let cleanedLeasesCount = 0;
+
+      if (config.expireStaleProposals ?? true) {
+        await assertMaintLease();
+        const expiredRes = this.runMaintenanceExpireProposalsStep(verified, scope, currentNowIso());
+        expiredProposalsCount = expiredRes.expiredProposalsCount;
+        expiredApprovalsCount = expiredRes.expiredApprovalsCount;
+      }
+
+      if (config.recoverAbandonedExecutions ?? true) {
+        await assertMaintLease();
+        const reclaimedJobs = await this.backgroundJobRepo.reclaimExpiredJobLeasesWithAdapter(currentNowIso());
+        const recRes = this.runMaintenanceRecoverStep(verified, scope, config, reclaimedJobs, now, currentNowIso(), errors);
+        retriedJobsCount = recRes.retriedJobsCount;
+        abandonedExecutionsRecoveredCount = recRes.abandonedExecutionsRecoveredCount;
+      }
+
+      permanentlyFailedJobsCount = this.countDeadLetterJobsInScope(scope);
+
+      if (config.cleanupExpiredLeases ?? true) {
+        await assertMaintLease();
+        const retentionMs = config.leaseRetentionMs ?? policy.leaseCleanupRetentionMs;
+        const olderThanIso = new Date(now.getTime() - retentionMs).toISOString();
+        const cleaned = await this.leaseAdapter.cleanupExpiredOrReleasedLeases({
+          olderThanIso,
+          nowIso: currentNowIso()
+        });
+        cleanedLeasesCount = cleaned.deletedCount;
+      }
+
+      await assertMaintLease();
+      return this.recordCompletedMaintenanceRun(verified, scope, {
+        scheduleId: options.scheduleId ?? null,
+        backgroundJobId: options.backgroundJobId ?? null,
+        workerId,
+        fencingToken: activeFencingToken,
+        expiredProposalsCount,
+        expiredApprovalsCount,
+        abandonedExecutionsRecoveredCount,
+        retriedJobsCount,
+        permanentlyFailedJobsCount,
+        cleanedLeasesCount,
+        errors,
+        startedIso,
+        completedIso: currentNowIso(),
+        durationMs: Math.max(0, Date.now() - startWallMs)
+      });
+    } finally {
+      if (acquiredOwnLease) {
+        await this.leaseAdapter.releaseLease({
+          resourceType: 'MAINTENANCE_SWEEP',
+          resourceId: leaseResourceId,
+          workerId,
+          leaseToken: acquiredOwnLease.leaseToken,
+          fencingToken: acquiredOwnLease.fencingToken,
+          nowIso: currentNowIso()
+        });
+      }
+    }
+  }
+
+  private runMaintenanceExpireProposalsStep(
+    verified: CallerContext,
+    scope: ScopeIdentifier,
+    nowIso: string
+  ): { readonly expiredProposalsCount: number; readonly expiredApprovalsCount: number } {
+    const { expiredProposals, expiredApprovalsCount } =
+      this.remediationRepo.expireStaleProposalsAndApprovals(nowIso, scope);
+    if (expiredProposals.length > 0) {
+      this.appendAudit(verified, 'REMEDIATION_PROPOSALS_EXPIRED', {
+        scopeType: scope.scopeType,
+        scopeId: scope.scopeId,
+        expiredProposalsCount: expiredProposals.length,
+        expiredApprovalsCount,
+        proposalIds: expiredProposals.map((p) => p.id)
+      });
+      for (const p of expiredProposals) {
+        this.eventBus?.emit({
+          type: 'remediation.expired',
+          scope,
+          scheduleId: p.scheduleId ?? undefined,
+          data: {
+            proposalId: p.id,
+            targetMemoryId: p.targetMemoryId,
+            actionType: p.actionType,
+            expiresAt: p.expiresAt,
+            status: 'EXPIRED'
+          }
+        });
+      }
+    }
+    return { expiredProposalsCount: expiredProposals.length, expiredApprovalsCount };
+  }
+
+  private runMaintenanceRecoverStep(
+    verified: CallerContext,
+    scope: ScopeIdentifier,
+    config: RemediationMaintenanceConfig,
+    reclaimedJobs: BackgroundJob[],
+    now: Date,
+    nowIso: string,
+    errors: string[]
+  ): { readonly retriedJobsCount: number; readonly abandonedExecutionsRecoveredCount: number } {
+    const scopedReclaimed = reclaimedJobs.filter(
+      (j) => j.scopeType === scope.scopeType && j.scopeId === scope.scopeId
+    );
+    const retriedJobsCount = scopedReclaimed.filter((j) => j.status === 'RETRYING').length;
+    const abandonTimeoutMs = config.executionAbandonmentTimeoutMs ?? 60_000;
+    const staleBeforeIso = new Date(now.getTime() - abandonTimeoutMs).toISOString();
+    const recovered = this.remediationRepo.recoverAbandonedExecutions({
+      scopeType: scope.scopeType,
+      scopeId: scope.scopeId,
+      staleBeforeIso,
+      nowIso
+    });
+    for (const rec of recovered) {
+      if (rec.status === 'RETRYING') {
+        try {
+          const retryJob = this.enqueueExecutionJobInternal(verified, rec, now);
+          this.remediationRepo.linkBackgroundJob(rec.id, retryJob.id, nowIso);
+        } catch (enqErr) {
+          errors.push(`enqueueRetry(${rec.id}): ${enqErr instanceof Error ? enqErr.message : String(enqErr)}`);
+        }
+      }
+    }
+    return { retriedJobsCount, abandonedExecutionsRecoveredCount: recovered.length };
+  }
+
+  private countDeadLetterJobsInScope(scope: ScopeIdentifier): number {
+    return this.backgroundJobRepo.listJobs({
+      scopeType: scope.scopeType,
+      scopeId: scope.scopeId,
+      deadLettered: true,
+      limit: 200
+    }).length;
+  }
+
+  private recordCompletedMaintenanceRun(
+    verified: CallerContext,
+    scope: ScopeIdentifier,
+    params: {
+      readonly scheduleId: string | null;
+      readonly backgroundJobId: string | null;
+      readonly workerId: string;
+      readonly fencingToken: number;
+      readonly expiredProposalsCount: number;
+      readonly expiredApprovalsCount: number;
+      readonly abandonedExecutionsRecoveredCount: number;
+      readonly retriedJobsCount: number;
+      readonly permanentlyFailedJobsCount: number;
+      readonly cleanedLeasesCount: number;
+      readonly errors: string[];
+      readonly startedIso: string;
+      readonly completedIso: string;
+      readonly durationMs: number;
+    }
+  ): RemediationMaintenanceRun {
+    const run = this.remediationRepo.createMaintenanceRun({
+      scheduleId: params.scheduleId,
+      backgroundJobId: params.backgroundJobId,
+      scopeType: scope.scopeType,
+      scopeId: scope.scopeId,
+      status: params.errors.length > 0 ? 'PARTIAL' : 'COMPLETED',
+      workerId: params.workerId,
+      fencingToken: params.fencingToken,
+      expiredProposalsCount: params.expiredProposalsCount,
+      expiredApprovalsCount: params.expiredApprovalsCount,
+      abandonedExecutionsRecoveredCount: params.abandonedExecutionsRecoveredCount,
+      retriedJobsCount: params.retriedJobsCount,
+      permanentlyFailedJobsCount: params.permanentlyFailedJobsCount,
+      cleanedLeasesCount: params.cleanedLeasesCount,
+      errors: params.errors,
+      startedAt: params.startedIso,
+      completedAt: params.completedIso,
+      durationMs: params.durationMs
+    });
+
+    this.appendAudit(verified, 'REMEDIATION_MAINTENANCE_COMPLETED', {
+      maintenanceRunId: run.id,
+      scopeType: scope.scopeType,
+      scopeId: scope.scopeId,
+      expiredProposalsCount: params.expiredProposalsCount,
+      expiredApprovalsCount: params.expiredApprovalsCount,
+      abandonedExecutionsRecoveredCount: params.abandonedExecutionsRecoveredCount,
+      retriedJobsCount: params.retriedJobsCount,
+      permanentlyFailedJobsCount: params.permanentlyFailedJobsCount,
+      cleanedLeasesCount: params.cleanedLeasesCount
+    });
+
+    this.eventBus?.emit({
+      type: 'remediation.maintenance_completed',
+      scope,
+      scheduleId: params.scheduleId ?? undefined,
+      data: {
+        maintenanceRunId: run.id,
+        expiredProposalsCount: params.expiredProposalsCount,
+        expiredApprovalsCount: params.expiredApprovalsCount,
+        abandonedExecutionsRecoveredCount: params.abandonedExecutionsRecoveredCount,
+        retriedJobsCount: params.retriedJobsCount,
+        permanentlyFailedJobsCount: params.permanentlyFailedJobsCount,
+        cleanedLeasesCount: params.cleanedLeasesCount,
+        durationMs: run.durationMs
+      }
+    });
+
+    return run;
   }
 
   public listMaintenanceRuns(
@@ -1874,7 +2093,7 @@ export class MemoryRemediationService {
     try {
       // 1. Verify worker lease BEFORE mutating or doing expensive work
       if (options.lease && options.jobId) {
-        this.backgroundJobRepo.leaseRepo.assertValidLease({
+        await this.leaseAdapter.assertValidLease({
           resourceType: 'BACKGROUND_JOB',
           resourceId: options.jobId,
           workerId: options.lease.workerId,
@@ -1930,7 +2149,7 @@ export class MemoryRemediationService {
 
       // 5. Fence check right before marking COMPLETED & consuming approval grant
       if (options.lease && options.jobId) {
-        this.backgroundJobRepo.leaseRepo.assertValidLease({
+        await this.leaseAdapter.assertValidLease({
           resourceType: 'BACKGROUND_JOB',
           resourceId: options.jobId,
           workerId: options.lease.workerId,

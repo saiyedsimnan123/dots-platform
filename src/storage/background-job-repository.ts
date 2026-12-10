@@ -10,7 +10,8 @@
 
 import { randomUUID } from 'node:crypto';
 import type { DatabaseManager } from './db.ts';
-import { WorkerLeaseRepository } from './worker-lease-repository.ts';
+import { SqliteLeaseAdapter, WorkerLeaseRepository } from './worker-lease-repository.ts';
+import type { DistributedLeaseAdapter } from './lease-adapter.ts';
 import type {
   BackgroundJob,
   BackgroundJobApprovalStatus,
@@ -166,10 +167,16 @@ export interface TryClaimJobOptions {
 export class BackgroundJobRepository {
   public readonly db: DatabaseManager;
   public readonly leaseRepo: WorkerLeaseRepository;
+  public readonly leaseAdapter: DistributedLeaseAdapter;
 
-  constructor(db: DatabaseManager, leaseRepo?: WorkerLeaseRepository) {
+  constructor(
+    db: DatabaseManager,
+    leaseRepo?: WorkerLeaseRepository,
+    leaseAdapter?: DistributedLeaseAdapter
+  ) {
     this.db = db;
     this.leaseRepo = leaseRepo ?? new WorkerLeaseRepository(db);
+    this.leaseAdapter = leaseAdapter ?? new SqliteLeaseAdapter(this.leaseRepo);
   }
 
   public createJob(params: PersistBackgroundJobParams): BackgroundJob {
@@ -322,77 +329,90 @@ export class BackgroundJobRepository {
   public reclaimExpiredJobLeases(nowIso: string = new Date().toISOString()): BackgroundJob[] {
     return this.db.transaction(() => {
       this.leaseRepo.reclaimExpiredLeases(nowIso, 'BACKGROUND_JOB');
-
-      const expiredRunning = this.db.prepare(`
-        SELECT * FROM background_jobs
-        WHERE status = 'RUNNING'
-          AND lease_expires_at IS NOT NULL
-          AND lease_expires_at <= ?
-        ORDER BY updated_at ASC
-      `).all(nowIso) as unknown as BackgroundJobDbRow[];
-
-      const recovered: BackgroundJob[] = [];
-      for (const row of expiredRunning) {
-        const runningExec = this.getLatestRunningExecution(row.id);
-        const execId = runningExec?.id ?? null;
-
-        if (row.attempt_count <= row.max_retries) {
-          this.db.prepare(`
-            UPDATE background_jobs
-            SET status = 'RETRYING',
-                worker_id = NULL,
-                lease_token = NULL,
-                lease_expires_at = NULL,
-                lease_renewed_at = NULL,
-                next_attempt_at = ?,
-                failure_category = 'CRASH_INTERRUPTED',
-                last_error = 'Worker lease expired before completion; reclaimed for retry.',
-                updated_at = ?
-            WHERE id = ? AND status = 'RUNNING'
-          `).run(nowIso, nowIso, row.id);
-          if (execId) {
-            this.db.prepare(`
-              UPDATE background_job_executions
-              SET status = 'TIMED_OUT',
-                  failure_category = 'CRASH_INTERRUPTED',
-                  error_summary = 'Worker lease expired before completion.',
-                  completed_at = ?
-              WHERE id = ?
-            `).run(nowIso, execId);
-          }
-        } else {
-          this.db.prepare(`
-            UPDATE background_jobs
-            SET status = 'FAILED',
-                worker_id = NULL,
-                lease_token = NULL,
-                lease_expires_at = NULL,
-                lease_renewed_at = NULL,
-                next_attempt_at = NULL,
-                completed_at = ?,
-                failure_category = 'CRASH_INTERRUPTED',
-                last_error = 'Worker lease expired and max retries exhausted; moved to dead-letter queue.',
-                dead_lettered = 1,
-                dead_lettered_at = ?,
-                updated_at = ?
-            WHERE id = ? AND status = 'RUNNING'
-          `).run(nowIso, nowIso, nowIso, row.id);
-          if (execId) {
-            this.db.prepare(`
-              UPDATE background_job_executions
-              SET status = 'TIMED_OUT',
-                  failure_category = 'CRASH_INTERRUPTED',
-                  error_summary = 'Worker lease expired and retries exhausted.',
-                  completed_at = ?
-              WHERE id = ?
-            `).run(nowIso, execId);
-          }
-        }
-        recovered.push(this.getJobById(row.id)!);
-      }
-
-      return recovered;
+      return this.recoverExpiredRunningJobsSync(nowIso);
     });
+  }
+
+  public async reclaimExpiredJobLeasesWithAdapter(
+    nowIso: string = new Date().toISOString()
+  ): Promise<BackgroundJob[]> {
+    if (this.leaseAdapter.isLocalSqlite) {
+      return this.reclaimExpiredJobLeases(nowIso);
+    }
+    await this.leaseAdapter.reclaimExpiredLeases(nowIso, 'BACKGROUND_JOB');
+    return this.db.transaction(() => this.recoverExpiredRunningJobsSync(nowIso));
+  }
+
+  private recoverExpiredRunningJobsSync(nowIso: string): BackgroundJob[] {
+    const expiredRunning = this.db.prepare(`
+      SELECT * FROM background_jobs
+      WHERE status = 'RUNNING'
+        AND lease_expires_at IS NOT NULL
+        AND lease_expires_at <= ?
+      ORDER BY updated_at ASC
+    `).all(nowIso) as unknown as BackgroundJobDbRow[];
+
+    const recovered: BackgroundJob[] = [];
+    for (const row of expiredRunning) {
+      const runningExec = this.getLatestRunningExecution(row.id);
+      const execId = runningExec?.id ?? null;
+
+      if (row.attempt_count <= row.max_retries) {
+        this.db.prepare(`
+          UPDATE background_jobs
+          SET status = 'RETRYING',
+              worker_id = NULL,
+              lease_token = NULL,
+              lease_expires_at = NULL,
+              lease_renewed_at = NULL,
+              next_attempt_at = ?,
+              failure_category = 'CRASH_INTERRUPTED',
+              last_error = 'Worker lease expired before completion; reclaimed for retry.',
+              updated_at = ?
+          WHERE id = ? AND status = 'RUNNING'
+        `).run(nowIso, nowIso, row.id);
+        if (execId) {
+          this.db.prepare(`
+            UPDATE background_job_executions
+            SET status = 'TIMED_OUT',
+                failure_category = 'CRASH_INTERRUPTED',
+                error_summary = 'Worker lease expired before completion.',
+                completed_at = ?
+            WHERE id = ?
+          `).run(nowIso, execId);
+        }
+      } else {
+        this.db.prepare(`
+          UPDATE background_jobs
+          SET status = 'FAILED',
+              worker_id = NULL,
+              lease_token = NULL,
+              lease_expires_at = NULL,
+              lease_renewed_at = NULL,
+              next_attempt_at = NULL,
+              completed_at = ?,
+              failure_category = 'CRASH_INTERRUPTED',
+              last_error = 'Worker lease expired and max retries exhausted; moved to dead-letter queue.',
+              dead_lettered = 1,
+              dead_lettered_at = ?,
+              updated_at = ?
+          WHERE id = ? AND status = 'RUNNING'
+        `).run(nowIso, nowIso, nowIso, row.id);
+        if (execId) {
+          this.db.prepare(`
+            UPDATE background_job_executions
+            SET status = 'TIMED_OUT',
+                failure_category = 'CRASH_INTERRUPTED',
+                error_summary = 'Worker lease expired and retries exhausted.',
+                completed_at = ?
+            WHERE id = ?
+          `).run(nowIso, execId);
+        }
+      }
+      recovered.push(this.getJobById(row.id)!);
+    }
+
+    return recovered;
   }
 
   /**
@@ -595,6 +615,492 @@ export class BackgroundJobRepository {
         nowIso
       });
     }
+  }
+
+  public async tryClaimNextJobWithAdapter(
+    workerId: string,
+    nowIso: string,
+    options: TryClaimJobOptions = {}
+  ): Promise<ClaimedBackgroundJob | null> {
+    if (this.leaseAdapter.isLocalSqlite) {
+      return this.tryClaimNextJob(workerId, nowIso, options);
+    }
+
+    const leaseDurationMs = Math.max(50, options.leaseDurationMs ?? 30_000);
+    await this.reclaimExpiredJobLeasesWithAdapter(nowIso);
+
+    if (options.maxGlobalConcurrent !== undefined) {
+      const activeCount = await this.leaseAdapter.countActiveLeases(nowIso, 'BACKGROUND_JOB');
+      if (activeCount >= options.maxGlobalConcurrent) {
+        return null;
+      }
+    }
+
+    const candidates = this.db.prepare(`
+      SELECT j.* FROM background_jobs j
+      WHERE j.status IN ('SCHEDULED', 'RETRYING')
+        AND j.next_attempt_at IS NOT NULL
+        AND j.next_attempt_at <= ?
+        AND (j.requires_approval = 0 OR j.approval_status = 'APPROVED')
+        AND (
+          j.schedule_id IS NULL
+          OR NOT EXISTS (
+            SELECT 1 FROM background_jobs active_j
+            WHERE active_j.schedule_id = j.schedule_id
+              AND active_j.status = 'RUNNING'
+              AND active_j.id != j.id
+          )
+        )
+      ORDER BY j.priority DESC, j.next_attempt_at ASC, j.created_at ASC, j.id ASC
+      LIMIT 5
+    `).all(nowIso) as unknown as BackgroundJobDbRow[];
+
+    for (const candidate of candidates) {
+      const leaseResult = await this.leaseAdapter.acquireLease({
+        resourceType: 'BACKGROUND_JOB',
+        resourceId: candidate.id,
+        workerId,
+        leaseDurationMs,
+        nowIso,
+        ...(options.maxGlobalConcurrent !== undefined
+          ? { maxConcurrentForType: options.maxGlobalConcurrent }
+          : {}),
+        metadata: {
+          scopeType: candidate.scope_type,
+          scopeId: candidate.scope_id,
+          jobKind: candidate.job_kind
+        }
+      });
+
+      if (!leaseResult.acquired) {
+        if (leaseResult.reason === 'MAX_CONCURRENCY_REACHED') {
+          return null;
+        }
+        continue;
+      }
+
+      const lease = leaseResult.lease;
+      const claimedTx = this.db.transaction((): ClaimedBackgroundJob | null => {
+        const current = this.db.prepare(
+          'SELECT attempt_count, task_id FROM background_jobs WHERE id = ? AND status IN (\'SCHEDULED\', \'RETRYING\')'
+        ).get(candidate.id) as { attempt_count: number; task_id: string | null } | undefined;
+        if (!current) {
+          return null;
+        }
+        const nextAttempt = current.attempt_count + 1;
+        const upd = this.db.prepare(`
+          UPDATE background_jobs
+          SET status = 'RUNNING',
+              worker_id = ?,
+              lease_token = ?,
+              fencing_token = ?,
+              lease_expires_at = ?,
+              lease_renewed_at = ?,
+              attempt_count = ?,
+              started_at = COALESCE(started_at, ?),
+              updated_at = ?
+          WHERE id = ? AND status IN ('SCHEDULED', 'RETRYING')
+        `).run(
+          workerId,
+          lease.leaseToken,
+          lease.fencingToken,
+          lease.expiresAt,
+          lease.renewedAt,
+          nextAttempt,
+          nowIso,
+          nowIso,
+          candidate.id
+        );
+        if (upd.changes === 0) {
+          return null;
+        }
+        const execId = randomUUID();
+        this.db.prepare(`
+          INSERT INTO background_job_executions (
+            id, job_id, attempt_number, worker_id, status, task_id,
+            failure_category, error_summary, result_summary_json,
+            started_at, completed_at, duration_ms, created_at
+          ) VALUES (?, ?, ?, ?, 'RUNNING', ?, NULL, NULL, NULL, ?, NULL, NULL, ?)
+        `).run(
+          execId,
+          candidate.id,
+          nextAttempt,
+          workerId,
+          current.task_id ?? null,
+          nowIso,
+          nowIso
+        );
+        return {
+          job: this.getJobById(candidate.id)!,
+          execution: this.getExecutionById(execId)!,
+          lease
+        };
+      });
+
+      if (!claimedTx) {
+        await this.leaseAdapter.releaseLease({
+          resourceType: 'BACKGROUND_JOB',
+          resourceId: candidate.id,
+          workerId,
+          leaseToken: lease.leaseToken,
+          fencingToken: lease.fencingToken,
+          nowIso
+        });
+        continue;
+      }
+
+      return claimedTx;
+    }
+
+    return null;
+  }
+
+  public async renewJobLeaseWithAdapter(
+    jobId: string,
+    lease: JobLeaseCredentials,
+    leaseDurationMs: number,
+    nowIso: string = new Date().toISOString()
+  ): Promise<{ readonly renewed: boolean; readonly reason?: string; readonly expiresAt?: string }> {
+    if (this.leaseAdapter.isLocalSqlite) {
+      return this.renewJobLease(jobId, lease, leaseDurationMs, nowIso);
+    }
+    const res = await this.leaseAdapter.renewLease({
+      resourceType: 'BACKGROUND_JOB',
+      resourceId: jobId,
+      workerId: lease.workerId,
+      leaseToken: lease.leaseToken,
+      fencingToken: lease.fencingToken,
+      leaseDurationMs,
+      nowIso
+    });
+    if (!res.renewed) {
+      return { renewed: false, reason: res.reason };
+    }
+    const upd = this.db.prepare(`
+      UPDATE background_jobs
+      SET lease_expires_at = ?, lease_renewed_at = ?, updated_at = ?
+      WHERE id = ? AND status = 'RUNNING' AND lease_token = ? AND fencing_token = ?
+    `).run(res.lease.expiresAt, nowIso, nowIso, jobId, lease.leaseToken, lease.fencingToken);
+    if (Number(upd.changes) === 0) {
+      return { renewed: false, reason: 'STALE_TOKEN' };
+    }
+    return { renewed: true, expiresAt: res.lease.expiresAt };
+  }
+
+  private async verifyJobLeaseWithAdapter(
+    jobId: string,
+    job: BackgroundJob,
+    lease: JobLeaseCredentials | undefined,
+    nowIso: string
+  ): Promise<void> {
+    if (!lease) {
+      return;
+    }
+    await this.leaseAdapter.assertValidLease({
+      resourceType: 'BACKGROUND_JOB',
+      resourceId: jobId,
+      workerId: lease.workerId,
+      leaseToken: lease.leaseToken,
+      fencingToken: lease.fencingToken,
+      nowIso
+    });
+    if (job.leaseToken !== lease.leaseToken || (job.fencingToken ?? 0) !== lease.fencingToken) {
+      throw new LeaseFencingError(
+        `Stale worker fencing credentials on job '${jobId}'.`,
+        jobId,
+        { expectedFencing: job.fencingToken, providedFencing: lease.fencingToken }
+      );
+    }
+  }
+
+  private async releaseJobLeaseWithAdapter(
+    jobId: string,
+    job: BackgroundJob,
+    lease: JobLeaseCredentials | undefined,
+    nowIso: string
+  ): Promise<void> {
+    if (lease) {
+      await this.leaseAdapter.releaseLease({
+        resourceType: 'BACKGROUND_JOB',
+        resourceId: jobId,
+        workerId: lease.workerId,
+        leaseToken: lease.leaseToken,
+        fencingToken: lease.fencingToken,
+        nowIso
+      });
+    } else if (job.leaseToken) {
+      await this.leaseAdapter.releaseLease({
+        resourceType: 'BACKGROUND_JOB',
+        resourceId: jobId,
+        workerId: job.workerId ?? '',
+        leaseToken: job.leaseToken,
+        fencingToken: job.fencingToken ?? 0,
+        nowIso
+      });
+    }
+  }
+
+  public async completeJobSuccessWithAdapter(
+    jobId: string,
+    executionId: string,
+    resultJson: string | null,
+    nowIso: string,
+    lease?: JobLeaseCredentials
+  ): Promise<BackgroundJob> {
+    if (this.leaseAdapter.isLocalSqlite) {
+      return this.completeJobSuccess(jobId, executionId, resultJson, nowIso, lease);
+    }
+    const existing = this.getJobById(jobId);
+    if (!existing) {
+      throw new BackgroundJobNotFoundError(jobId);
+    }
+    await this.verifyJobLeaseWithAdapter(jobId, existing, lease, nowIso);
+    const updated = this.db.transaction(() => {
+      const job = this.getJobById(jobId);
+      if (!job) {
+        throw new BackgroundJobNotFoundError(jobId);
+      }
+      if (lease && (job.leaseToken !== lease.leaseToken || (job.fencingToken ?? 0) !== lease.fencingToken)) {
+        throw new LeaseFencingError(`Stale worker fencing credentials on job '${jobId}'.`, jobId);
+      }
+      BackgroundJobStateMachine.assertCanTransition(job.status, 'COMPLETED', jobId);
+      const exec = this.getExecutionById(executionId);
+      const durationMs = exec ? Math.max(0, new Date(nowIso).getTime() - new Date(exec.startedAt).getTime()) : null;
+      this.db.prepare(`
+        UPDATE background_jobs
+        SET status = 'COMPLETED',
+            worker_id = NULL,
+            lease_token = NULL,
+            lease_expires_at = NULL,
+            lease_renewed_at = NULL,
+            completed_at = ?,
+            next_attempt_at = NULL,
+            failure_category = NULL,
+            last_error = NULL,
+            result_json = ?,
+            updated_at = ?
+        WHERE id = ? AND status = 'RUNNING'
+      `).run(nowIso, resultJson, nowIso, jobId);
+      if (exec) {
+        this.db.prepare(`
+          UPDATE background_job_executions
+          SET status = 'SUCCEEDED',
+              result_summary_json = ?,
+              completed_at = ?,
+              duration_ms = ?
+          WHERE id = ?
+        `).run(resultJson, nowIso, durationMs, executionId);
+      }
+      return this.getJobById(jobId)!;
+    });
+    await this.releaseJobLeaseWithAdapter(jobId, existing, lease, nowIso);
+    return updated;
+  }
+
+  public async scheduleJobRetryWithAdapter(
+    jobId: string,
+    executionId: string,
+    params: {
+      readonly failureCategory: BackgroundJobFailureCategory;
+      readonly errorSummary: string;
+      readonly nextAttemptAt: string;
+      readonly nowIso: string;
+      readonly executionStatus?: 'FAILED' | 'TIMED_OUT';
+      readonly lease?: JobLeaseCredentials;
+    }
+  ): Promise<BackgroundJob> {
+    if (this.leaseAdapter.isLocalSqlite) {
+      return this.scheduleJobRetry(jobId, executionId, params);
+    }
+    const existing = this.getJobById(jobId);
+    if (!existing) {
+      throw new BackgroundJobNotFoundError(jobId);
+    }
+    await this.verifyJobLeaseWithAdapter(jobId, existing, params.lease, params.nowIso);
+    const updated = this.db.transaction(() => {
+      const job = this.getJobById(jobId);
+      if (!job) {
+        throw new BackgroundJobNotFoundError(jobId);
+      }
+      if (params.lease && (job.leaseToken !== params.lease.leaseToken || (job.fencingToken ?? 0) !== params.lease.fencingToken)) {
+        throw new LeaseFencingError(`Stale worker fencing credentials on job '${jobId}'.`, jobId);
+      }
+      BackgroundJobStateMachine.assertCanTransition(job.status, 'RETRYING', jobId);
+      const exec = this.getExecutionById(executionId);
+      const durationMs = exec ? Math.max(0, new Date(params.nowIso).getTime() - new Date(exec.startedAt).getTime()) : null;
+      this.db.prepare(`
+        UPDATE background_jobs
+        SET status = 'RETRYING',
+            worker_id = NULL,
+            lease_token = NULL,
+            lease_expires_at = NULL,
+            lease_renewed_at = NULL,
+            next_attempt_at = ?,
+            failure_category = ?,
+            last_error = ?,
+            updated_at = ?
+        WHERE id = ? AND status = 'RUNNING'
+      `).run(params.nextAttemptAt, params.failureCategory, params.errorSummary, params.nowIso, jobId);
+      if (exec) {
+        this.db.prepare(`
+          UPDATE background_job_executions
+          SET status = ?,
+              failure_category = ?,
+              error_summary = ?,
+              completed_at = ?,
+              duration_ms = ?
+          WHERE id = ?
+        `).run(
+          params.executionStatus ?? (params.failureCategory === 'TIMEOUT' ? 'TIMED_OUT' : 'FAILED'),
+          params.failureCategory,
+          params.errorSummary,
+          params.nowIso,
+          durationMs,
+          executionId
+        );
+      }
+      return this.getJobById(jobId)!;
+    });
+    await this.releaseJobLeaseWithAdapter(jobId, existing, params.lease, params.nowIso);
+    return updated;
+  }
+
+  public async failJobPermanentlyWithAdapter(
+    jobId: string,
+    executionId: string | null,
+    params: {
+      readonly failureCategory: BackgroundJobFailureCategory;
+      readonly errorSummary: string;
+      readonly deadLetter: boolean;
+      readonly nowIso: string;
+      readonly executionStatus?: BackgroundJobExecutionStatus;
+      readonly lease?: JobLeaseCredentials;
+    }
+  ): Promise<BackgroundJob> {
+    if (this.leaseAdapter.isLocalSqlite) {
+      return this.failJobPermanently(jobId, executionId, params);
+    }
+    const existing = this.getJobById(jobId);
+    if (!existing) {
+      throw new BackgroundJobNotFoundError(jobId);
+    }
+    await this.verifyJobLeaseWithAdapter(jobId, existing, params.lease, params.nowIso);
+    const updated = this.db.transaction(() => {
+      const job = this.getJobById(jobId);
+      if (!job) {
+        throw new BackgroundJobNotFoundError(jobId);
+      }
+      if (params.lease && (job.leaseToken !== params.lease.leaseToken || (job.fencingToken ?? 0) !== params.lease.fencingToken)) {
+        throw new LeaseFencingError(`Stale worker fencing credentials on job '${jobId}'.`, jobId);
+      }
+      BackgroundJobStateMachine.assertCanTransition(job.status, 'FAILED', jobId);
+      this.db.prepare(`
+        UPDATE background_jobs
+        SET status = 'FAILED',
+            worker_id = NULL,
+            lease_token = NULL,
+            lease_expires_at = NULL,
+            lease_renewed_at = NULL,
+            next_attempt_at = NULL,
+            completed_at = ?,
+            failure_category = ?,
+            last_error = ?,
+            dead_lettered = ?,
+            dead_lettered_at = ?,
+            updated_at = ?
+        WHERE id = ?
+      `).run(
+        params.nowIso,
+        params.failureCategory,
+        params.errorSummary,
+        params.deadLetter ? 1 : 0,
+        params.deadLetter ? params.nowIso : null,
+        params.nowIso,
+        jobId
+      );
+      if (executionId) {
+        const exec = this.getExecutionById(executionId);
+        const durationMs = exec ? Math.max(0, new Date(params.nowIso).getTime() - new Date(exec.startedAt).getTime()) : null;
+        this.db.prepare(`
+          UPDATE background_job_executions
+          SET status = ?,
+              failure_category = ?,
+              error_summary = ?,
+              completed_at = ?,
+              duration_ms = ?
+          WHERE id = ?
+        `).run(
+          params.executionStatus ?? (params.failureCategory === 'TIMEOUT' ? 'TIMED_OUT' : 'FAILED'),
+          params.failureCategory,
+          params.errorSummary,
+          params.nowIso,
+          durationMs,
+          executionId
+        );
+      }
+      return this.getJobById(jobId)!;
+    });
+    await this.releaseJobLeaseWithAdapter(jobId, existing, params.lease, params.nowIso);
+    return updated;
+  }
+
+  public async pauseJobWithAdapter(
+    jobId: string,
+    reason: string,
+    executionId: string | null = null,
+    executionStatus: BackgroundJobExecutionStatus = 'AWAITING_APPROVAL',
+    nowIso: string = new Date().toISOString(),
+    lease?: JobLeaseCredentials
+  ): Promise<BackgroundJob> {
+    if (this.leaseAdapter.isLocalSqlite) {
+      return this.pauseJob(jobId, reason, executionId, executionStatus, nowIso, lease);
+    }
+    const existing = this.getJobById(jobId);
+    if (!existing) {
+      throw new BackgroundJobNotFoundError(jobId);
+    }
+    if (existing.status === 'PAUSED') {
+      return existing;
+    }
+    await this.verifyJobLeaseWithAdapter(jobId, existing, lease, nowIso);
+    const updated = this.db.transaction(() => {
+      const job = this.getJobById(jobId);
+      if (!job) {
+        throw new BackgroundJobNotFoundError(jobId);
+      }
+      if (job.status === 'PAUSED') {
+        return job;
+      }
+      if (lease && (job.leaseToken !== lease.leaseToken || (job.fencingToken ?? 0) !== lease.fencingToken)) {
+        throw new LeaseFencingError(`Stale worker fencing credentials on job '${jobId}'.`, jobId);
+      }
+      BackgroundJobStateMachine.assertCanTransition(job.status, 'PAUSED', jobId);
+      this.db.prepare(`
+        UPDATE background_jobs
+        SET status = 'PAUSED',
+            worker_id = NULL,
+            lease_token = NULL,
+            lease_expires_at = NULL,
+            lease_renewed_at = NULL,
+            paused_reason = ?,
+            updated_at = ?
+        WHERE id = ?
+      `).run(reason, nowIso, jobId);
+      if (executionId) {
+        const exec = this.getExecutionById(executionId);
+        const durationMs = exec ? Math.max(0, new Date(nowIso).getTime() - new Date(exec.startedAt).getTime()) : null;
+        this.db.prepare(`
+          UPDATE background_job_executions
+          SET status = ?,
+              completed_at = ?,
+              duration_ms = ?
+          WHERE id = ?
+        `).run(executionStatus, nowIso, durationMs, executionId);
+      }
+      return this.getJobById(jobId)!;
+    });
+    await this.releaseJobLeaseWithAdapter(jobId, existing, lease, nowIso);
+    return updated;
   }
 
   public updateJobTaskLink(jobId: string, taskId: string, executionId?: string, updatedAt?: string): void {

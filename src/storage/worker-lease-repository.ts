@@ -23,6 +23,13 @@ import type {
   WorkerLeaseStatus
 } from '../domain/types.ts';
 import { LeaseFencingError, ValidationError } from '../domain/errors.ts';
+import type {
+  CleanupLeasesInput,
+  CleanupLeasesResult,
+  DistributedLeaseAdapter,
+  ReleaseLeaseInput,
+  ReleaseLeaseResult
+} from './lease-adapter.ts';
 
 interface WorkerLeaseDbRow {
   id: string;
@@ -46,12 +53,14 @@ export interface AcquireLeaseInput {
   readonly workerId: string;
   readonly leaseDurationMs: number;
   readonly nowIso?: string;
+  readonly maxConcurrentForType?: number;
   readonly metadata?: Record<string, unknown>;
 }
 
 export type AcquireLeaseResult =
   | { readonly acquired: true; readonly lease: WorkerLease; readonly reclaimedExpired: boolean }
-  | { readonly acquired: false; readonly reason: 'ALREADY_LEASED'; readonly currentLease: WorkerLease };
+  | { readonly acquired: false; readonly reason: 'ALREADY_LEASED'; readonly currentLease?: WorkerLease }
+  | { readonly acquired: false; readonly reason: 'MAX_CONCURRENCY_REACHED'; readonly currentLease?: undefined };
 
 export interface RenewLeaseInput {
   readonly resourceType: WorkerLeaseResourceType;
@@ -120,6 +129,19 @@ export class WorkerLeaseRepository {
           WHERE id = ? AND status = 'ACTIVE'
         `).run(existingActive.id);
         reclaimedExpired = true;
+      }
+
+      if (input.maxConcurrentForType !== undefined) {
+        const activeRow = this.db.prepare(`
+          SELECT COUNT(*) AS cnt FROM worker_leases
+          WHERE resource_type = ? AND status = 'ACTIVE' AND expires_at > ?
+        `).get(input.resourceType, nowIso) as { cnt: number };
+        if (activeRow.cnt >= input.maxConcurrentForType) {
+          return {
+            acquired: false,
+            reason: 'MAX_CONCURRENCY_REACHED'
+          };
+        }
       }
 
       // 2. Allocate strictly monotonically increasing fencing token for this resource
@@ -432,5 +454,66 @@ export class WorkerLeaseRepository {
       releasedAt: row.released_at,
       metadataJson: row.metadata_json
     };
+  }
+}
+
+export class SqliteLeaseAdapter implements DistributedLeaseAdapter {
+  public readonly backend = 'sqlite' as const;
+  public readonly isLocalSqlite = true;
+  public readonly repository: WorkerLeaseRepository;
+
+  constructor(repository: WorkerLeaseRepository) {
+    this.repository = repository;
+  }
+
+  public async acquireLease(input: AcquireLeaseInput): Promise<AcquireLeaseResult> {
+    return this.repository.acquireLease(input);
+  }
+
+  public async renewLease(input: RenewLeaseInput): Promise<RenewLeaseResult> {
+    return this.repository.renewLease(input);
+  }
+
+  public async assertValidLease(input: LeaseAssertionInput): Promise<WorkerLease> {
+    return this.repository.assertValidLease(input);
+  }
+
+  public async releaseLease(input: ReleaseLeaseInput): Promise<ReleaseLeaseResult> {
+    return this.repository.releaseLease(input);
+  }
+
+  public async reclaimExpiredLeases(
+    nowIso?: string,
+    resourceType?: WorkerLeaseResourceType
+  ): Promise<WorkerLease[]> {
+    return this.repository.reclaimExpiredLeases(nowIso, resourceType);
+  }
+
+  public async cleanupExpiredOrReleasedLeases(
+    params: CleanupLeasesInput
+  ): Promise<CleanupLeasesResult> {
+    return this.repository.cleanupExpiredOrReleasedLeases(params);
+  }
+
+  public async countActiveLeases(
+    nowIso?: string,
+    resourceType?: WorkerLeaseResourceType
+  ): Promise<number> {
+    return this.repository.countActiveLeases(nowIso, resourceType);
+  }
+
+  public async getActiveLeaseForResource(
+    resourceType: WorkerLeaseResourceType,
+    resourceId: string
+  ): Promise<WorkerLease | null> {
+    return this.repository.getActiveLeaseForResource(resourceType, resourceId);
+  }
+
+  public async getLeaseById(id: string): Promise<WorkerLease | null> {
+    return this.repository.getLeaseById(id);
+  }
+
+  public async listLeases(filter?: ListWorkerLeasesFilter): Promise<WorkerLease[]> {
+    return this.repository.listLeases(filter);
   }
 }

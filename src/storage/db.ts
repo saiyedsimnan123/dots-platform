@@ -1380,6 +1380,39 @@ export class DatabaseManager {
               ON remediation_maintenance_runs(schedule_id, created_at DESC);
           `);
         }
+      },
+      {
+        version: '018_phase5d_sse_event_journal',
+        up(database: DatabaseSync): void {
+          database.exec(`
+            CREATE TABLE IF NOT EXISTS runtime_event_journal (
+              seq INTEGER PRIMARY KEY AUTOINCREMENT,
+              schema_version INTEGER NOT NULL DEFAULT 1,
+              event_type TEXT NOT NULL,
+              scope_type TEXT NOT NULL CHECK (scope_type IN ('GLOBAL', 'WORKSPACE')),
+              scope_id TEXT NOT NULL,
+              task_id TEXT,
+              schedule_id TEXT,
+              payload_json TEXT NOT NULL,
+              timestamp TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_rej_scope_seq
+              ON runtime_event_journal(scope_type, scope_id, seq ASC);
+            CREATE INDEX IF NOT EXISTS idx_rej_timestamp
+              ON runtime_event_journal(timestamp ASC);
+            CREATE INDEX IF NOT EXISTS idx_rej_task_seq
+              ON runtime_event_journal(task_id, seq ASC);
+            CREATE INDEX IF NOT EXISTS idx_rej_schedule_seq
+              ON runtime_event_journal(schedule_id, seq ASC);
+
+            CREATE TABLE IF NOT EXISTS runtime_event_journal_meta (
+              key TEXT PRIMARY KEY,
+              value TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+          `);
+        }
       }
     ];
 
