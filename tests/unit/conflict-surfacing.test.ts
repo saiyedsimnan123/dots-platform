@@ -3777,3 +3777,170 @@ test('32. listMemories/listClaims enforce integer limit/offset bounds and HTTP r
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ============================================================================
+// 33. Regression (Phase 5A.1): Deterministic Verification & Evidence Ordering
+// ============================================================================
+test('33. Verifications with identical or differing timestamps maintain deterministic insertion-tie-broken ordering across all queries', () => {
+  const env = setupConflictTestEnv();
+
+  // Case A: Evidence items inserted in the same millisecond with reversed lexical IDs retain insertion order
+  const mem = env.memoryService.createMemory(env.adminAlpha, {
+    key: 'phase5a1.deterministic.order',
+    content: 'Worker pool size defaults to 4 threads.',
+    category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    status: 'ACTIVE',
+    claims: [{ originalText: 'Worker pool size defaults to 4 threads.' }],
+    evidence: []
+  });
+  const claim = env.memoryService.getClaimsByMemoryId(env.adminAlpha, mem.id)[0]!;
+  const sameTs = '2026-10-15T12:00:00.000Z';
+
+  // Explicit evidence IDs ordered opposite lexicographically ('ev-z-first' before 'ev-a-second')
+  const evFirst = env.memoryRepo.addEvidence({
+    id: 'ev-z-first',
+    memoryId: mem.id,
+    sourceType: 'DOCUMENTATION',
+    snippet: 'Cold startup doc note.',
+    relationship: 'LIMITATION',
+    taskId: 'task-det-order',
+    agentId: 'test',
+    createdAt: sameTs
+  });
+  const evSecond = env.memoryRepo.addEvidence({
+    id: 'ev-a-second',
+    memoryId: mem.id,
+    sourceType: 'TOOL_EXECUTION',
+    snippet: 'Steady state benchmark.',
+    relationship: 'SUPPORTS',
+    taskId: 'task-det-order',
+    agentId: 'test',
+    createdAt: sameTs
+  });
+  env.memoryRepo.addClaimEvidenceAssociation({
+    claimId: claim.id,
+    evidenceId: evFirst.id,
+    memoryId: mem.id,
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    relationship: 'LIMITATION'
+  });
+  env.memoryRepo.addClaimEvidenceAssociation({
+    claimId: claim.id,
+    evidenceId: evSecond.id,
+    memoryId: mem.id,
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    relationship: 'SUPPORTS'
+  });
+
+  // Explicit verification IDs ordered opposite lexicographically with identical timestamps + an earlier timestamp last in ID sort
+  const vMiddleSame1 = env.memoryRepo.addClaimVerification({
+    id: 'ver-z-same-1',
+    claimId: claim.id,
+    evidenceId: evFirst.id,
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    proposedRelationship: 'CONTRADICTS',
+    verificationOutcome: 'PROPOSED',
+    verifierId: 'v-alpha',
+    verifierVersion: '1.0',
+    promptPolicyVersion: 'v1',
+    promptPolicyHash: 'h1',
+    assumptions: ['Cond-Z-First'],
+    confidence: 0.9,
+    explanation: 'First equal-ts verification.',
+    createdAt: sameTs
+  });
+  const vMiddleSame2 = env.memoryRepo.addClaimVerification({
+    id: 'ver-m-same-2',
+    claimId: claim.id,
+    evidenceId: evSecond.id,
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    proposedRelationship: 'SUPPORTS',
+    verificationOutcome: 'PROPOSED',
+    verifierId: 'v-beta',
+    verifierVersion: '1.0',
+    promptPolicyVersion: 'v1',
+    promptPolicyHash: 'h1',
+    assumptions: ['Cond-M-Second'],
+    confidence: 0.9,
+    explanation: 'Second equal-ts verification.',
+    createdAt: sameTs
+  });
+  // Earlier timestamp inserted after equal-ts rows must still come FIRST by createdAt ASC
+  const vEarliest = env.memoryRepo.addClaimVerification({
+    id: 'ver-y-earliest',
+    claimId: claim.id,
+    evidenceId: evFirst.id,
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    proposedRelationship: 'CONTRADICTS',
+    verificationOutcome: 'PROPOSED',
+    verifierId: 'v-early',
+    verifierVersion: '1.0',
+    promptPolicyVersion: 'v1',
+    promptPolicyHash: 'h1',
+    assumptions: ['Cond-Early'],
+    confidence: 0.9,
+    explanation: 'Earlier timestamp must sort first.',
+    createdAt: '2026-10-15T11:59:59.000Z'
+  });
+  // Same-evidence second equal-ts verification with reversed lexical ID ('ver-a-same-3' after 'ver-z-same-1')
+  const vSameEvReversedId = env.memoryRepo.addClaimVerification({
+    id: 'ver-a-same-3',
+    claimId: claim.id,
+    evidenceId: evFirst.id,
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    proposedRelationship: 'CONTRADICTS',
+    verificationOutcome: 'PROPOSED',
+    verifierId: 'v-gamma',
+    verifierVersion: '1.0',
+    promptPolicyVersion: 'v1',
+    promptPolicyHash: 'h1',
+    assumptions: ['Cond-A-Third'],
+    confidence: 0.9,
+    explanation: 'Inserted after ver-z-same-1 at exact same timestamp.',
+    createdAt: sameTs
+  });
+
+  const expectedOrder = [vEarliest.id, vMiddleSame1.id, vMiddleSame2.id, vSameEvReversedId.id];
+
+  // Repeated calls to all repository verification readers produce identical deterministic order
+  for (let pass = 0; pass < 3; pass++) {
+    assert.deepEqual(
+      env.memoryRepo.getVerificationsByClaimId(claim.id, env.scopeAlpha).map((v) => v.id),
+      expectedOrder
+    );
+    assert.deepEqual(
+      env.memoryRepo.listClaimVerifications({ ...env.scopeAlpha, claimId: claim.id }).map((v) => v.id),
+      expectedOrder
+    );
+    assert.deepEqual(
+      env.memoryRepo.getVerificationsByEvidenceId(evFirst.id, env.scopeAlpha).map((v) => v.id),
+      [vEarliest.id, vMiddleSame1.id, vSameEvReversedId.id]
+    );
+
+    const conflicts = env.memoryService.listClaimConflicts(env.adminAlpha, { claimId: claim.id });
+    assert.equal(conflicts.total, 1);
+    const summary = conflicts.conflicts[0]!;
+    assert.equal(summary.conflictType, 'INCOMPARABLE_CONDITIONS');
+    assert.deepEqual(
+      summary.incomparableEvidence.map((e) => e.evidenceId),
+      ['ev-z-first', 'ev-a-second']
+    );
+    // Inside evFirst: earliest timestamp first, then insertion order for equal timestamps
+    assert.deepEqual(
+      summary.incomparableEvidence[0]!.verifications.map((v) => v.id),
+      [vEarliest.id, vMiddleSame1.id, vSameEvReversedId.id]
+    );
+    assert.deepEqual(
+      summary.assumptions,
+      ['Cond-Early', 'Cond-Z-First', 'Cond-A-Third', 'Cond-M-Second']
+    );
+  }
+});

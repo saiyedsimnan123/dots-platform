@@ -1096,7 +1096,7 @@ export class MemoryRepository {
         WHERE e.memory_id = ?
           AND m.scope_type = ?
           AND m.scope_id = ?
-        ORDER BY e.created_at ASC, e.id ASC
+        ORDER BY e.created_at ASC, e.rowid ASC, e.id ASC
       `).all(memoryId.trim(), scope.scopeType, scope.scopeId) as unknown as EvidenceDbRow[];
 
       return rows.map((r) => this.mapEvidenceRow(r));
@@ -1106,7 +1106,7 @@ export class MemoryRepository {
       SELECT *
       FROM memory_evidence
       WHERE memory_id = ?
-      ORDER BY created_at ASC, id ASC
+      ORDER BY created_at ASC, rowid ASC, id ASC
     `).all(memoryId.trim()) as unknown as EvidenceDbRow[];
 
     return rows.map((r) => this.mapEvidenceRow(r));
@@ -1992,7 +1992,7 @@ export class MemoryRepository {
       const rows = this.db.prepare(`
         SELECT * FROM claim_evidence_verifications
         WHERE claim_id = ? AND scope_type = ? AND scope_id = ?${statusClause}
-        ORDER BY created_at ASC, id ASC
+        ORDER BY created_at ASC, rowid ASC, id ASC
       `).all(claimId.trim(), scope.scopeType, scope.scopeId, ...statusParams) as unknown as ClaimVerificationDbRow[];
       return rows.map((r) => this.mapClaimVerificationRow(r));
     }
@@ -2000,7 +2000,7 @@ export class MemoryRepository {
     const rows = this.db.prepare(`
       SELECT * FROM claim_evidence_verifications
       WHERE claim_id = ?${statusClause}
-      ORDER BY created_at ASC, id ASC
+      ORDER BY created_at ASC, rowid ASC, id ASC
     `).all(claimId.trim(), ...statusParams) as unknown as ClaimVerificationDbRow[];
     return rows.map((r) => this.mapClaimVerificationRow(r));
   }
@@ -2031,7 +2031,7 @@ export class MemoryRepository {
       const rows = this.db.prepare(`
         SELECT * FROM claim_evidence_verifications
         WHERE evidence_id = ? AND scope_type = ? AND scope_id = ?${statusClause}
-        ORDER BY created_at ASC, id ASC
+        ORDER BY created_at ASC, rowid ASC, id ASC
       `).all(evidenceId.trim(), scope.scopeType, scope.scopeId, ...statusParams) as unknown as ClaimVerificationDbRow[];
       return rows.map((r) => this.mapClaimVerificationRow(r));
     }
@@ -2039,7 +2039,7 @@ export class MemoryRepository {
     const rows = this.db.prepare(`
       SELECT * FROM claim_evidence_verifications
       WHERE evidence_id = ?${statusClause}
-      ORDER BY created_at ASC, id ASC
+      ORDER BY created_at ASC, rowid ASC, id ASC
     `).all(evidenceId.trim(), ...statusParams) as unknown as ClaimVerificationDbRow[];
     return rows.map((r) => this.mapClaimVerificationRow(r));
   }
@@ -2089,7 +2089,7 @@ export class MemoryRepository {
       params.push(filter.proposedRelationship);
     }
 
-    let sql = `SELECT * FROM claim_evidence_verifications WHERE ${conditions.join(' AND ')} ORDER BY created_at ASC, id ASC`;
+    let sql = `SELECT * FROM claim_evidence_verifications WHERE ${conditions.join(' AND ')} ORDER BY created_at ASC, rowid ASC, id ASC`;
 
     if (filter.limit !== undefined) {
       if (typeof filter.limit !== 'number' || !Number.isInteger(filter.limit) || filter.limit < 1) {
@@ -2770,7 +2770,7 @@ export class MemoryRepository {
       WHERE cea.claim_id IN (${inPlaceholders})
         AND cea.scope_type = ?
         AND cea.scope_id = ?${assocCond('cea')}
-      ORDER BY cea.claim_id ASC, ev.created_at ASC, ev.id ASC
+      ORDER BY cea.claim_id ASC, ev.created_at ASC, ev.rowid ASC, ev.id ASC
     `).all(...pageClaimIds, filter.scopeType, filter.scopeId) as Array<{
       association_id: string;
       claim_id: string;
@@ -2798,7 +2798,7 @@ export class MemoryRepository {
       WHERE claim_id IN (${inPlaceholders})
         AND scope_type = ?
         AND scope_id = ?${verifCond('claim_evidence_verifications')}
-      ORDER BY claim_id ASC, created_at ASC, id ASC
+      ORDER BY claim_id ASC, created_at ASC, rowid ASC, id ASC
     `).all(...pageClaimIds, filter.scopeType, filter.scopeId) as unknown as ClaimVerificationDbRow[];
 
     const linksByClaimId = new Map<string, Map<string, ConflictMemoryOrigin>>();
