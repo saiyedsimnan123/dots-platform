@@ -2532,46 +2532,114 @@ export class MemoryRepository {
       );
     }
 
-    const whereClause = claimConditions.join(' AND ');
-
-    const countRow = this.db.prepare(`
-      SELECT COUNT(*) AS total
-      FROM memory_claims c
-      WHERE ${whereClause}
-    `).get(...claimParams) as { total: number } | undefined;
-
-    const total = Number(countRow?.total ?? 0);
-    if (total === 0 || offset >= total) {
+    const candidateSeedParts: { readonly sql: string; readonly params: SqlParam[] } = (() => {
+      if (targetClaimId) {
+        return {
+          sql: 'SELECT c.id AS claim_id FROM memory_claims c WHERE c.id = ? AND c.scope_type = ? AND c.scope_id = ?',
+          params: [targetClaimId, filter.scopeType, filter.scopeId]
+        };
+      }
+      if (targetMemoryId) {
+        return {
+          sql: `
+            SELECT DISTINCT mcl_seed.claim_id AS claim_id
+            FROM memory_claim_links mcl_seed
+            INNER JOIN memories m_seed
+              ON m_seed.id = mcl_seed.memory_id
+             AND m_seed.scope_type = mcl_seed.scope_type
+             AND m_seed.scope_id = mcl_seed.scope_id${memCond('m_seed')}
+            WHERE mcl_seed.memory_id = ?
+              AND mcl_seed.scope_type = ?
+              AND mcl_seed.scope_id = ?${linkCond('mcl_seed')}
+          `,
+          params: [targetMemoryId, filter.scopeType, filter.scopeId]
+        };
+      }
+      if (filter.conflictType === 'EXPLICIT_CONTRADICTION') {
+        return {
+          sql: `
+            SELECT DISTINCT cea_seed.claim_id AS claim_id
+            FROM claim_evidence_associations cea_seed
+            WHERE cea_seed.scope_type = ?
+              AND cea_seed.scope_id = ?
+              AND cea_seed.relationship = 'CONTRADICTS'${assocCond('cea_seed')}
+          `,
+          params: [filter.scopeType, filter.scopeId]
+        };
+      }
+      if (filter.conflictType !== undefined) {
+        return {
+          sql: `
+            SELECT DISTINCT cev_seed.claim_id AS claim_id
+            FROM claim_evidence_verifications cev_seed
+            WHERE cev_seed.scope_type = ?
+              AND cev_seed.scope_id = ?${verifCond('cev_seed')}
+          `,
+          params: [filter.scopeType, filter.scopeId]
+        };
+      }
       return {
-        conflicts: [],
-        total,
-        includeHistorical
+        sql: `
+          SELECT cea_seed.claim_id AS claim_id
+          FROM claim_evidence_associations cea_seed
+          WHERE cea_seed.scope_type = ?
+            AND cea_seed.scope_id = ?
+            AND cea_seed.relationship = 'CONTRADICTS'${assocCond('cea_seed')}
+          UNION
+          SELECT cev_seed.claim_id AS claim_id
+          FROM claim_evidence_verifications cev_seed
+          WHERE cev_seed.scope_type = ?
+            AND cev_seed.scope_id = ?${verifCond('cev_seed')}
+        `,
+        params: [filter.scopeType, filter.scopeId, filter.scopeType, filter.scopeId]
       };
-    }
+    })();
+
+    const whereClause = claimConditions.join(' AND ');
 
     type RankedClaimRow = ClaimDbRow & {
       detected_at: string;
-      computed_conflict_type: string;
+    };
+    type PagedQueryRow = Partial<RankedClaimRow> & {
+      _total: number;
     };
 
-    const pageRows = this.db.prepare(`
+    const rawPageRows = this.db.prepare(`
+      WITH seeded_claim_ids AS (
+        ${candidateSeedParts.sql}
+      ),
+      filtered_claims AS MATERIALIZED (
+        SELECT c.*
+        FROM seeded_claim_ids s
+        CROSS JOIN memory_claims c
+        WHERE c.id = s.claim_id
+          AND ${whereClause}
+      ),
+      total_cte AS (
+        SELECT COUNT(*) AS total FROM filtered_claims
+      ),
+      page_cte AS (
+        SELECT
+          c.*,
+          ${detectedAtExpr} AS detected_at
+        FROM filtered_claims c
+        ORDER BY detected_at DESC, c.id ASC
+        LIMIT ? OFFSET ?
+      )
       SELECT
-        c.*,
-        ${detectedAtExpr} AS detected_at,
-        CASE
-          WHEN ${hasOpposingExpr} THEN 'OPPOSING_VERIFICATIONS'
-          WHEN ${hasVerifiedContradictExpr} THEN 'VERIFIED_CONTRADICTION'
-          WHEN ${hasExplicitContradictExpr} THEN 'EXPLICIT_CONTRADICTION'
-          WHEN ${hasVerifierDisagreementExpr} THEN 'VERIFIER_DISAGREEMENT'
-          ELSE 'INCOMPARABLE_CONDITIONS'
-        END AS computed_conflict_type
-      FROM memory_claims c
-      WHERE ${whereClause}
-      ORDER BY detected_at DESC, c.id ASC
-      LIMIT ? OFFSET ?
-    `).all(...claimParams, limit, offset) as unknown as RankedClaimRow[];
+        t.total AS _total,
+        p.*
+      FROM total_cte t
+      LEFT JOIN page_cte p ON 1 = 1
+      ORDER BY p.detected_at DESC, p.id ASC
+    `).all(...candidateSeedParts.params, ...claimParams, limit, offset) as unknown as PagedQueryRow[];
 
-    if (pageRows.length === 0) {
+    const total = Number(rawPageRows[0]?._total ?? 0);
+    const pageRows = rawPageRows.filter(
+      (row): row is RankedClaimRow & { _total: number } => typeof row.id === 'string' && row.id.length > 0
+    );
+
+    if (total === 0 || pageRows.length === 0) {
       return {
         conflicts: [],
         total,

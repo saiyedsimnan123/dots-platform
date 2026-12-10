@@ -3333,3 +3333,361 @@ test('29. SUPPORTS + AMBIGUOUS verifier disagreements classify consistently into
   assert.equal(l3Summary.contradictingEvidence[0]!.hasVerifierDisagreement, true);
   assert.equal(l3Summary.verifierDisagreements.length, 1);
 });
+
+// ============================================================================
+// 30. Regression (LOW-02): LIMITATION verified CONTRADICTS + incomparable SUPPORTS
+// ============================================================================
+test('30. LIMITATION verified CONTRADICTS remains non-conflicting standalone and classifies INCOMPARABLE_CONDITIONS with incomparable SUPPORTS', async () => {
+  const env = setupConflictTestEnv();
+
+  const assertFiveFilterParity = (claimId: string, expectedType: ClaimConflictSummary['conflictType']) => {
+    const unfiltered = env.memoryService.listClaimConflicts(env.adminAlpha, { claimId });
+    assert.equal(unfiltered.total, 1);
+    assert.equal(unfiltered.conflicts.length, 1);
+    const summary = unfiltered.conflicts[0]!;
+    assert.equal(summary.conflictType, expectedType);
+
+    for (const filterType of [
+      'EXPLICIT_CONTRADICTION',
+      'VERIFIED_CONTRADICTION',
+      'OPPOSING_VERIFICATIONS',
+      'VERIFIER_DISAGREEMENT',
+      'INCOMPARABLE_CONDITIONS'
+    ] as const) {
+      const filtered = env.memoryService.listClaimConflicts(env.adminAlpha, {
+        claimId,
+        conflictType: filterType
+      });
+      if (filterType === expectedType) {
+        assert.equal(filtered.total, 1);
+        assert.equal(filtered.conflicts.length, 1);
+        assert.equal(filtered.conflicts[0]!.conflictType, filterType);
+      } else {
+        assert.equal(filtered.total, 0);
+        assert.deepEqual(filtered.conflicts, []);
+      }
+    }
+    return summary;
+  };
+
+  // Case A: Standalone LIMITATION verified PROPOSED CONTRADICTS never surfaces as a conflict
+  const standaloneMem = env.memoryService.createMemory(env.agentAlpha, {
+    key: 'low02.standalone.limitation',
+    content: 'TLS 1.3 reduces handshake latency to 1 RTT.',
+    category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    status: 'PENDING_APPROVAL',
+    claims: [{ originalText: 'TLS 1.3 reduces handshake latency to 1 RTT.' }],
+    evidence: [
+      { sourceType: 'DOCUMENTATION', snippet: '0-RTT early data excludes non-idempotent POST.', relationship: 'LIMITATION', targetClaimIndices: [0] }
+    ]
+  });
+  const sClaim = env.memoryService.getClaimsByMemoryId(env.adminAlpha, standaloneMem.id)[0]!;
+  const sEv = env.memoryService.getEvidenceByMemoryId(env.adminAlpha, standaloneMem.id)[0]!;
+  env.mockProvider.enqueueCompletion(JSON.stringify({
+    claimId: sClaim.id,
+    evidenceId: sEv.id,
+    proposedRelationship: 'CONTRADICTS',
+    outcome: 'PROPOSED',
+    confidence: 0.85,
+    explanation: 'Caveat prevents 0-RTT POST speedup.'
+  }));
+  await env.engine.verifyClaimAgainstEvidence(env.agentAlpha, {
+    claimId: sClaim.id,
+    evidenceId: sEv.id,
+    assumptions: ['0-RTT POST']
+  });
+  assert.equal(env.memoryService.listClaimConflicts(env.adminAlpha, { claimId: sClaim.id }).total, 0);
+
+  // Case B: LIMITATION verified CONTRADICTS[CondA] paired with SUPPORTS verified SUPPORTS[CondB] -> INCOMPARABLE_CONDITIONS
+  const pairedMem = env.memoryService.createMemory(env.agentAlpha, {
+    key: 'low02.paired.incomparable',
+    content: 'Connection pool maintains sub-10ms checkout latency.',
+    category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    status: 'PENDING_APPROVAL',
+    claims: [{ originalText: 'Connection pool maintains sub-10ms checkout latency.' }],
+    evidence: [
+      { sourceType: 'DOCUMENTATION', snippet: 'Cold TLS handshake adds 45ms when pool scales.', relationship: 'LIMITATION', targetClaimIndices: [0] },
+      { sourceType: 'TOOL_EXECUTION', snippet: 'Warm pool checkout averages 2ms.', relationship: 'SUPPORTS', targetClaimIndices: [0] }
+    ]
+  });
+  const pClaim = env.memoryService.getClaimsByMemoryId(env.adminAlpha, pairedMem.id)[0]!;
+  const pEvs = env.memoryService.getEvidenceByMemoryId(env.adminAlpha, pairedMem.id);
+  const pLim = pEvs.find((e) => e.relationship === 'LIMITATION')!;
+  const pSup = pEvs.find((e) => e.relationship === 'SUPPORTS')!;
+
+  env.mockProvider.enqueueCompletion(JSON.stringify({
+    claimId: pClaim.id,
+    evidenceId: pLim.id,
+    proposedRelationship: 'CONTRADICTS',
+    outcome: 'PROPOSED',
+    confidence: 0.88,
+    explanation: 'Cold TLS stalls exceed 10ms during scale-out.'
+  }));
+  await env.engine.verifyClaimAgainstEvidence(env.agentAlpha, {
+    claimId: pClaim.id,
+    evidenceId: pLim.id,
+    assumptions: ['Cold scale-out']
+  });
+  env.mockProvider.enqueueCompletion(JSON.stringify({
+    claimId: pClaim.id,
+    evidenceId: pSup.id,
+    proposedRelationship: 'SUPPORTS',
+    outcome: 'PROPOSED',
+    confidence: 0.93,
+    explanation: 'Warm pooled connections return in 2ms.'
+  }));
+  await env.engine.verifyClaimAgainstEvidence(env.agentAlpha, {
+    claimId: pClaim.id,
+    evidenceId: pSup.id,
+    assumptions: ['Steady warm pool']
+  });
+
+  const pSummary = assertFiveFilterParity(pClaim.id, 'INCOMPARABLE_CONDITIONS');
+  assert.deepEqual(pSummary.supportingEvidence, []);
+  assert.deepEqual(pSummary.contradictingEvidence, []);
+  assert.deepEqual(pSummary.limitationEvidence, []);
+  assert.deepEqual(pSummary.disputedEvidence, []);
+  assert.equal(pSummary.incomparableEvidence.length, 2);
+  assert.equal(pSummary.incomparableEvidence.find((e) => e.evidenceId === pLim.id)?.relationship, 'LIMITATION');
+  assert.deepEqual(pSummary.assumptions, ['Cold scale-out', 'Steady warm pool']);
+
+  // Case C: Co-occurring with unverified explicit CONTRADICTS retains EXPLICIT_CONTRADICTION + preserves incomparableEvidence
+  const mixedMem = env.memoryService.createMemory(env.agentAlpha, {
+    key: 'low02.mixed.explicit',
+    content: 'Write barrier flushes within 5ms.',
+    category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    status: 'PENDING_APPROVAL',
+    claims: [{ originalText: 'Write barrier flushes within 5ms.' }],
+    evidence: [
+      { sourceType: 'DOCUMENTATION', snippet: 'Background scrub throttles flush under heavy I/O.', relationship: 'LIMITATION', targetClaimIndices: [0] },
+      { sourceType: 'TOOL_EXECUTION', snippet: 'Idle NVMe flush completes in 1ms.', relationship: 'SUPPORTS', targetClaimIndices: [0] },
+      { sourceType: 'TOOL_EXECUTION', snippet: 'Explicit test saw 80ms barrier stall.', relationship: 'CONTRADICTS', targetClaimIndices: [0] }
+    ]
+  });
+  const mClaim = env.memoryService.getClaimsByMemoryId(env.adminAlpha, mixedMem.id)[0]!;
+  const mEvs = env.memoryService.getEvidenceByMemoryId(env.adminAlpha, mixedMem.id);
+  const mLim = mEvs.find((e) => e.relationship === 'LIMITATION')!;
+  const mSup = mEvs.find((e) => e.relationship === 'SUPPORTS')!;
+  const mCon = mEvs.find((e) => e.relationship === 'CONTRADICTS')!;
+
+  env.mockProvider.enqueueCompletion(JSON.stringify({
+    claimId: mClaim.id, evidenceId: mLim.id, proposedRelationship: 'CONTRADICTS', outcome: 'PROPOSED', confidence: 0.85, explanation: 'Slow during scrub.'
+  }));
+  await env.engine.verifyClaimAgainstEvidence(env.agentAlpha, {
+    claimId: mClaim.id, evidenceId: mLim.id, assumptions: ['Active background scrub']
+  });
+  env.mockProvider.enqueueCompletion(JSON.stringify({
+    claimId: mClaim.id, evidenceId: mSup.id, proposedRelationship: 'SUPPORTS', outcome: 'PROPOSED', confidence: 0.92, explanation: '1ms when idle.'
+  }));
+  await env.engine.verifyClaimAgainstEvidence(env.agentAlpha, {
+    claimId: mClaim.id, evidenceId: mSup.id, assumptions: ['Idle disk']
+  });
+
+  const mSummary = assertFiveFilterParity(mClaim.id, 'EXPLICIT_CONTRADICTION');
+  assert.equal(mSummary.contradictingEvidence.map((e) => e.evidenceId).join(','), mCon.id);
+  assert.equal(mSummary.incomparableEvidence.length, 2);
+});
+
+// ============================================================================
+// 31. Regression (LOW-03 & Final Hardening): Seeded single-CTE query plan, 5-type paging & lifecycle
+// ============================================================================
+test('31. Seeded CTE avoids scanning benign claims, caps SQL queries, and preserves deterministic 5-type pagination & lifecycle', async () => {
+  const env = setupConflictTestEnv();
+
+  // Populate 120 benign SUPPORTS claims so any regression back to full memory_claims scanning shows up in EXPLAIN
+  for (let i = 0; i < 120; i++) {
+    env.memoryService.createMemory(env.adminAlpha, {
+      key: `hardening.benign.${i}`,
+      content: `Benign operational constant #${i}.`,
+      category: 'PROJECT_FACT',
+      scopeType: env.scopeAlpha.scopeType,
+      scopeId: env.scopeAlpha.scopeId,
+      status: 'ACTIVE',
+      claims: [{ originalText: `Benign claim #${i}.` }],
+      evidence: [{ sourceType: 'DOCUMENTATION', snippet: `Confirmed constant #${i}.`, relationship: 'SUPPORTS', targetClaimIndices: [0] }]
+    });
+  }
+
+  // Create one canonical claim per ClaimConflictType (5 active conflicts) + 1 archived historical conflict
+  const addVerif = (
+    claimId: string,
+    evidenceId: string,
+    proposedRelationship: 'SUPPORTS' | 'CONTRADICTS',
+    verifierId: string,
+    assumptions: readonly string[]
+  ) =>
+    env.memoryRepo.addClaimVerification({
+      claimId,
+      evidenceId,
+      scopeType: env.scopeAlpha.scopeType,
+      scopeId: env.scopeAlpha.scopeId,
+      proposedRelationship,
+      verificationOutcome: 'PROPOSED',
+      verifierId,
+      verifierVersion: '1.0',
+      promptPolicyVersion: 'v1',
+      promptPolicyHash: `p-${verifierId}`,
+      assumptions,
+      confidence: 0.9,
+      explanation: `${verifierId}: ${proposedRelationship}`,
+      reviewRecommended: false,
+      status: 'CURRENT'
+    });
+
+  // 1. OPPOSING_VERIFICATIONS
+  const cOppMem = env.memoryService.createMemory(env.adminAlpha, {
+    key: 'hardening.opp', content: 'Claim opp', category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType, scopeId: env.scopeAlpha.scopeId, status: 'ACTIVE',
+    claims: [{ originalText: 'Hardening claim opp' }],
+    evidence: [
+      { sourceType: 'TOOL_EXECUTION', snippet: 'Opp S', relationship: 'SUPPORTS', targetClaimIndices: [0] },
+      { sourceType: 'DOCUMENTATION', snippet: 'Opp C', relationship: 'SUPPORTS', targetClaimIndices: [0] }
+    ]
+  });
+  const cOpp = env.memoryService.getClaimsByMemoryId(env.adminAlpha, cOppMem.id)[0]!;
+  const eOpp = env.memoryService.getEvidenceByMemoryId(env.adminAlpha, cOppMem.id);
+  addVerif(cOpp.id, eOpp[0]!.id, 'SUPPORTS', 'v-h1', ['ClusterA']);
+  addVerif(cOpp.id, eOpp[1]!.id, 'CONTRADICTS', 'v-h2', ['ClusterA']);
+
+  // 2. VERIFIED_CONTRADICTION
+  const cVerMem = env.memoryService.createMemory(env.adminAlpha, {
+    key: 'hardening.ver', content: 'Claim ver', category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType, scopeId: env.scopeAlpha.scopeId, status: 'ACTIVE',
+    claims: [{ originalText: 'Hardening claim ver' }],
+    evidence: [{ sourceType: 'TOOL_EXECUTION', snippet: 'Ver C', relationship: 'SUPPORTS', targetClaimIndices: [0] }]
+  });
+  const cVer = env.memoryService.getClaimsByMemoryId(env.adminAlpha, cVerMem.id)[0]!;
+  const eVer = env.memoryService.getEvidenceByMemoryId(env.adminAlpha, cVerMem.id)[0]!;
+  addVerif(cVer.id, eVer.id, 'CONTRADICTS', 'v-h3', ['ClusterA']);
+
+  // 3. EXPLICIT_CONTRADICTION
+  const cExpMem = env.memoryService.createMemory(env.adminAlpha, {
+    key: 'hardening.exp', content: 'Claim exp', category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType, scopeId: env.scopeAlpha.scopeId, status: 'ACTIVE',
+    claims: [{ originalText: 'Hardening claim exp' }],
+    evidence: [{ sourceType: 'DOCUMENTATION', snippet: 'Exp C', relationship: 'CONTRADICTS', targetClaimIndices: [0] }]
+  });
+  const cExp = env.memoryService.getClaimsByMemoryId(env.adminAlpha, cExpMem.id)[0]!;
+
+  // 4. VERIFIER_DISAGREEMENT
+  const cDisMem = env.memoryService.createMemory(env.adminAlpha, {
+    key: 'hardening.dis', content: 'Claim dis', category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType, scopeId: env.scopeAlpha.scopeId, status: 'ACTIVE',
+    claims: [{ originalText: 'Hardening claim dis' }],
+    evidence: [{ sourceType: 'TOOL_EXECUTION', snippet: 'Dis E', relationship: 'SUPPORTS', targetClaimIndices: [0] }]
+  });
+  const cDis = env.memoryService.getClaimsByMemoryId(env.adminAlpha, cDisMem.id)[0]!;
+  const eDis = env.memoryService.getEvidenceByMemoryId(env.adminAlpha, cDisMem.id)[0]!;
+  addVerif(cDis.id, eDis.id, 'SUPPORTS', 'v-h4', ['ClusterA']);
+  addVerif(cDis.id, eDis.id, 'CONTRADICTS', 'v-h5', ['ClusterA']);
+
+  // 5. INCOMPARABLE_CONDITIONS
+  const cIncMem = env.memoryService.createMemory(env.adminAlpha, {
+    key: 'hardening.inc', content: 'Claim inc', category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType, scopeId: env.scopeAlpha.scopeId, status: 'ACTIVE',
+    claims: [{ originalText: 'Hardening claim inc' }],
+    evidence: [
+      { sourceType: 'TOOL_EXECUTION', snippet: 'Inc S', relationship: 'SUPPORTS', targetClaimIndices: [0] },
+      { sourceType: 'DOCUMENTATION', snippet: 'Inc C', relationship: 'SUPPORTS', targetClaimIndices: [0] }
+    ]
+  });
+  const cInc = env.memoryService.getClaimsByMemoryId(env.adminAlpha, cIncMem.id)[0]!;
+  const eInc = env.memoryService.getEvidenceByMemoryId(env.adminAlpha, cIncMem.id);
+  addVerif(cInc.id, eInc[0]!.id, 'SUPPORTS', 'v-h6', ['RegionUS']);
+  addVerif(cInc.id, eInc[1]!.id, 'CONTRADICTS', 'v-h7', ['RegionEU']);
+
+  // 6. Archived historical conflict excluded from current queries
+  const cArchMem = env.memoryService.createMemory(env.adminAlpha, {
+    key: 'hardening.archived', content: 'Claim arch', category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType, scopeId: env.scopeAlpha.scopeId, status: 'ACTIVE',
+    claims: [{ originalText: 'Hardening claim arch' }],
+    evidence: [{ sourceType: 'DOCUMENTATION', snippet: 'Arch C', relationship: 'CONTRADICTS', targetClaimIndices: [0] }]
+  });
+  const cArch = env.memoryService.getClaimsByMemoryId(env.adminAlpha, cArchMem.id)[0]!;
+  env.memoryService.archiveMemory(env.adminAlpha, cArchMem.id);
+
+  // Inspect SQL query count & EXPLAIN QUERY PLAN for seeded execution
+  const capturedSql: string[] = [];
+  const origPrepare = env.db.prepare.bind(env.db);
+  (env.db as { prepare: typeof env.db.prepare }).prepare = (sql: string) => {
+    capturedSql.push(sql);
+    return origPrepare(sql);
+  };
+
+  let p1, p2, p3, pEmpty;
+  try {
+    p1 = env.memoryService.listClaimConflicts(env.adminAlpha, { limit: 2, offset: 0 });
+    assert.ok(capturedSql.length <= 5, `Expected <= 5 total SQL prepares on non-empty page (got ${capturedSql.length})`);
+
+    const mainCteSql = capturedSql[0]!;
+    assert.ok(!mainCteSql.includes('computed_conflict_type'), 'Dead CASE evaluation must be removed');
+    const planRows = origPrepare(`EXPLAIN QUERY PLAN ${mainCteSql}`).all(
+      env.scopeAlpha.scopeType,
+      env.scopeAlpha.scopeId,
+      env.scopeAlpha.scopeType,
+      env.scopeAlpha.scopeId,
+      env.scopeAlpha.scopeType,
+      env.scopeAlpha.scopeId,
+      2,
+      0
+    ) as Array<{ detail: string }>;
+    const planText = planRows.map((r) => r.detail).join('\n');
+    assert.ok(planText.includes('idx_cea_scope_rel_status'), `Expected covering seed index usage:\n${planText}`);
+    assert.ok(
+      planText.includes('sqlite_autoindex_memory_claims_1'),
+      `Expected primary-key claim lookup from seeded_claim_ids instead of full scope scan:\n${planText}`
+    );
+
+    capturedSql.length = 0;
+    p2 = env.memoryService.listClaimConflicts(env.adminAlpha, { limit: 2, offset: 2 });
+    p3 = env.memoryService.listClaimConflicts(env.adminAlpha, { limit: 2, offset: 4 });
+
+    capturedSql.length = 0;
+    pEmpty = env.memoryService.listClaimConflicts(env.adminAlpha, { limit: 2, offset: 50 });
+    assert.ok(capturedSql.length <= 2, `Expected <= 2 total SQL prepares for out-of-range offset (got ${capturedSql.length})`);
+  } finally {
+    (env.db as { prepare: typeof env.db.prepare }).prepare = origPrepare;
+  }
+
+  assert.equal(p1.total, 5);
+  assert.equal(p2.total, 5);
+  assert.equal(p3.total, 5);
+  assert.equal(pEmpty.total, 5);
+  assert.equal(pEmpty.conflicts.length, 0);
+
+  const collectedIds = [
+    ...p1.conflicts.map((c) => c.claim.id),
+    ...p2.conflicts.map((c) => c.claim.id),
+    ...p3.conflicts.map((c) => c.claim.id)
+  ];
+  assert.equal(collectedIds.length, 5);
+  assert.equal(new Set(collectedIds).size, 5);
+  assert.deepEqual(new Set(collectedIds), new Set([cOpp.id, cVer.id, cExp.id, cDis.id, cInc.id]));
+  assert.ok(!collectedIds.includes(cArch.id));
+
+  // Verify each of the 5 ClaimConflictType filters matches exactly 1 active conflict
+  for (const [filterType, expectedClaimId] of [
+    ['OPPOSING_VERIFICATIONS', cOpp.id],
+    ['VERIFIED_CONTRADICTION', cVer.id],
+    ['EXPLICIT_CONTRADICTION', cExp.id],
+    ['VERIFIER_DISAGREEMENT', cDis.id],
+    ['INCOMPARABLE_CONDITIONS', cInc.id]
+  ] as const) {
+    const res = env.memoryService.listClaimConflicts(env.adminAlpha, { conflictType: filterType });
+    assert.equal(res.total, 1, `Expected total=1 for ${filterType}`);
+    assert.equal(res.conflicts.length, 1);
+    assert.equal(res.conflicts[0]!.claim.id, expectedClaimId);
+    assert.equal(res.conflicts[0]!.conflictType, filterType);
+  }
+
+  // Historical query exposes the archived conflict cleanly alongside all 5 active ones
+  const hist = env.memoryService.listClaimConflicts(env.adminAlpha, { includeHistorical: true, limit: 10 });
+  assert.equal(hist.total, 6);
+  assert.ok(hist.conflicts.some((c) => c.claim.id === cArch.id && c.isHistorical));
+});
