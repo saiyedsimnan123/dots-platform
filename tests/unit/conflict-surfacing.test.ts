@@ -3691,3 +3691,89 @@ test('31. Seeded CTE avoids scanning benign claims, caps SQL queries, and preser
   assert.equal(hist.total, 6);
   assert.ok(hist.conflicts.some((c) => c.claim.id === cArch.id && c.isHistorical));
 });
+
+// ============================================================================
+// 32. Production Readiness Hardening: Integer limit/offset bounds & HTTP malformed path handling
+// ============================================================================
+test('32. listMemories/listClaims enforce integer limit/offset bounds and HTTP rejects malformed path params with 400', async () => {
+  const env = setupConflictTestEnv();
+  for (let i = 0; i < 3; i++) {
+    env.memoryService.createMemory(env.adminAlpha, {
+      key: `hardening.bounds.${i}`,
+      content: `Bound check item ${i}`,
+      category: 'PROJECT_FACT',
+      scopeType: env.scopeAlpha.scopeType,
+      scopeId: env.scopeAlpha.scopeId,
+      status: 'ACTIVE',
+      claims: [{ originalText: `Bound claim ${i}` }]
+    });
+  }
+
+  // Non-integer limit/offset (including NaN and floats) must fail closed rather than bypassing LIMIT
+  for (const badLimit of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(
+      () => env.memoryService.listMemories(env.adminAlpha, { limit: badLimit }),
+      (err) => err instanceof ValidationError
+    );
+    assert.throws(
+      () => env.memoryService.listClaims(env.adminAlpha, { limit: badLimit }),
+      (err) => err instanceof ValidationError
+    );
+  }
+  for (const badOffset of [-1, 0.5, Number.NaN]) {
+    assert.throws(
+      () => env.memoryService.listMemories(env.adminAlpha, { offset: badOffset }),
+      (err) => err instanceof ValidationError
+    );
+    assert.throws(
+      () => env.memoryService.listClaims(env.adminAlpha, { offset: badOffset }),
+      (err) => err instanceof ValidationError
+    );
+  }
+
+  // Valid offset without limit behaves deterministically
+  assert.equal(env.memoryService.listMemories(env.adminAlpha, { offset: 1 }).length, 2);
+  assert.equal(env.memoryService.listClaims(env.adminAlpha, { offset: 2 }).length, 1);
+
+  // HTTP server returns 400 VALIDATION_ERROR (never 500) on malformed percent-encoded path segments
+  const dir = mkdtempSync(join(tmpdir(), 'dots-http-bounds-'));
+  const dbPath = join(dir, 'dots.db');
+  const ADMIN_TOKEN = 'admin-http-bounds-12345';
+  const runtime = new DotsRuntime({
+    dbPath,
+    workspaceRoot: dir,
+    host: '127.0.0.1',
+    port: 0,
+    silentLogs: true,
+    enableScheduler: false,
+    modelProvider: new MockModelProvider(),
+    tokens: [
+      {
+        token: ADMIN_TOKEN,
+        principalId: 'alice-alpha',
+        role: 'ADMIN',
+        permittedScopes: [{ scopeType: 'WORKSPACE', scopeId: 'ws-alpha' }]
+      }
+    ]
+  });
+  const server = new DotsHttpServer(runtime);
+  try {
+    const started = await server.start();
+    const resConflicts = await fetch(`${started.url}/api/memories/%ZZ/conflicts`, {
+      headers: { Authorization: `Bearer ${ADMIN_TOKEN}` }
+    });
+    assert.equal(resConflicts.status, 400);
+    const bodyConflicts = (await resConflicts.json()) as { error: { code: string } };
+    assert.equal(bodyConflicts.error.code, 'VALIDATION_ERROR');
+
+    const resGet = await fetch(`${started.url}/api/memories/%E0%A4%A`, {
+      headers: { Authorization: `Bearer ${ADMIN_TOKEN}` }
+    });
+    assert.equal(resGet.status, 400);
+    const bodyGet = (await resGet.json()) as { error: { code: string } };
+    assert.equal(bodyGet.error.code, 'VALIDATION_ERROR');
+  } finally {
+    await server.stop().catch(() => undefined);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -840,3 +840,150 @@ test('7. Authorization and cross-workspace isolation hold for historical/stale v
   assert.equal(viewerStale.length, 1);
   assert.equal(viewerStale[0]!.status, 'STALE');
 });
+
+// ============================================================================
+// 8. Concurrent and pre-flight lifecycle guards prevent zombie CURRENT verifications
+// ============================================================================
+test('8. Verification refuses to persist CURRENT records on archived, superseded, or concurrently invalidated targets', async () => {
+  const env = setupLifecycleTestEnv();
+
+  // Case A: Archived memory cannot be verified via pre-flight check
+  const archProp = env.memoryService.createMemory(env.adminAlpha, {
+    key: 'lifecycle.preflight.archive',
+    content: 'Connection keepalive is 30s.',
+    category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    status: 'ACTIVE',
+    claims: [{ originalText: 'Connection keepalive is 30s.' }],
+    evidence: [
+      { sourceType: 'DOCUMENTATION', snippet: 'Keepalive timeout = 30s.', relationship: 'SUPPORTS', targetClaimIndices: [0] }
+    ]
+  });
+  const archClaim = env.memoryService.getClaimsByMemoryId(env.adminAlpha, archProp.id)[0]!;
+  const archEv = env.memoryService.getEvidenceByMemoryId(env.adminAlpha, archProp.id)[0]!;
+  env.memoryService.archiveMemory(env.adminAlpha, archProp.id);
+
+  const preflightRes = await env.engine.verifyClaimAgainstEvidence(env.agentAlpha, {
+    claimId: archClaim.id,
+    evidenceId: archEv.id
+  });
+  assert.equal(preflightRes.ok, false);
+  assert.equal(preflightRes.persisted, false);
+  assert.equal(preflightRes.outcome, 'FAILED');
+  assert.equal(preflightRes.errorCode, 'TARGET_INVALIDATED');
+  assert.deepEqual(env.memoryService.getClaimVerificationsByEvidenceId(env.adminAlpha, archEv.id, { includeStale: true }), []);
+
+  // Case B: Content edited mid-flight while verifier.evaluate() awaits outside SQLite transaction
+  const inflightMem = env.memoryService.createMemory(env.adminAlpha, {
+    key: 'lifecycle.concurrent.edit',
+    content: 'Initial queue size is 64.',
+    category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    status: 'ACTIVE',
+    claims: [{ originalText: 'Initial queue size is 64.' }],
+    evidence: [
+      { sourceType: 'TOOL_EXECUTION', snippet: 'Queue config shows 64.', relationship: 'SUPPORTS', targetClaimIndices: [0] }
+    ]
+  });
+  const infClaim = env.memoryService.getClaimsByMemoryId(env.adminAlpha, inflightMem.id)[0]!;
+  const infEv = env.memoryService.getEvidenceByMemoryId(env.adminAlpha, inflightMem.id)[0]!;
+
+  const racingEngine = new EvidenceVerificationEngine({
+    verifier: {
+      verifierId: 'racing-verifier',
+      verifierVersion: '1.0',
+      promptPolicyVersion: 'v1',
+      promptPolicyHash: 'race-h1',
+      async evaluate() {
+        // Simulate concurrent user edit while model inference is in flight
+        env.memoryService.updateMemory(env.adminAlpha, inflightMem.id, {
+          content: 'Queue size increased to 256.'
+        });
+        return {
+          claimId: infClaim.id,
+          evidenceId: infEv.id,
+          proposedRelationship: 'SUPPORTS',
+          outcome: 'PROPOSED',
+          confidence: 0.95,
+          explanation: 'Matches old 64 setting.',
+          verifierId: 'racing-verifier',
+          verifierVersion: '1.0'
+        };
+      }
+    },
+    memoryRepo: env.memoryRepo,
+    authorizer: env.authorizer,
+    auditRepo: env.auditRepo,
+    taskRepo: env.taskRepo
+  });
+
+  const raceRes = await racingEngine.verifyClaimAgainstEvidence(env.agentAlpha, {
+    claimId: infClaim.id,
+    evidenceId: infEv.id
+  });
+  assert.equal(raceRes.ok, false);
+  assert.equal(raceRes.persisted, false);
+  assert.equal(raceRes.outcome, 'FAILED');
+  assert.equal(raceRes.errorCode, 'TARGET_INVALIDATED');
+  assert.deepEqual(
+    env.memoryService.getClaimVerificationsByEvidenceId(env.adminAlpha, infEv.id, { includeStale: true }),
+    []
+  );
+
+  // Case C: Archiving or superseding mid-flight also refuses CURRENT persistence
+  const supMem = env.memoryService.createMemory(env.adminAlpha, {
+    key: 'lifecycle.concurrent.archive',
+    content: 'Max retry count is 3.',
+    category: 'PROJECT_FACT',
+    scopeType: env.scopeAlpha.scopeType,
+    scopeId: env.scopeAlpha.scopeId,
+    status: 'ACTIVE',
+    claims: [{ originalText: 'Max retry count is 3.' }],
+    evidence: [
+      { sourceType: 'DOCUMENTATION', snippet: 'Retry budget = 3.', relationship: 'SUPPORTS', targetClaimIndices: [0] }
+    ]
+  });
+  const supClaim = env.memoryService.getClaimsByMemoryId(env.adminAlpha, supMem.id)[0]!;
+  const supEv = env.memoryService.getEvidenceByMemoryId(env.adminAlpha, supMem.id)[0]!;
+
+  const archRacingEngine = new EvidenceVerificationEngine({
+    verifier: {
+      verifierId: 'arch-racing-verifier',
+      verifierVersion: '1.0',
+      promptPolicyVersion: 'v1',
+      promptPolicyHash: 'race-h2',
+      async evaluate() {
+        env.memoryService.archiveMemory(env.adminAlpha, supMem.id);
+        return {
+          claimId: supClaim.id,
+          evidenceId: supEv.id,
+          proposedRelationship: 'SUPPORTS',
+          outcome: 'PROPOSED',
+          confidence: 0.91,
+          explanation: 'Confirmed retry budget = 3.',
+          verifierId: 'arch-racing-verifier',
+          verifierVersion: '1.0'
+        };
+      }
+    },
+    memoryRepo: env.memoryRepo,
+    authorizer: env.authorizer,
+    auditRepo: env.auditRepo,
+    taskRepo: env.taskRepo
+  });
+
+  const archRaceRes = await archRacingEngine.verifyClaimAgainstEvidence(env.agentAlpha, {
+    claimId: supClaim.id,
+    evidenceId: supEv.id
+  });
+  assert.equal(archRaceRes.ok, false);
+  assert.equal(archRaceRes.persisted, false);
+  assert.equal(archRaceRes.outcome, 'FAILED');
+  assert.equal(archRaceRes.errorCode, 'TARGET_INVALIDATED');
+  assert.deepEqual(
+    env.memoryService.getClaimVerificationsByEvidenceId(env.adminAlpha, supEv.id, { includeStale: true }),
+    []
+  );
+});

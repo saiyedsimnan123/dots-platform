@@ -322,6 +322,7 @@ export type VerificationFailureCode =
   | 'TOOL_CALL_PROHIBITED'
   | 'NO_EVIDENCE_SNIPPET'
   | 'BATCH_LIMIT_EXCEEDED'
+  | 'TARGET_INVALIDATED'
   | 'PROVIDER_ERROR';
 
 export class VerificationFailureError extends Error {
@@ -1026,6 +1027,23 @@ export class EvidenceVerificationEngine {
     const promptPolicyHash = this.verifier?.promptPolicyHash ?? VERIFICATION_PROMPT_POLICY_HASH;
     const now = new Date().toISOString();
 
+    // 1b. Lifecycle guard: prevent verifying archived, superseded, or invalidated associations
+    const targetState = this.memoryRepo.checkVerificationTargetState(claim.id, evidence.id, verifiedCaller.scope);
+    if (!targetState.eligible) {
+      return this.buildFailureResult({
+        claimId,
+        evidenceId,
+        outcome: 'FAILED',
+        errorCode: 'TARGET_INVALIDATED',
+        failureReason: targetState.reason ?? 'Verification target memory or association has been invalidated.',
+        verifierId,
+        verifierVersion,
+        promptPolicyVersion,
+        promptPolicyHash,
+        timestamp: now
+      });
+    }
+
     // 2. Check evidence snippet availability
     if (!evidence.snippet || evidence.snippet.trim() === '') {
       return this.buildFailureResult({
@@ -1498,8 +1516,10 @@ export class EvidenceVerificationEngine {
       });
     }
 
-    // 4. Transactional Persistence (revalidating claim & evidence scope inside transaction)
-    const persistedRecord = this.memoryRepo.transaction(() => {
+    // 4. Transactional Persistence (revalidating claim, evidence, and active lifecycle inside transaction)
+    const txOutcome = this.memoryRepo.transaction(():
+      | { readonly kind: 'persisted'; readonly record: ClaimEvidenceVerification }
+      | { readonly kind: 'invalidated'; readonly reason: string } => {
       const currentClaim = this.memoryRepo.getClaimById(claim.id, caller.scope);
       if (!currentClaim) {
         throw new MemoryNotFoundError(claim.id, { entity: 'claim' });
@@ -1507,6 +1527,17 @@ export class EvidenceVerificationEngine {
       const currentEvidence = this.memoryRepo.getEvidenceById(evidence.id, caller.scope);
       if (!currentEvidence) {
         throw new MemoryNotFoundError(evidence.id, { entity: 'evidence' });
+      }
+      const targetState = this.memoryRepo.checkVerificationTargetState(
+        currentClaim.id,
+        currentEvidence.id,
+        caller.scope
+      );
+      if (!targetState.eligible) {
+        return {
+          kind: 'invalidated',
+          reason: targetState.reason ?? 'Verification target memory or association was invalidated while verification was in flight.'
+        };
       }
 
       const record = this.memoryRepo.addClaimVerification({
@@ -1544,8 +1575,25 @@ export class EvidenceVerificationEngine {
         reviewRecommended: record.reviewRecommended
       });
 
-      return record;
+      return { kind: 'persisted', record };
     });
+
+    if (txOutcome.kind === 'invalidated') {
+      return this.buildFailureResult({
+        claimId: claim.id,
+        evidenceId: evidence.id,
+        outcome: 'FAILED',
+        errorCode: 'TARGET_INVALIDATED',
+        failureReason: txOutcome.reason,
+        verifierId: verifier.verifierId,
+        verifierVersion: verifier.verifierVersion,
+        promptPolicyVersion: verifier.promptPolicyVersion,
+        promptPolicyHash: verifier.promptPolicyHash,
+        timestamp: now
+      });
+    }
+
+    const persistedRecord = txOutcome.record;
 
     this.lastUnavailableIssue = undefined;
 

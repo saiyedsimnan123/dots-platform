@@ -120,6 +120,14 @@ function parseOptionalBool(raw: string | null, name: string): boolean | undefine
   throw new ValidationError(`Query parameter '${name}' must be a boolean.`);
 }
 
+function decodePathParam(encoded: string): string {
+  try {
+    return decodeURIComponent(encoded);
+  } catch {
+    throw new ValidationError('Malformed URL path parameter.');
+  }
+}
+
 export class DotsHttpServer {
   private readonly runtime: DotsRuntime;
   private readonly host: string;
@@ -380,7 +388,7 @@ export class DotsHttpServer {
 
     let match = /^\/api\/tasks\/([^/]+)$/.exec(pathname);
     if (match && method === 'GET') {
-      const taskId = decodeURIComponent(match[1]!);
+      const taskId = decodePathParam(match[1]!);
       const details = this.runtime.getTaskDetails(caller, taskId);
       this.sendJson(res, 200, details);
       return;
@@ -388,7 +396,7 @@ export class DotsHttpServer {
 
     match = /^\/api\/tasks\/([^/]+)\/status$/.exec(pathname);
     if (match && method === 'GET') {
-      const taskId = decodeURIComponent(match[1]!);
+      const taskId = decodePathParam(match[1]!);
       const details = this.runtime.getTaskDetails(caller, taskId);
       this.sendJson(res, 200, {
         taskId: details.task.id,
@@ -403,7 +411,7 @@ export class DotsHttpServer {
 
     match = /^\/api\/tasks\/([^/]+)\/result$/.exec(pathname);
     if (match && method === 'GET') {
-      const taskId = decodeURIComponent(match[1]!);
+      const taskId = decodePathParam(match[1]!);
       const result = this.runtime.getTaskResult(caller, taskId);
       this.sendJson(res, 200, { result });
       return;
@@ -411,7 +419,7 @@ export class DotsHttpServer {
 
     match = /^\/api\/tasks\/([^/]+)\/audit$/.exec(pathname);
     if (match && method === 'GET') {
-      const taskId = decodeURIComponent(match[1]!);
+      const taskId = decodePathParam(match[1]!);
       const details = this.runtime.getTaskDetails(caller, taskId);
       this.sendJson(res, 200, { taskId, events: details.auditEvents, count: details.auditEvents.length });
       return;
@@ -420,7 +428,7 @@ export class DotsHttpServer {
     match = /^\/api\/tasks\/([^/]+)\/run$/.exec(pathname);
     if (match && method === 'POST') {
       await this.readOptionalJsonObject(req);
-      const taskId = decodeURIComponent(match[1]!);
+      const taskId = decodePathParam(match[1]!);
       const task = await this.runtime.runTask(caller, taskId);
       this.sendJson(res, 200, { task });
       return;
@@ -429,7 +437,7 @@ export class DotsHttpServer {
     match = /^\/api\/tasks\/([^/]+)\/cancel$/.exec(pathname);
     if (match && method === 'POST') {
       const body = await this.readOptionalJsonObject(req);
-      const taskId = decodeURIComponent(match[1]!);
+      const taskId = decodePathParam(match[1]!);
       const reason = typeof body.reason === 'string' ? body.reason : undefined;
       const task = this.runtime.cancelTask(caller, taskId, reason);
       this.sendJson(res, 200, { task });
@@ -467,7 +475,7 @@ export class DotsHttpServer {
 
     match = /^\/api\/approvals\/([^/]+)\/decide$/.exec(pathname);
     if (match && method === 'POST') {
-      const approvalId = decodeURIComponent(match[1]!);
+      const approvalId = decodePathParam(match[1]!);
       const body = await this.readJsonObject(req);
       const decision = body.decision as 'APPROVED' | 'REJECTED';
       const resume = body.resume === undefined ? true : Boolean(body.resume);
@@ -578,7 +586,7 @@ export class DotsHttpServer {
 
     match = /^\/api\/memories\/([^/]+)$/.exec(pathname);
     if (match && method === 'GET') {
-      const id = decodeURIComponent(match[1]!);
+      const id = decodePathParam(match[1]!);
       const memory = this.runtime.memoryService.getMemoryById(caller, id);
       if (!memory) {
         throw new MemoryNotFoundError(id);
@@ -588,7 +596,7 @@ export class DotsHttpServer {
     }
 
     if (match && method === 'PATCH') {
-      const id = decodeURIComponent(match[1]!);
+      const id = decodePathParam(match[1]!);
       const body = await this.readJsonObject(req);
       if (body.status === 'SUPERSEDED') {
         throw new ValidationError("Direct status transition to 'SUPERSEDED' is not permitted via update.");
@@ -617,7 +625,7 @@ export class DotsHttpServer {
     }
 
     if (match && method === 'DELETE') {
-      const id = decodeURIComponent(match[1]!);
+      const id = decodePathParam(match[1]!);
       const deleted = this.runtime.memoryService.deleteMemory(caller, id);
       this.sendJson(res, 200, { deleted });
       return;
@@ -626,7 +634,7 @@ export class DotsHttpServer {
     match = /^\/api\/memories\/([^/]+)\/archive$/.exec(pathname);
     if (match && method === 'POST') {
       await this.readOptionalJsonObject(req);
-      const id = decodeURIComponent(match[1]!);
+      const id = decodePathParam(match[1]!);
       const memory = this.runtime.memoryService.archiveMemory(caller, id);
       this.sendJson(res, 200, { memory });
       return;
@@ -634,7 +642,7 @@ export class DotsHttpServer {
 
     match = /^\/api\/memories\/([^/]+)\/decide$/.exec(pathname);
     if (match && method === 'POST') {
-      const id = decodeURIComponent(match[1]!);
+      const id = decodePathParam(match[1]!);
       const body = await this.readJsonObject(req);
       const memory = this.runtime.memoryService.decideProposal(caller, {
         memoryId: id,
@@ -647,7 +655,7 @@ export class DotsHttpServer {
 
     match = /^\/api\/memories\/([^/]+)\/conflicts$/.exec(pathname);
     if (match && method === 'GET') {
-      const memoryId = decodeURIComponent(match[1]!);
+      const memoryId = decodePathParam(match[1]!);
       const claimId = url.searchParams.get('claimId')?.trim() || undefined;
       const conflictType = (url.searchParams.get('conflictType')?.trim() || undefined) as ClaimConflictType | undefined;
       const includeHistorical = parseOptionalBool(url.searchParams.get('includeHistorical'), 'includeHistorical');
@@ -683,7 +691,7 @@ export class DotsHttpServer {
 
     match = /^\/api\/schedules\/([^/]+)$/.exec(pathname);
     if (match && method === 'GET') {
-      const scheduleId = decodeURIComponent(match[1]!);
+      const scheduleId = decodePathParam(match[1]!);
       const schedule = this.runtime.getSchedule(caller, scheduleId);
       this.sendJson(res, 200, { schedule });
       return;
@@ -691,7 +699,7 @@ export class DotsHttpServer {
 
     match = /^\/api\/schedules\/([^/]+)\/occurrences$/.exec(pathname);
     if (match && method === 'GET') {
-      const scheduleId = decodeURIComponent(match[1]!);
+      const scheduleId = decodePathParam(match[1]!);
       const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit') ?? 50;
       const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset') ?? 0;
       const occurrences = this.runtime.listScheduleOccurrences(caller, scheduleId, limit, offset);
@@ -702,7 +710,7 @@ export class DotsHttpServer {
     match = /^\/api\/schedules\/([^/]+)\/pause$/.exec(pathname);
     if (match && method === 'POST') {
       const body = await this.readOptionalJsonObject(req);
-      const scheduleId = decodeURIComponent(match[1]!);
+      const scheduleId = decodePathParam(match[1]!);
       const reason = typeof body.reason === 'string' ? body.reason : undefined;
       const schedule = this.runtime.pauseSchedule(caller, scheduleId, reason);
       this.sendJson(res, 200, { schedule });
@@ -712,7 +720,7 @@ export class DotsHttpServer {
     match = /^\/api\/schedules\/([^/]+)\/resume$/.exec(pathname);
     if (match && method === 'POST') {
       await this.readOptionalJsonObject(req);
-      const scheduleId = decodeURIComponent(match[1]!);
+      const scheduleId = decodePathParam(match[1]!);
       const schedule = this.runtime.resumeSchedule(caller, scheduleId);
       this.sendJson(res, 200, { schedule });
       return;
@@ -721,7 +729,7 @@ export class DotsHttpServer {
     match = /^\/api\/schedules\/([^/]+)\/cancel$/.exec(pathname);
     if (match && method === 'POST') {
       await this.readOptionalJsonObject(req);
-      const scheduleId = decodeURIComponent(match[1]!);
+      const scheduleId = decodePathParam(match[1]!);
       const schedule = this.runtime.cancelSchedule(caller, scheduleId);
       this.sendJson(res, 200, { schedule });
       return;
@@ -758,7 +766,7 @@ export class DotsHttpServer {
     match = /^\/api\/conversations\/([^/]+)\/archive$/.exec(pathname);
     if (match && method === 'POST') {
       await this.readOptionalJsonObject(req);
-      const conversationId = decodeURIComponent(match[1]!);
+      const conversationId = decodePathParam(match[1]!);
       const conversation = this.runtime.archiveConversation(caller, conversationId);
       this.sendJson(res, 200, { conversation: toPublicConversationView(conversation) });
       return;
@@ -766,7 +774,7 @@ export class DotsHttpServer {
 
     match = /^\/api\/conversations\/([^/]+)\/messages$/.exec(pathname);
     if (match && method === 'POST') {
-      const conversationId = decodeURIComponent(match[1]!);
+      const conversationId = decodePathParam(match[1]!);
       const body = await this.readJsonObject(req);
       if (!body.content || typeof body.content !== 'string' || (body.content as string).trim() === '') {
         throw new ValidationError("Field 'content' must be a non-empty string.");
@@ -792,7 +800,7 @@ export class DotsHttpServer {
 
     match = /^\/api\/conversations\/([^/]+)\/messages$/.exec(pathname);
     if (match && method === 'GET') {
-      const conversationId = decodeURIComponent(match[1]!);
+      const conversationId = decodePathParam(match[1]!);
       const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
       const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
       const orderParam = url.searchParams.get('order')?.trim().toUpperCase();
@@ -807,7 +815,7 @@ export class DotsHttpServer {
 
     match = /^\/api\/conversations\/([^/]+)$/.exec(pathname);
     if (match && method === 'GET') {
-      const conversationId = decodeURIComponent(match[1]!);
+      const conversationId = decodePathParam(match[1]!);
       const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
       const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
       const conversation = this.runtime.getConversation(caller, conversationId);
@@ -822,7 +830,7 @@ export class DotsHttpServer {
 
     match = /^\/api\/conversations\/([^/]+)$/.exec(pathname);
     if (match && method === 'PATCH') {
-      const conversationId = decodeURIComponent(match[1]!);
+      const conversationId = decodePathParam(match[1]!);
       const body = await this.readJsonObject(req);
       const conversation = this.runtime.updateConversation(caller, conversationId, {
         title: typeof body.title === 'string' ? body.title : undefined,
@@ -838,7 +846,7 @@ export class DotsHttpServer {
 
     match = /^\/api\/conversations\/([^/]+)$/.exec(pathname);
     if (match && method === 'DELETE') {
-      const conversationId = decodeURIComponent(match[1]!);
+      const conversationId = decodePathParam(match[1]!);
       const hard = parseOptionalBool(url.searchParams.get('hard'), 'hard') === true;
       if (hard) {
         const deleted = this.runtime.deleteConversation(caller, conversationId);

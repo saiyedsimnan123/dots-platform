@@ -453,19 +453,22 @@ export class MemoryRepository {
     let sql = `SELECT * FROM memories WHERE ${conditions.join(' AND ')} ORDER BY priority DESC, created_at DESC, key ASC`;
 
     if (filter.limit !== undefined) {
-      if (typeof filter.limit !== 'number' || filter.limit < 1) {
+      if (typeof filter.limit !== 'number' || !Number.isInteger(filter.limit) || filter.limit < 1) {
         throw new ValidationError('Limit must be a positive integer.');
       }
       sql += ' LIMIT ?';
       params.push(filter.limit);
+    }
 
-      if (filter.offset !== undefined) {
-        if (typeof filter.offset !== 'number' || filter.offset < 0) {
-          throw new ValidationError('Offset must be a non-negative integer.');
-        }
-        sql += ' OFFSET ?';
-        params.push(filter.offset);
+    if (filter.offset !== undefined) {
+      if (typeof filter.offset !== 'number' || !Number.isInteger(filter.offset) || filter.offset < 0) {
+        throw new ValidationError('Offset must be a non-negative integer.');
       }
+      if (filter.limit === undefined) {
+        sql += ' LIMIT -1';
+      }
+      sql += ' OFFSET ?';
+      params.push(filter.offset);
     }
 
     const stmt = this.db.prepare(sql);
@@ -1380,19 +1383,22 @@ export class MemoryRepository {
     let sql = `SELECT * FROM memory_claims WHERE ${conditions.join(' AND ')} ORDER BY created_at ASC, id ASC`;
 
     if (filter.limit !== undefined) {
-      if (typeof filter.limit !== 'number' || filter.limit < 1) {
+      if (typeof filter.limit !== 'number' || !Number.isInteger(filter.limit) || filter.limit < 1) {
         throw new ValidationError('Limit must be a positive integer.');
       }
       sql += ' LIMIT ?';
       params.push(filter.limit);
+    }
 
-      if (filter.offset !== undefined) {
-        if (typeof filter.offset !== 'number' || filter.offset < 0) {
-          throw new ValidationError('Offset must be a non-negative integer.');
-        }
-        sql += ' OFFSET ?';
-        params.push(filter.offset);
+    if (filter.offset !== undefined) {
+      if (typeof filter.offset !== 'number' || !Number.isInteger(filter.offset) || filter.offset < 0) {
+        throw new ValidationError('Offset must be a non-negative integer.');
       }
+      if (filter.limit === undefined) {
+        sql += ' LIMIT -1';
+      }
+      sql += ' OFFSET ?';
+      params.push(filter.offset);
     }
 
     const stmt = this.db.prepare(sql);
@@ -1615,6 +1621,59 @@ export class MemoryRepository {
     ) as unknown as ClaimVerificationDbRow | undefined;
 
     return row ? this.mapClaimVerificationRow(row) : null;
+  }
+
+  /**
+   * Checks whether a (claimId, evidenceId) target inside scope remains eligible to accept a CURRENT verification:
+   * - Backing memory must exist in scope and not be ARCHIVED or SUPERSEDED.
+   * - If claim_evidence_associations exist for (claimId, evidenceId) in scope, at least one must remain ACTIVE.
+   */
+  public checkVerificationTargetState(
+    claimId: string,
+    evidenceId: string,
+    scope: ScopeIdentifier
+  ): {
+    readonly eligible: boolean;
+    readonly reason?: string;
+  } {
+    this.validateScope(scope.scopeType, scope.scopeId);
+    const ev = this.getEvidenceById(evidenceId.trim(), scope);
+    if (!ev) {
+      return {
+        eligible: false,
+        reason: `Evidence '${evidenceId}' was not found in scope '${scope.scopeType}:${scope.scopeId}'.`
+      };
+    }
+
+    const mem = this.getMemoryById(ev.memoryId, scope);
+    if (!mem) {
+      return {
+        eligible: false,
+        reason: `Backing memory '${ev.memoryId}' was not found in scope '${scope.scopeType}:${scope.scopeId}'.`
+      };
+    }
+
+    if (mem.status === 'ARCHIVED' || mem.status === 'SUPERSEDED') {
+      return {
+        eligible: false,
+        reason: `Backing memory '${mem.id}' is '${mem.status}' and cannot receive new CURRENT verifications.`
+      };
+    }
+
+    const assocRows = this.db.prepare(`
+      SELECT status
+      FROM claim_evidence_associations
+      WHERE claim_id = ? AND evidence_id = ? AND scope_type = ? AND scope_id = ?
+    `).all(claimId.trim(), evidenceId.trim(), scope.scopeType, scope.scopeId) as Array<{ status: string }>;
+
+    if (assocRows.length > 0 && !assocRows.some((r) => r.status === 'ACTIVE')) {
+      return {
+        eligible: false,
+        reason: `Association between claim '${claimId}' and evidence '${evidenceId}' has been invalidated.`
+      };
+    }
+
+    return { eligible: true };
   }
 
   /**
