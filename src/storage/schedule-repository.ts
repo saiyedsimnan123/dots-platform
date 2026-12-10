@@ -264,6 +264,118 @@ export class ScheduleRepository {
     return this.getScheduleById(id)!;
   }
 
+  public updateScheduleConfig(
+    id: string,
+    updates: {
+      readonly name?: string;
+      readonly goal?: string;
+      readonly scheduleType?: ScheduleType;
+      readonly runAt?: string | null;
+      readonly intervalMs?: number | null;
+      readonly cronExpression?: string | null;
+      readonly timezone?: string;
+      readonly priority?: number;
+      readonly maintenanceConfigJson?: string | null;
+      readonly maxRetries?: number;
+      readonly retryBackoffMs?: number;
+      readonly executionTimeoutMs?: number;
+      readonly missedRunPolicy?: MissedRunPolicy;
+      readonly maxConsecutiveFailures?: number;
+      readonly metadataJson?: string | null;
+      readonly nextRunAt?: string | null;
+      readonly updatedAt?: string;
+    }
+  ): Schedule {
+    const now = updates.updatedAt ?? new Date().toISOString();
+    const setClauses: string[] = ['updated_at = ?'];
+    const params: Array<string | number | null> = [now];
+
+    if (updates.name !== undefined) {
+      setClauses.push('name = ?');
+      params.push(updates.name);
+    }
+    if (updates.goal !== undefined) {
+      setClauses.push('goal = ?');
+      params.push(updates.goal);
+    }
+    if (updates.scheduleType !== undefined) {
+      setClauses.push('schedule_type = ?');
+      params.push(updates.scheduleType);
+    }
+    if ('runAt' in updates) {
+      setClauses.push('run_at = ?');
+      params.push(updates.runAt ?? null);
+    }
+    if ('intervalMs' in updates) {
+      setClauses.push('interval_ms = ?');
+      params.push(updates.intervalMs ?? null);
+    }
+    if ('cronExpression' in updates) {
+      setClauses.push('cron_expression = ?');
+      params.push(updates.cronExpression ?? null);
+    }
+    if (updates.timezone !== undefined) {
+      setClauses.push('timezone = ?');
+      params.push(updates.timezone);
+    }
+    if (updates.priority !== undefined) {
+      setClauses.push('priority = ?');
+      params.push(updates.priority);
+    }
+    if ('maintenanceConfigJson' in updates) {
+      setClauses.push('maintenance_config_json = ?');
+      params.push(updates.maintenanceConfigJson ?? null);
+    }
+    if (updates.maxRetries !== undefined) {
+      setClauses.push('max_retries = ?');
+      params.push(updates.maxRetries);
+    }
+    if (updates.retryBackoffMs !== undefined) {
+      setClauses.push('retry_backoff_ms = ?');
+      params.push(updates.retryBackoffMs);
+    }
+    if (updates.executionTimeoutMs !== undefined) {
+      setClauses.push('execution_timeout_ms = ?');
+      params.push(updates.executionTimeoutMs);
+    }
+    if (updates.missedRunPolicy !== undefined) {
+      setClauses.push('missed_run_policy = ?');
+      params.push(updates.missedRunPolicy);
+    }
+    if (updates.maxConsecutiveFailures !== undefined) {
+      setClauses.push('max_consecutive_failures = ?');
+      params.push(updates.maxConsecutiveFailures);
+    }
+    if ('metadataJson' in updates) {
+      setClauses.push('metadata_json = ?');
+      params.push(updates.metadataJson ?? null);
+    }
+    if ('nextRunAt' in updates) {
+      setClauses.push('next_run_at = ?');
+      params.push(updates.nextRunAt ?? null);
+    }
+
+    const res = this.db.prepare(`
+      UPDATE schedules
+      SET ${setClauses.join(', ')}
+      WHERE id = ? AND status IN ('ACTIVE', 'PAUSED')
+    `).run(...params, id);
+
+    if (res.changes === 0) {
+      const existing = this.getScheduleById(id);
+      if (!existing) {
+        throw new ScheduleNotFoundError(id);
+      }
+      throw new ScheduleConflictError(
+        `Cannot update schedule '${id}' in terminal status '${existing.status}'.`,
+        id,
+        { currentStatus: existing.status }
+      );
+    }
+
+    return this.getScheduleById(id)!;
+  }
+
   public advanceNextRunAt(id: string, nextRunAt: string | null, updatedAt?: string): Schedule {
     const now = updatedAt ?? new Date().toISOString();
     const result = this.db.prepare(`

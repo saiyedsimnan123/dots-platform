@@ -22,11 +22,15 @@ import type {
   ListSchedulesFilter,
   MemoryMaintenanceConfig,
   MissedRunPolicy,
+  ProactiveScanScheduleConfig,
+  RemediationMaintenanceConfig,
   Schedule,
   ScheduleOccurrence,
-  Task
+  Task,
+  UpdateScheduleInput
 } from '../domain/types.ts';
 import {
+  LeaseFencingError,
   ScheduleConflictError,
   ScheduleNotFoundError,
   SecurityViolationError,
@@ -36,6 +40,7 @@ import { TaskStateMachine } from '../domain/state-machine.ts';
 import type { TaskRepository } from '../storage/task-repository.ts';
 import type { AuditRepository } from '../storage/audit-repository.ts';
 import type { ScheduleRepository } from '../storage/schedule-repository.ts';
+import type { WorkerLeaseRepository } from '../storage/worker-lease-repository.ts';
 import type { MemoryAuthorizer } from '../security/memory-authorizer.ts';
 import { validateScope } from '../security/memory-authorizer.ts';
 import type { HostMemoryAuthority } from '../security/host-authority.ts';
@@ -46,6 +51,11 @@ import { CrashRecoveryEngine } from '../storage/recovery.ts';
 import { defaultSecretScrubber } from '../model/secret-scrubber.ts';
 import { computeNextCronRun, evaluateCronWindow, parseCronExpression, validateTimezone } from './cron.ts';
 import { validateMaintenanceConfig, type MemoryMaintenanceService } from '../memory/memory-maintenance-service.ts';
+import {
+  validateProactiveScanConfig,
+  validateRemediationMaintenanceConfig,
+  type MemoryRemediationService
+} from '../memory/memory-remediation-service.ts';
 
 export interface SchedulerFaultHooks {
   readonly afterClaim?: (occurrence: ScheduleOccurrence) => void;
@@ -61,6 +71,8 @@ export interface TaskSchedulerOptions {
   readonly authorizer: MemoryAuthorizer;
   readonly hostAuthority: HostMemoryAuthority;
   readonly maintenanceService?: MemoryMaintenanceService;
+  readonly remediationService?: MemoryRemediationService;
+  readonly workerLeaseRepo?: WorkerLeaseRepository;
   readonly logger?: OperationalLogger;
   readonly eventBus?: RuntimeEventBus;
   readonly pollIntervalMs?: number;
@@ -96,6 +108,8 @@ export class TaskScheduler {
   private readonly authorizer: MemoryAuthorizer;
   private readonly hostAuthority: HostMemoryAuthority;
   private readonly maintenanceService?: MemoryMaintenanceService;
+  private readonly remediationService?: MemoryRemediationService;
+  private readonly workerLeaseRepo?: WorkerLeaseRepository;
   private readonly logger?: OperationalLogger;
   private readonly eventBus?: RuntimeEventBus;
   private readonly pollIntervalMs: number;
@@ -124,6 +138,8 @@ export class TaskScheduler {
     this.authorizer = options.authorizer;
     this.hostAuthority = options.hostAuthority;
     this.maintenanceService = options.maintenanceService;
+    this.remediationService = options.remediationService;
+    this.workerLeaseRepo = options.workerLeaseRepo;
     this.logger = options.logger;
     this.eventBus = options.eventBus;
     this.pollIntervalMs = Math.max(100, options.pollIntervalMs ?? 1000);
@@ -203,13 +219,22 @@ export class TaskScheduler {
     }
 
     const jobKind: BackgroundJobKind = input.jobKind ?? 'AGENT_TASK';
-    if (jobKind !== 'AGENT_TASK' && jobKind !== 'MEMORY_MAINTENANCE') {
+    if (
+      jobKind !== 'AGENT_TASK' &&
+      jobKind !== 'MEMORY_MAINTENANCE' &&
+      jobKind !== 'PROACTIVE_REMEDIATION_SCAN' &&
+      jobKind !== 'REMEDIATION_MAINTENANCE'
+    ) {
       throw new ValidationError(`Unsupported jobKind '${String(input.jobKind)}'.`);
     }
 
     const maintenanceConfig = jobKind === 'MEMORY_MAINTENANCE'
       ? validateMaintenanceConfig(input.maintenanceConfig)
-      : undefined;
+      : jobKind === 'PROACTIVE_REMEDIATION_SCAN'
+        ? validateProactiveScanConfig(input.proactiveScanConfig)
+        : jobKind === 'REMEDIATION_MAINTENANCE'
+          ? validateRemediationMaintenanceConfig(input.remediationMaintenanceConfig)
+          : undefined;
 
     const maxRetries = input.maxRetries ?? 0;
     if (!Number.isInteger(maxRetries) || maxRetries < 0 || maxRetries > 20) {
@@ -223,7 +248,10 @@ export class TaskScheduler {
     if (!Number.isInteger(executionTimeoutMs) || executionTimeoutMs < 100 || executionTimeoutMs > 3_600_000) {
       throw new ValidationError('executionTimeoutMs must be an integer between 100 and 3600000.');
     }
-    const requireApproval = Boolean(input.requireApproval || maintenanceConfig?.proposeArchiveForStale);
+    const requireApproval = Boolean(
+      input.requireApproval ||
+      (jobKind === 'MEMORY_MAINTENANCE' && (maintenanceConfig as MemoryMaintenanceConfig | undefined)?.proposeArchiveForStale)
+    );
     const initialStatus = input.active === false ? 'PAUSED' : 'ACTIVE';
 
     let runAt: string | null = null;
@@ -475,6 +503,167 @@ export class TaskScheduler {
 
   public activateSchedule(caller: CallerContext, scheduleId: string, now: Date = new Date()): Schedule {
     return this.resumeSchedule(caller, scheduleId, now);
+  }
+
+  public updateSchedule(
+    caller: CallerContext,
+    scheduleId: string,
+    input: UpdateScheduleInput,
+    now: Date = new Date()
+  ): Schedule {
+    const verified = this.verifyCaller(caller, 'WRITE');
+    const existing = this.getSchedule(caller, scheduleId);
+    this.assertScheduleOwnershipOrAdmin(existing, verified, 'update');
+
+    if (existing.status === 'CANCELLED' || existing.status === 'COMPLETED') {
+      throw new ScheduleConflictError(
+        `Cannot update schedule '${scheduleId}' in terminal status '${existing.status}'.`,
+        scheduleId,
+        { currentStatus: existing.status }
+      );
+    }
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new ValidationError('UpdateScheduleInput must be an object.');
+    }
+
+    const name = input.name !== undefined ? input.name.trim() : undefined;
+    if (name !== undefined && name === '') {
+      throw new ValidationError('Schedule name must not be empty.');
+    }
+    const goal = input.goal !== undefined ? input.goal.trim() : undefined;
+    if (goal !== undefined && goal === '') {
+      throw new ValidationError('Schedule goal must not be empty.');
+    }
+
+    const scheduleType = input.scheduleType ?? existing.scheduleType;
+    if (scheduleType !== 'ONE_TIME' && scheduleType !== 'INTERVAL' && scheduleType !== 'CRON') {
+      throw new ValidationError(`Unsupported scheduleType '${String(scheduleType)}'.`);
+    }
+
+    const timezone = input.timezone !== undefined
+      ? validateTimezone(input.timezone)
+      : (existing.timezone ?? 'UTC');
+
+    const priority = input.priority;
+    if (priority !== undefined && (!Number.isInteger(priority) || priority < 0 || priority > 100)) {
+      throw new ValidationError('Schedule priority must be an integer between 0 and 100.');
+    }
+    const maxFailures = input.maxConsecutiveFailures;
+    if (maxFailures !== undefined && (!Number.isInteger(maxFailures) || maxFailures < 1 || maxFailures > 100)) {
+      throw new ValidationError('maxConsecutiveFailures must be an integer between 1 and 100.');
+    }
+    const maxRetries = input.maxRetries;
+    if (maxRetries !== undefined && (!Number.isInteger(maxRetries) || maxRetries < 0 || maxRetries > 20)) {
+      throw new ValidationError('maxRetries must be an integer between 0 and 20.');
+    }
+    const retryBackoffMs = input.retryBackoffMs;
+    if (retryBackoffMs !== undefined && (!Number.isInteger(retryBackoffMs) || retryBackoffMs < 100 || retryBackoffMs > 3_600_000)) {
+      throw new ValidationError('retryBackoffMs must be an integer between 100 and 3600000.');
+    }
+    const executionTimeoutMs = input.executionTimeoutMs;
+    if (executionTimeoutMs !== undefined && (!Number.isInteger(executionTimeoutMs) || executionTimeoutMs < 100 || executionTimeoutMs > 3_600_000)) {
+      throw new ValidationError('executionTimeoutMs must be an integer between 100 and 3600000.');
+    }
+    const missedRunPolicy = input.missedRunPolicy;
+    if (missedRunPolicy !== undefined && missedRunPolicy !== 'SKIP' && missedRunPolicy !== 'RUN_ONCE') {
+      throw new ValidationError(`Invalid missedRunPolicy '${String(missedRunPolicy)}'.`);
+    }
+
+    let maintenanceConfigJson: string | null | undefined;
+    if (existing.jobKind === 'MEMORY_MAINTENANCE' && input.maintenanceConfig !== undefined) {
+      maintenanceConfigJson = JSON.stringify(validateMaintenanceConfig(input.maintenanceConfig));
+    } else if (existing.jobKind === 'PROACTIVE_REMEDIATION_SCAN' && input.proactiveScanConfig !== undefined) {
+      maintenanceConfigJson = JSON.stringify(validateProactiveScanConfig(input.proactiveScanConfig));
+    } else if (existing.jobKind === 'REMEDIATION_MAINTENANCE' && input.remediationMaintenanceConfig !== undefined) {
+      maintenanceConfigJson = JSON.stringify(validateRemediationMaintenanceConfig(input.remediationMaintenanceConfig));
+    }
+
+    let runAt: string | null | undefined;
+    let intervalMs: number | null | undefined;
+    let cronExpression: string | null | undefined;
+    let nextRunAt: string | null | undefined;
+
+    const timingChanged =
+      input.scheduleType !== undefined ||
+      input.runAt !== undefined ||
+      input.intervalMs !== undefined ||
+      input.cronExpression !== undefined ||
+      input.timezone !== undefined ||
+      input.startAt !== undefined;
+
+    if (timingChanged) {
+      if (scheduleType === 'ONE_TIME') {
+        const nextRunIso = input.runAt !== undefined
+          ? parseIsoUtc(input.runAt, 'runAt').toISOString()
+          : (existing.runAt ?? parseIsoUtc(existing.nextRunAt, 'runAt').toISOString());
+        runAt = nextRunIso;
+        intervalMs = null;
+        cronExpression = null;
+        nextRunAt = nextRunIso;
+      } else if (scheduleType === 'INTERVAL') {
+        const nextInterval = input.intervalMs ?? existing.intervalMs;
+        if (typeof nextInterval !== 'number' || !Number.isInteger(nextInterval) || nextInterval < MIN_INTERVAL_MS) {
+          throw new ValidationError(`INTERVAL schedule requires integer intervalMs >= ${MIN_INTERVAL_MS}.`);
+        }
+        runAt = null;
+        intervalMs = nextInterval;
+        cronExpression = null;
+        nextRunAt = input.startAt !== undefined
+          ? parseIsoUtc(input.startAt, 'startAt').toISOString()
+          : new Date(now.getTime() + nextInterval).toISOString();
+      } else {
+        const nextExpr = input.cronExpression !== undefined
+          ? parseCronExpression(input.cronExpression).normalized
+          : parseCronExpression(existing.cronExpression ?? '').normalized;
+        const anchor = input.startAt !== undefined
+          ? new Date(parseIsoUtc(input.startAt, 'startAt').getTime() - 1000)
+          : now;
+        runAt = null;
+        intervalMs = null;
+        cronExpression = nextExpr;
+        nextRunAt = computeNextCronRun(nextExpr, anchor, timezone).toISOString();
+      }
+    }
+
+    const updated = this.scheduleRepo.db.transaction(() => {
+      const next = this.scheduleRepo.updateScheduleConfig(scheduleId, {
+        ...(name !== undefined ? { name } : {}),
+        ...(goal !== undefined ? { goal } : {}),
+        ...(input.scheduleType !== undefined ? { scheduleType } : {}),
+        ...(runAt !== undefined ? { runAt } : {}),
+        ...(intervalMs !== undefined ? { intervalMs } : {}),
+        ...(cronExpression !== undefined ? { cronExpression } : {}),
+        ...(input.timezone !== undefined ? { timezone } : {}),
+        ...(priority !== undefined ? { priority } : {}),
+        ...(maintenanceConfigJson !== undefined ? { maintenanceConfigJson } : {}),
+        ...(maxRetries !== undefined ? { maxRetries } : {}),
+        ...(retryBackoffMs !== undefined ? { retryBackoffMs } : {}),
+        ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
+        ...(missedRunPolicy !== undefined ? { missedRunPolicy } : {}),
+        ...(maxFailures !== undefined ? { maxConsecutiveFailures: maxFailures } : {}),
+        ...(input.metadata !== undefined ? { metadataJson: JSON.stringify(input.metadata) } : {}),
+        ...(nextRunAt !== undefined ? { nextRunAt } : {}),
+        updatedAt: now.toISOString()
+      });
+      this.appendSchedulerAudit('SCHEDULE_UPDATED', verified.actor === 'SYSTEM' ? 'SYSTEM' : 'USER', {
+        scheduleId: next.id,
+        timezone: next.timezone,
+        priority: next.priority,
+        nextRunAt: next.nextRunAt,
+        scopeType: next.scopeType,
+        scopeId: next.scopeId
+      });
+      return next;
+    });
+
+    this.eventBus?.emit({
+      type: 'schedule.updated',
+      scope: { scopeType: updated.scopeType, scopeId: updated.scopeId },
+      scheduleId: updated.id,
+      data: { schedule: updated }
+    });
+
+    return updated;
   }
 
   public cancelSchedule(caller: CallerContext, scheduleId: string): Schedule {
@@ -1132,6 +1321,120 @@ export class TaskScheduler {
 
         currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'EXECUTING', 'VERIFYING');
         finalTask = this.taskRepo.updateTaskStatus(currentTask.id, 'VERIFYING', 'COMPLETED');
+      } else if (schedule.jobKind === 'PROACTIVE_REMEDIATION_SCAN' || schedule.jobKind === 'REMEDIATION_MAINTENANCE') {
+        if (!this.remediationService) {
+          throw new ValidationError('MemoryRemediationService is not configured on TaskScheduler.');
+        }
+        if (currentTask.status === 'SUBMITTED') {
+          currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'SUBMITTED', 'PLANNING');
+          currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'PLANNING', 'EXECUTING');
+        } else if (currentTask.status === 'PLANNING') {
+          currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'PLANNING', 'EXECUTING');
+        }
+
+        const workerId = `sched-${schedule.id.slice(0, 8)}-${occ.id.slice(0, 8)}`;
+        const leaseResourceId = `schedule:${schedule.id}`;
+        let heldLease: { leaseToken: string; fencingToken: number } | null = null;
+        if (this.workerLeaseRepo) {
+          const acq = this.workerLeaseRepo.acquireLease({
+            resourceType: 'MAINTENANCE_SWEEP',
+            resourceId: leaseResourceId,
+            workerId,
+            leaseDurationMs: Math.max(5000, timeoutMs),
+            nowIso: now.toISOString()
+          });
+          if (!acq.acquired || !acq.lease) {
+            throw new LeaseFencingError(
+              `Schedule '${schedule.id}' skipped because another worker holds active lease on '${leaseResourceId}'.`,
+              schedule.id
+            );
+          }
+          heldLease = { leaseToken: acq.lease.leaseToken, fencingToken: acq.lease.fencingToken };
+        }
+
+        try {
+          // Strict non-escalating AGENT identity: may scan and create proposals, NEVER approve/mutate memories!
+          const agentCaller = this.authorizer.authorizeAgent({
+            taskId: currentTask.id,
+            agentId: schedule.jobKind === 'PROACTIVE_REMEDIATION_SCAN' ? 'scheduled-proactive-scan' : 'scheduled-remediation-maintenance'
+          });
+          const rawConfig = schedule.maintenanceConfigJson
+            ? (JSON.parse(schedule.maintenanceConfigJson) as Record<string, unknown>)
+            : {};
+
+          if (schedule.jobKind === 'PROACTIVE_REMEDIATION_SCAN') {
+            const scanCfg = rawConfig as ProactiveScanScheduleConfig;
+            await Promise.race([
+              Promise.resolve().then(() =>
+                this.remediationService!.runProactiveMonitor(agentCaller, {
+                  ...scanCfg,
+                  trigger: 'SCHEDULED',
+                  scheduleId: schedule.id,
+                  occurrenceId: occ.id,
+                  workerId,
+                  ...(heldLease ? { leaseToken: heldLease.leaseToken, fencingToken: heldLease.fencingToken, leaseResourceId } : {}),
+                  now
+                })
+              ),
+              timeoutPromise
+            ]);
+          } else {
+            const maintCfg = rawConfig as RemediationMaintenanceConfig;
+            await Promise.race([
+              Promise.resolve().then(() =>
+                this.remediationService!.runRemediationMaintenance(agentCaller, {
+                  config: maintCfg,
+                  scheduleId: schedule.id,
+                  workerId,
+                  ...(heldLease ? { leaseToken: heldLease.leaseToken, fencingToken: heldLease.fencingToken, leaseResourceId } : {}),
+                  now
+                })
+              ),
+              timeoutPromise
+            ]);
+          }
+
+          if (this.workerLeaseRepo && heldLease) {
+            this.workerLeaseRepo.assertValidLease({
+              resourceType: 'MAINTENANCE_SWEEP',
+              resourceId: leaseResourceId,
+              workerId,
+              leaseToken: heldLease.leaseToken,
+              fencingToken: heldLease.fencingToken,
+              nowIso: now.toISOString()
+            });
+          }
+
+          currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'EXECUTING', 'VERIFYING');
+          finalTask = this.taskRepo.updateTaskStatus(currentTask.id, 'VERIFYING', 'COMPLETED');
+        } catch (err) {
+          if (err instanceof LeaseFencingError || (err instanceof Error && err.name === 'LeaseLostError')) {
+            this.eventBus?.emit({
+              type: 'worker.lease_lost',
+              scope: { scopeType: schedule.scopeType, scopeId: schedule.scopeId },
+              scheduleId: schedule.id,
+              taskId: currentTask.id,
+              data: {
+                scheduleId: schedule.id,
+                occurrenceId: occ.id,
+                workerId,
+                reason: err instanceof Error ? err.message : String(err)
+              }
+            });
+          }
+          throw err;
+        } finally {
+          if (this.workerLeaseRepo && heldLease) {
+            this.workerLeaseRepo.releaseLease({
+              resourceType: 'MAINTENANCE_SWEEP',
+              resourceId: leaseResourceId,
+              workerId,
+              leaseToken: heldLease.leaseToken,
+              fencingToken: heldLease.fencingToken,
+              nowIso: now.toISOString()
+            });
+          }
+        }
       } else {
         finalTask = await Promise.race([
           this.coordinator.runToCompletion(currentTask.id),
@@ -1327,6 +1630,7 @@ export class TaskScheduler {
   private appendSchedulerAudit(
     eventType:
       | 'SCHEDULE_CREATED'
+      | 'SCHEDULE_UPDATED'
       | 'SCHEDULE_PAUSED'
       | 'SCHEDULE_RESUMED'
       | 'SCHEDULE_CANCELLED'

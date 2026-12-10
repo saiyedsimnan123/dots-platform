@@ -89,6 +89,7 @@ export type AuditEventType =
   | 'MEMORIES_PURGED'
   | 'MEMORY_EMBEDDINGS_SYNCED'
   | 'SCHEDULE_CREATED'
+  | 'SCHEDULE_UPDATED'
   | 'SCHEDULE_PAUSED'
   | 'SCHEDULE_RESUMED'
   | 'SCHEDULE_CANCELLED'
@@ -99,6 +100,13 @@ export type AuditEventType =
   | 'SCHEDULE_OCCURRENCE_SUCCEEDED'
   | 'SCHEDULE_OCCURRENCE_FAILED'
   | 'SCHEDULE_OCCURRENCE_RECOVERED'
+  | 'PROACTIVE_SCAN_STARTED'
+  | 'PROACTIVE_SCAN_COMPLETED'
+  | 'PROACTIVE_SCAN_FAILED'
+  | 'REMEDIATION_POLICY_UPDATED'
+  | 'REMEDIATION_PROPOSALS_EXPIRED'
+  | 'REMEDIATION_MAINTENANCE_COMPLETED'
+  | 'REMEDIATION_BATCH_DECIDED'
   | 'BACKGROUND_JOB_CREATED'
   | 'BACKGROUND_JOB_SCHEDULED'
   | 'BACKGROUND_JOB_STARTED'
@@ -935,7 +943,12 @@ export type ScheduleType = 'ONE_TIME' | 'INTERVAL' | 'CRON';
 export type ScheduleStatus = 'ACTIVE' | 'PAUSED' | 'COMPLETED' | 'CANCELLED';
 export type MissedRunPolicy = 'SKIP' | 'RUN_ONCE';
 export type OverlapPolicy = 'SKIP';
-export type BackgroundJobKind = 'AGENT_TASK' | 'MEMORY_MAINTENANCE' | 'MEMORY_REMEDIATION';
+export type BackgroundJobKind =
+  | 'AGENT_TASK'
+  | 'MEMORY_MAINTENANCE'
+  | 'MEMORY_REMEDIATION'
+  | 'PROACTIVE_REMEDIATION_SCAN'
+  | 'REMEDIATION_MAINTENANCE';
 export type OccurrenceStatus =
   | 'CLAIMED'
   | 'TASK_CREATED'
@@ -1009,6 +1022,8 @@ export interface CreateScheduleInput {
   readonly active?: boolean;
   readonly jobKind?: BackgroundJobKind;
   readonly maintenanceConfig?: MemoryMaintenanceConfig;
+  readonly proactiveScanConfig?: ProactiveScanScheduleConfig;
+  readonly remediationMaintenanceConfig?: RemediationMaintenanceConfig;
   readonly maxRetries?: number;
   readonly retryBackoffMs?: number;
   readonly executionTimeoutMs?: number;
@@ -1017,6 +1032,27 @@ export interface CreateScheduleInput {
   readonly missedRunPolicy?: MissedRunPolicy;
   readonly overlapPolicy?: OverlapPolicy;
   readonly maxConsecutiveFailures?: number;
+  readonly metadata?: Record<string, unknown>;
+}
+
+export interface UpdateScheduleInput {
+  readonly name?: string;
+  readonly goal?: string;
+  readonly scheduleType?: ScheduleType;
+  readonly runAt?: string;
+  readonly intervalMs?: number;
+  readonly cronExpression?: string;
+  readonly timezone?: string;
+  readonly priority?: number;
+  readonly maxRetries?: number;
+  readonly retryBackoffMs?: number;
+  readonly executionTimeoutMs?: number;
+  readonly startAt?: string;
+  readonly missedRunPolicy?: MissedRunPolicy;
+  readonly maxConsecutiveFailures?: number;
+  readonly maintenanceConfig?: MemoryMaintenanceConfig;
+  readonly proactiveScanConfig?: ProactiveScanScheduleConfig;
+  readonly remediationMaintenanceConfig?: RemediationMaintenanceConfig;
   readonly metadata?: Record<string, unknown>;
 }
 
@@ -1490,6 +1526,7 @@ export interface RemediationProposal {
   readonly evidenceId: string | null;
   readonly reportId: string | null;
   readonly scheduleId: string | null;
+  readonly scanRunId?: string | null;
   readonly backgroundJobId: string | null;
   readonly dedupKey: string;
   readonly reason: string;
@@ -1534,6 +1571,7 @@ export interface RemediationApprovalRecord {
   readonly reason: string | null;
   readonly consumedAt: string | null;
   readonly consumedByJobId: string | null;
+  readonly expiredAt?: string | null;
 }
 
 export interface RemediationHistoryEvent {
@@ -1577,23 +1615,224 @@ export interface ListRemediationsFilter {
   readonly offset?: number;
 }
 
+export interface ProactiveScanScheduleConfig {
+  readonly memoryIds?: readonly string[];
+  readonly staleAfterDays?: number;
+  readonly minConfidence?: number;
+  readonly minRepeatedFailures?: number;
+  readonly maxFindingsPerScan?: number;
+  readonly maxProposalsPerScan?: number;
+  readonly proposeRemediations?: boolean;
+  readonly includeStale?: boolean;
+}
+
+export interface RemediationMaintenanceConfig {
+  readonly expireStaleProposals?: boolean;
+  readonly recoverAbandonedExecutions?: boolean;
+  readonly cleanupExpiredLeases?: boolean;
+  readonly leaseRetentionMs?: number;
+  readonly executionAbandonmentTimeoutMs?: number;
+}
+
 export interface ProactiveMonitorOptions {
   readonly memoryIds?: readonly string[];
   readonly staleAfterDays?: number;
   readonly minConfidence?: number;
   readonly minRepeatedFailures?: number;
   readonly maxItems?: number;
+  readonly maxFindingsPerScan?: number;
+  readonly maxProposalsPerScan?: number;
   readonly proposeRemediations?: boolean;
   readonly includeStale?: boolean;
+  readonly trigger?: 'MANUAL' | 'SCHEDULED';
+  readonly scheduleId?: string | null;
+  readonly occurrenceId?: string | null;
+  readonly backgroundJobId?: string | null;
+  readonly workerId?: string | null;
+  readonly fencingToken?: number | null;
+  readonly leaseToken?: string | null;
+  readonly leaseResourceId?: string | null;
   readonly now?: Date;
 }
 
+export type ProactiveScanRunStatus = 'RUNNING' | 'COMPLETED' | 'PARTIAL' | 'FAILED';
+
+export interface ProactiveScanFindingRecord {
+  readonly memoryId: string;
+  readonly findingType: RemediationFindingType;
+  readonly actionType: RemediationActionType;
+  readonly severity: 'INFO' | 'LOW' | 'MEDIUM' | 'HIGH';
+  readonly reason: string;
+  readonly claimId?: string | null;
+  readonly evidenceId?: string | null;
+  readonly detectedAt: string;
+  readonly proposalId?: string | null;
+  readonly deduplicated?: boolean;
+}
+
+export interface ProactiveScanRun {
+  readonly id: string;
+  readonly scheduleId: string | null;
+  readonly occurrenceId: string | null;
+  readonly backgroundJobId: string | null;
+  readonly scopeType: MemoryScopeType;
+  readonly scopeId: string;
+  readonly trigger: 'MANUAL' | 'SCHEDULED';
+  readonly status: ProactiveScanRunStatus;
+  readonly requestedBy: string;
+  readonly workerId: string | null;
+  readonly fencingToken: number | null;
+  readonly scannedMemoriesCount: number;
+  readonly findingsCount: number;
+  readonly findingsByCategory: Record<string, number>;
+  readonly proposalsCreatedCount: number;
+  readonly proposalsDeduplicatedCount: number;
+  readonly partialFailureCount: number;
+  readonly errors: readonly string[];
+  readonly findings: readonly ProactiveScanFindingRecord[];
+  readonly reportId: string | null;
+  readonly startedAt: string;
+  readonly completedAt: string | null;
+  readonly durationMs: number | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ListProactiveScanRunsFilter {
+  readonly scopeType?: MemoryScopeType;
+  readonly scopeId?: string;
+  readonly scheduleId?: string;
+  readonly status?: ProactiveScanRunStatus;
+  readonly trigger?: 'MANUAL' | 'SCHEDULED';
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
 export interface ProactiveMonitorResult {
+  readonly scanRun: ProactiveScanRun;
   readonly scannedMemoriesCount: number;
   readonly findingsCount: number;
   readonly createdProposals: readonly RemediationProposal[];
   readonly deduplicatedCount: number;
   readonly report: MemoryMaintenanceReport;
+}
+
+export type RemediationApproverRole = 'ADMIN' | 'MEMBER';
+
+export interface RemediationApprovalPolicy {
+  readonly scopeType: MemoryScopeType;
+  readonly scopeId: string;
+  readonly approvalExpirationMs: number;
+  readonly authorizedApproverRoles: readonly RemediationApproverRole[];
+  readonly requireReasonOnApprove: boolean;
+  readonly requireReasonOnReject: boolean;
+  readonly maxPendingProposals: number;
+  readonly maxProposalsPerScan: number;
+  readonly maxFindingsPerScan: number;
+  readonly maxBatchApproveSize: number;
+  readonly leaseCleanupRetentionMs: number;
+  readonly updatedBy: string;
+  readonly reason: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface UpdateRemediationPolicyInput {
+  readonly approvalExpirationMs?: number;
+  readonly authorizedApproverRoles?: readonly RemediationApproverRole[];
+  readonly requireReasonOnApprove?: boolean;
+  readonly requireReasonOnReject?: boolean;
+  readonly maxPendingProposals?: number;
+  readonly maxProposalsPerScan?: number;
+  readonly maxFindingsPerScan?: number;
+  readonly maxBatchApproveSize?: number;
+  readonly leaseCleanupRetentionMs?: number;
+  readonly reason?: string;
+}
+
+export interface RemediationPolicyEvent {
+  readonly id: string;
+  readonly scopeType: MemoryScopeType;
+  readonly scopeId: string;
+  readonly changedBy: string;
+  readonly reason: string | null;
+  readonly previousPolicy: RemediationApprovalPolicy | null;
+  readonly newPolicy: RemediationApprovalPolicy;
+  readonly createdAt: string;
+}
+
+export interface BatchApproveRemediationInput {
+  readonly proposalIds: readonly string[];
+  readonly decision: 'APPROVED' | 'REJECTED';
+  readonly reason?: string;
+  readonly enqueueExecution?: boolean;
+}
+
+export interface BatchApproveRemediationItemResult {
+  readonly proposalId: string;
+  readonly ok: boolean;
+  readonly proposal?: RemediationProposal;
+  readonly approval?: RemediationApprovalRecord;
+  readonly job?: BackgroundJob | null;
+  readonly error?: { readonly code: string; readonly message: string };
+}
+
+export interface BatchApproveRemediationResult {
+  readonly decision: 'APPROVED' | 'REJECTED';
+  readonly totalRequested: number;
+  readonly succeededCount: number;
+  readonly failedCount: number;
+  readonly results: readonly BatchApproveRemediationItemResult[];
+}
+
+export interface RemediationMaintenanceRun {
+  readonly id: string;
+  readonly scheduleId: string | null;
+  readonly backgroundJobId: string | null;
+  readonly scopeType: MemoryScopeType;
+  readonly scopeId: string;
+  readonly status: 'COMPLETED' | 'PARTIAL' | 'FAILED';
+  readonly workerId: string | null;
+  readonly fencingToken: number | null;
+  readonly expiredProposalsCount: number;
+  readonly expiredApprovalsCount: number;
+  readonly abandonedExecutionsRecoveredCount: number;
+  readonly retriedJobsCount: number;
+  readonly permanentlyFailedJobsCount: number;
+  readonly cleanedLeasesCount: number;
+  readonly errors: readonly string[];
+  readonly startedAt: string;
+  readonly completedAt: string;
+  readonly durationMs: number;
+  readonly createdAt: string;
+}
+
+export interface ListRemediationMaintenanceRunsFilter {
+  readonly scopeType?: MemoryScopeType;
+  readonly scopeId?: string;
+  readonly scheduleId?: string;
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
+export interface RemediationMetricsSummary {
+  readonly scopeType: MemoryScopeType;
+  readonly scopeId: string;
+  readonly totalScansExecuted: number;
+  readonly successfulScans: number;
+  readonly partialScans: number;
+  readonly failedScans: number;
+  readonly averageScanDurationMs: number;
+  readonly findingsByCategory: Record<string, number>;
+  readonly proposalsCreated: number;
+  readonly proposalsDeduplicated: number;
+  readonly pendingApprovals: number;
+  readonly expiredProposals: number;
+  readonly completedRemediations: number;
+  readonly failedRemediations: number;
+  readonly totalRetries: number;
+  readonly leaseLosses: number;
+  readonly maintenanceRuns: number;
 }
 
 

@@ -28,6 +28,8 @@ import type {
   ListBackgroundJobsFilter,
   ListWorkerLeasesFilter,
   MemoryMaintenanceConfig,
+  ProactiveScanScheduleConfig,
+  RemediationMaintenanceConfig,
   Task,
   WorkerLease
 } from '../domain/types.ts';
@@ -60,7 +62,11 @@ import {
   MemoryMaintenanceService,
   validateMaintenanceConfig
 } from '../memory/memory-maintenance-service.ts';
-import type { MemoryRemediationService } from '../memory/memory-remediation-service.ts';
+import {
+  MemoryRemediationService,
+  validateProactiveScanConfig,
+  validateRemediationMaintenanceConfig
+} from '../memory/memory-remediation-service.ts';
 
 const SYSTEM_BG_TASK_ID = '__system_background_orchestrator__';
 
@@ -301,7 +307,13 @@ export class BackgroundAgentOrchestrator {
     }
 
     const jobKind: BackgroundJobKind = input.jobKind ?? 'AGENT_TASK';
-    if (jobKind !== 'AGENT_TASK' && jobKind !== 'MEMORY_MAINTENANCE' && jobKind !== 'MEMORY_REMEDIATION') {
+    if (
+      jobKind !== 'AGENT_TASK' &&
+      jobKind !== 'MEMORY_MAINTENANCE' &&
+      jobKind !== 'MEMORY_REMEDIATION' &&
+      jobKind !== 'PROACTIVE_REMEDIATION_SCAN' &&
+      jobKind !== 'REMEDIATION_MAINTENANCE'
+    ) {
       throw new ValidationError(`Unsupported background jobKind '${String(input.jobKind)}'.`);
     }
 
@@ -325,6 +337,12 @@ export class BackgroundAgentOrchestrator {
 
     const validatedMaintenance = jobKind === 'MEMORY_MAINTENANCE'
       ? validateMaintenanceConfig(input.maintenanceConfig)
+      : undefined;
+    const validatedScanConfig = jobKind === 'PROACTIVE_REMEDIATION_SCAN'
+      ? validateProactiveScanConfig(input.payload?.proactiveScanConfig ?? input.payload)
+      : undefined;
+    const validatedRemMaintConfig = jobKind === 'REMEDIATION_MAINTENANCE'
+      ? validateRemediationMaintenanceConfig(input.payload?.remediationMaintenanceConfig ?? input.payload)
       : undefined;
 
     const idempotencyKey = input.idempotencyKey !== undefined
@@ -360,7 +378,9 @@ export class BackgroundAgentOrchestrator {
 
     const payload = {
       ...(input.payload ?? {}),
-      ...(validatedMaintenance ? { maintenanceConfig: validatedMaintenance } : {})
+      ...(validatedMaintenance ? { maintenanceConfig: validatedMaintenance } : {}),
+      ...(validatedScanConfig ? { proactiveScanConfig: validatedScanConfig } : {}),
+      ...(validatedRemMaintConfig ? { remediationMaintenanceConfig: validatedRemMaintConfig } : {})
     };
 
     const job = this.backgroundJobRepo.db.transaction(() => {
@@ -653,7 +673,7 @@ export class BackgroundAgentOrchestrator {
         this.appendAudit(
           'WORKER_LEASE_EXPIRED',
           'SYSTEM',
-          { jobId: job.id, attemptCount: job.attemptCount, outcome: 'RETRY_SCHEDULED' },
+          { jobId: job.id, attemptCount: job.attemptCount, outcome: 'RETRY_SCHEDULED', scopeType: job.scopeType, scopeId: job.scopeId },
           job.taskId ?? undefined
         );
         this.appendAudit(
@@ -666,7 +686,7 @@ export class BackgroundAgentOrchestrator {
         this.appendAudit(
           'WORKER_LEASE_EXPIRED',
           'SYSTEM',
-          { jobId: job.id, attemptCount: job.attemptCount, outcome: 'DEAD_LETTERED' },
+          { jobId: job.id, attemptCount: job.attemptCount, outcome: 'DEAD_LETTERED', scopeType: job.scopeType, scopeId: job.scopeId },
           job.taskId ?? undefined
         );
         this.appendAudit(
@@ -968,10 +988,24 @@ export class BackgroundAgentOrchestrator {
             jobId: job.id,
             workerId: leaseCreds.workerId,
             fencingToken: leaseCreds.fencingToken,
+            scopeType: job.scopeType,
+            scopeId: job.scopeId,
             reason: classified.message
           },
           taskId
         );
+        this.eventBus?.emit({
+          type: 'worker.lease_lost',
+          scope: { scopeType: job.scopeType, scopeId: job.scopeId },
+          scheduleId: job.scheduleId ?? undefined,
+          taskId,
+          data: {
+            jobId: job.id,
+            workerId: leaseCreds.workerId,
+            fencingToken: leaseCreds.fencingToken,
+            reason: classified.message
+          }
+        });
         return;
       }
 
@@ -1051,10 +1085,24 @@ export class BackgroundAgentOrchestrator {
               jobId: job.id,
               workerId: leaseCreds.workerId,
               fencingToken: leaseCreds.fencingToken,
+              scopeType: job.scopeType,
+              scopeId: job.scopeId,
               reason: defaultSecretScrubber.scrub(commitErr.message)
             },
             taskId
           );
+          this.eventBus?.emit({
+            type: 'worker.lease_lost',
+            scope: { scopeType: job.scopeType, scopeId: job.scopeId },
+            scheduleId: job.scheduleId ?? undefined,
+            taskId,
+            data: {
+              jobId: job.id,
+              workerId: leaseCreds.workerId,
+              fencingToken: leaseCreds.fencingToken,
+              reason: defaultSecretScrubber.scrub(commitErr.message)
+            }
+          });
           return;
         }
         throw commitErr;
@@ -1117,6 +1165,51 @@ export class BackgroundAgentOrchestrator {
         actionType: completed.actionType,
         status: completed.status,
         targetMemoryId: completed.targetMemoryId
+      };
+    }
+
+    if (job.jobKind === 'PROACTIVE_REMEDIATION_SCAN') {
+      if (!this.remediationService) {
+        throw new ValidationError('MemoryRemediationService is not configured on BackgroundAgentOrchestrator.');
+      }
+      const cfg = (payload.proactiveScanConfig ?? payload) as ProactiveScanScheduleConfig;
+      const result = this.remediationService.runProactiveMonitor(agentCaller, {
+        ...cfg,
+        trigger: job.scheduleId ? 'SCHEDULED' : 'MANUAL',
+        scheduleId: job.scheduleId,
+        occurrenceId: job.occurrenceId,
+        backgroundJobId: job.id,
+        workerId: execution.workerId,
+        fencingToken: lease.fencingToken,
+        now
+      });
+      return {
+        scanRunId: result.scanRun.id,
+        status: result.scanRun.status,
+        findingsCount: result.findingsCount,
+        proposalsCreated: result.createdProposals.length,
+        proposalsDeduplicated: result.deduplicatedCount
+      };
+    }
+
+    if (job.jobKind === 'REMEDIATION_MAINTENANCE') {
+      if (!this.remediationService) {
+        throw new ValidationError('MemoryRemediationService is not configured on BackgroundAgentOrchestrator.');
+      }
+      const cfg = (payload.remediationMaintenanceConfig ?? payload) as RemediationMaintenanceConfig;
+      const maintRun = this.remediationService.runRemediationMaintenance(agentCaller, {
+        config: cfg,
+        scheduleId: job.scheduleId,
+        backgroundJobId: job.id,
+        workerId: execution.workerId,
+        now
+      });
+      return {
+        maintenanceRunId: maintRun.id,
+        expiredProposalsCount: maintRun.expiredProposalsCount,
+        expiredApprovalsCount: maintRun.expiredApprovalsCount,
+        abandonedExecutionsRecoveredCount: maintRun.abandonedExecutionsRecoveredCount,
+        cleanedLeasesCount: maintRun.cleanedLeasesCount
       };
     }
 

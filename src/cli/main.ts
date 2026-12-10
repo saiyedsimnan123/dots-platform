@@ -28,12 +28,15 @@ import type {
   MemoryStatus,
   MissedRunPolicy,
   ProposalDecision,
+  ProactiveScanRunStatus,
   RemediationActionType,
+  RemediationApproverRole,
   RemediationFindingType,
   RemediationStatus,
   ScheduleStatus,
   ScopeIdentifier,
   TaskStatus,
+  UpdateScheduleInput,
   WorkerLeaseResourceType,
   WorkerLeaseStatus
 } from '../domain/types.ts';
@@ -234,8 +237,9 @@ function renderHelp(): string {
     '  memory export [--category <cat>] [--include-archived] [--out <file>]',
     '  memory import <file> [--strategy <FAIL|SKIP|OVERWRITE>]',
     '  memory purge [--ids a,b | --older-than <iso>] [--dry-run] [--max-batch <n>]',
-    '  schedule create --name <name> --goal <goal> (--run-at <iso> | --interval-ms <ms> | --cron <expr>) [--timezone <tz>] [--priority <0-100>] [--job-kind <AGENT_TASK|MEMORY_MAINTENANCE>] [--operations <ops>] [--max-retries <n>] [--timeout-ms <ms>] [--require-approval] [--paused] [--start-at <iso>] [--missed <SKIP|RUN_ONCE>]',
-    '  schedule list [--status <ACTIVE|PAUSED|COMPLETED|CANCELLED>] [--job-kind <AGENT_TASK|MEMORY_MAINTENANCE>]',
+    '  schedule create --name <name> --goal <goal> (--run-at <iso> | --interval-ms <ms> | --cron <expr>) [--timezone <tz>] [--priority <0-100>] [--job-kind <AGENT_TASK|MEMORY_MAINTENANCE|PROACTIVE_REMEDIATION_SCAN|REMEDIATION_MAINTENANCE>] [--operations <ops>] [--max-retries <n>] [--timeout-ms <ms>] [--require-approval] [--paused] [--start-at <iso>] [--missed <SKIP|RUN_ONCE>]',
+    '  schedule update <id> [--name <name>] [--goal <goal>] [--cron <expr> | --interval-ms <ms> | --run-at <iso>] [--timezone <tz>] [--priority <0-100>] [--missed <SKIP|RUN_ONCE>]',
+    '  schedule list [--status <ACTIVE|PAUSED|COMPLETED|CANCELLED>] [--job-kind <kind>]',
     '  schedule get <id>',
     '  schedule occurrences <id> [--limit <n>]',
     '  schedule pause <id> [--reason <text>]',
@@ -243,7 +247,7 @@ function renderHelp(): string {
     '  schedule activate <id>',
     '  schedule deactivate <id> [--reason <text>]',
     '  schedule cancel <id>',
-    '  background create --name <name> --goal <goal> [--job-kind <AGENT_TASK|MEMORY_MAINTENANCE>] [--operations <ops>] [--scheduled-for <iso>] [--timezone <tz>] [--priority <0-100>] [--idempotency-key <key>] [--max-retries <n>] [--timeout-ms <ms>] [--require-approval]',
+    '  background create --name <name> --goal <goal> [--job-kind <AGENT_TASK|MEMORY_MAINTENANCE|PROACTIVE_REMEDIATION_SCAN|REMEDIATION_MAINTENANCE>] [--operations <ops>] [--scheduled-for <iso>] [--timezone <tz>] [--priority <0-100>] [--idempotency-key <key>] [--max-retries <n>] [--timeout-ms <ms>] [--require-approval]',
     '  background list [--status <status>] [--job-kind <kind>] [--dead-lettered] [--limit <n>] [--offset <n>]',
     '  background get <id>',
     '  background history <id> [--limit <n>] [--offset <n>]',
@@ -255,11 +259,19 @@ function renderHelp(): string {
     '  background report <id>',
     '  background leases [--status <ACTIVE|EXPIRED|RELEASED>] [--resource-type <type>] [--resource-id <id>] [--worker-id <id>] [--limit <n>] [--offset <n>]',
     '  remediation list [--status <status>] [--finding-type <type>] [--action-type <action>] [--memory-id <id>] [--limit <n>] [--offset <n>]',
+    '  remediation pending [--limit <n>] [--offset <n>]',
     '  remediation get <id>',
     '  remediation history <id>',
-    '  remediation scan [--stale-days <n>] [--propose]',
+    '  remediation scan [--stale-days <n>] [--max-findings <n>] [--max-proposals <n>] [--propose]',
+    '  remediation scans [--schedule-id <id>] [--status <status>] [--trigger <MANUAL|SCHEDULED>] [--limit <n>] [--offset <n>]',
+    '  remediation scan-get <scanId>',
     '  remediation approve <id> [--reject] [--reason <text>] [--no-enqueue]',
+    '  remediation batch-approve <id1,id2,...> [--reject] [--reason <text>] [--no-enqueue]',
     '  remediation cancel <id> [--reason <text>]',
+    '  remediation policy <get|set|history> [--expiration-ms <ms>] [--approver-roles a,b] [--max-pending <n>] [--max-proposals-per-scan <n>] [--max-findings-per-scan <n>] [--max-batch <n>] [--require-reason-approve] [--require-reason-reject] [--reason <text>]',
+    '  remediation maintenance-run',
+    '  remediation maintenance-list [--schedule-id <id>] [--limit <n>] [--offset <n>]',
+    '  remediation metrics',
     '  conversation create [--title <title>] [--agent <agentId>]',
     '  conversation list [--status <ACTIVE|ARCHIVED>] [--agent <agentId>] [--limit <n>]',
     '  conversation get <id> [--limit <n>]',
@@ -308,6 +320,9 @@ function parseScheduleCreateFlags(flags: Map<string, string | boolean>): CreateS
   const requireApproval = getBoolFlag(flags, 'require-approval');
   const paused = getBoolFlag(flags, 'paused');
   const missedRunPolicy = getStringFlag(flags, 'missed') as MissedRunPolicy | undefined;
+  const maxFindingsPerScan = getIntFlag(flags, 'max-findings');
+  const maxProposalsPerScan = getIntFlag(flags, 'max-proposals');
+  const staleAfterDays = getIntFlag(flags, 'stale-days');
   const maintenanceConfig = parseMaintenanceConfigFlags(flags);
 
   const scheduleType = cronExpression !== undefined
@@ -315,6 +330,14 @@ function parseScheduleCreateFlags(flags: Map<string, string | boolean>): CreateS
     : intervalMs !== undefined
       ? 'INTERVAL'
       : 'ONE_TIME';
+
+  const proactiveScanConfig = jobKind === 'PROACTIVE_REMEDIATION_SCAN'
+    ? {
+        ...(staleAfterDays !== undefined ? { staleAfterDays } : {}),
+        ...(maxFindingsPerScan !== undefined ? { maxFindingsPerScan } : {}),
+        ...(maxProposalsPerScan !== undefined ? { maxProposalsPerScan } : {})
+      }
+    : undefined;
 
   return {
     name,
@@ -327,12 +350,41 @@ function parseScheduleCreateFlags(flags: Map<string, string | boolean>): CreateS
     ...(timezone !== undefined ? { timezone } : {}),
     ...(priority !== undefined ? { priority } : {}),
     ...(jobKind !== undefined ? { jobKind } : {}),
-    ...(maintenanceConfig !== undefined ? { maintenanceConfig } : {}),
+    ...(jobKind === 'MEMORY_MAINTENANCE' && maintenanceConfig !== undefined ? { maintenanceConfig } : {}),
+    ...(proactiveScanConfig !== undefined ? { proactiveScanConfig } : {}),
     ...(maxRetries !== undefined ? { maxRetries } : {}),
     ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
     ...(requireApproval ? { requireApproval: true } : {}),
     ...(paused ? { active: false } : {}),
     ...(missedRunPolicy !== undefined ? { missedRunPolicy } : {})
+  };
+}
+
+function parseScheduleUpdateFlags(flags: Map<string, string | boolean>): UpdateScheduleInput {
+  const name = getStringFlag(flags, 'name');
+  const goal = getStringFlag(flags, 'goal');
+  const runAt = getStringFlag(flags, 'run-at');
+  const intervalMs = getIntFlag(flags, 'interval-ms');
+  const cronExpression = getStringFlag(flags, 'cron');
+  const startAt = getStringFlag(flags, 'start-at');
+  const timezone = getStringFlag(flags, 'timezone');
+  const priority = getIntFlag(flags, 'priority');
+  const missedRunPolicy = getStringFlag(flags, 'missed') as MissedRunPolicy | undefined;
+  const maxRetries = getIntFlag(flags, 'max-retries');
+  const executionTimeoutMs = getIntFlag(flags, 'timeout-ms');
+
+  return {
+    ...(name !== undefined ? { name } : {}),
+    ...(goal !== undefined ? { goal } : {}),
+    ...(runAt !== undefined ? { runAt, scheduleType: 'ONE_TIME' as const } : {}),
+    ...(intervalMs !== undefined ? { intervalMs, scheduleType: 'INTERVAL' as const } : {}),
+    ...(cronExpression !== undefined ? { cronExpression, scheduleType: 'CRON' as const } : {}),
+    ...(startAt !== undefined ? { startAt } : {}),
+    ...(timezone !== undefined ? { timezone } : {}),
+    ...(priority !== undefined ? { priority } : {}),
+    ...(missedRunPolicy !== undefined ? { missedRunPolicy } : {}),
+    ...(maxRetries !== undefined ? { maxRetries } : {}),
+    ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {})
   };
 }
 
@@ -817,6 +869,11 @@ async function executeLocalCommand(
       const id = requireArg(positionals[2], 'scheduleId');
       return { schedule: runtime.cancelSchedule(caller, id) };
     }
+    if (sub === 'update') {
+      const id = requireArg(positionals[2], 'scheduleId');
+      const updates = parseScheduleUpdateFlags(flags);
+      return { schedule: runtime.updateSchedule(caller, id, updates) };
+    }
     throw new ValidationError(`Unknown schedule subcommand '${sub}'.`);
   }
 
@@ -932,11 +989,33 @@ async function executeLocalCommand(
     }
     if (sub === 'scan') {
       const staleAfterDays = getIntFlag(flags, 'stale-days');
+      const maxFindingsPerScan = getIntFlag(flags, 'max-findings');
+      const maxProposalsPerScan = getIntFlag(flags, 'max-proposals');
       const proposeRemediations = flags.has('propose') ? true : true;
       return runtime.runProactiveMemoryMonitor(caller, {
         ...(staleAfterDays !== undefined ? { staleAfterDays } : {}),
+        ...(maxFindingsPerScan !== undefined ? { maxFindingsPerScan } : {}),
+        ...(maxProposalsPerScan !== undefined ? { maxProposalsPerScan } : {}),
         proposeRemediations
       });
+    }
+    if (sub === 'scans') {
+      const scheduleId = getStringFlag(flags, 'schedule-id');
+      const status = getStringFlag(flags, 'status') as ProactiveScanRunStatus | undefined;
+      const triggerRaw = getStringFlag(flags, 'trigger');
+      const trigger = triggerRaw === 'MANUAL' || triggerRaw === 'SCHEDULED' ? triggerRaw : undefined;
+      const limit = getIntFlag(flags, 'limit');
+      const offset = getIntFlag(flags, 'offset');
+      return { scans: runtime.listProactiveScanRuns(caller, { scheduleId, status, trigger, limit, offset }) };
+    }
+    if (sub === 'scan-get') {
+      const id = requireArg(positionals[2], 'scanId');
+      return { scan: runtime.getProactiveScanRun(caller, id) };
+    }
+    if (sub === 'pending') {
+      const limit = getIntFlag(flags, 'limit');
+      const offset = getIntFlag(flags, 'offset');
+      return { remediations: runtime.listPendingRemediations(caller, limit, offset) };
     }
     if (sub === 'approve') {
       const id = requireArg(positionals[2], 'proposalId');
@@ -949,10 +1028,72 @@ async function executeLocalCommand(
         enqueueExecution
       });
     }
+    if (sub === 'batch-approve') {
+      const idsRaw = requireArg(positionals[2], 'proposalIds');
+      const proposalIds = idsRaw.split(',').map((s) => s.trim()).filter(Boolean);
+      const decision: 'APPROVED' | 'REJECTED' = getBoolFlag(flags, 'reject') ? 'REJECTED' : 'APPROVED';
+      const reason = getStringFlag(flags, 'reason');
+      const enqueueExecution = !getBoolFlag(flags, 'no-enqueue');
+      const principalId = caller.principalId ?? caller.actor;
+      return runtime.approveRemediationBatch(caller, principalId, {
+        proposalIds,
+        decision,
+        reason,
+        enqueueExecution
+      });
+    }
     if (sub === 'cancel') {
       const id = requireArg(positionals[2], 'proposalId');
       const reason = getStringFlag(flags, 'reason');
       return { proposal: runtime.cancelRemediationProposal(caller, id, reason) };
+    }
+    if (sub === 'policy') {
+      const action = requireArg(positionals[2], 'policy subcommand (get|set|history)');
+      if (action === 'get') {
+        return { policy: runtime.getRemediationPolicy(caller) };
+      }
+      if (action === 'history') {
+        const limit = getIntFlag(flags, 'limit');
+        const offset = getIntFlag(flags, 'offset');
+        return { events: runtime.listRemediationPolicyHistory(caller, limit, offset) };
+      }
+      if (action === 'set') {
+        const rolesRaw = getStringFlag(flags, 'approver-roles');
+        const authorizedApproverRoles = rolesRaw
+          ? (rolesRaw.split(',').map((s) => s.trim()).filter(Boolean) as RemediationApproverRole[])
+          : undefined;
+        const expirationMs = getIntFlag(flags, 'expiration-ms');
+        const maxPending = getIntFlag(flags, 'max-pending');
+        const maxPropsPerScan = getIntFlag(flags, 'max-proposals-per-scan');
+        const maxFindingsPerScan = getIntFlag(flags, 'max-findings-per-scan');
+        const maxBatch = getIntFlag(flags, 'max-batch');
+        const reason = getStringFlag(flags, 'reason');
+        const principalId = caller.principalId ?? caller.actor;
+        return runtime.updateRemediationPolicy(caller, principalId, {
+          ...(expirationMs !== undefined ? { approvalExpirationMs: expirationMs } : {}),
+          ...(authorizedApproverRoles ? { authorizedApproverRoles } : {}),
+          ...(maxPending !== undefined ? { maxPendingProposals: maxPending } : {}),
+          ...(maxPropsPerScan !== undefined ? { maxProposalsPerScan: maxPropsPerScan } : {}),
+          ...(maxFindingsPerScan !== undefined ? { maxFindingsPerScan: maxFindingsPerScan } : {}),
+          ...(maxBatch !== undefined ? { maxBatchApproveSize: maxBatch } : {}),
+          ...(flags.has('require-reason-approve') ? { requireReasonOnApprove: true } : {}),
+          ...(flags.has('require-reason-reject') ? { requireReasonOnReject: true } : {}),
+          ...(reason ? { reason } : {})
+        });
+      }
+      throw new ValidationError(`Unknown remediation policy subcommand '${action}'.`);
+    }
+    if (sub === 'maintenance-run') {
+      return { run: runtime.runRemediationMaintenance(caller) };
+    }
+    if (sub === 'maintenance-list') {
+      const scheduleId = getStringFlag(flags, 'schedule-id');
+      const limit = getIntFlag(flags, 'limit');
+      const offset = getIntFlag(flags, 'offset');
+      return { runs: runtime.listRemediationMaintenanceRuns(caller, { scheduleId, limit, offset }) };
+    }
+    if (sub === 'metrics') {
+      return { metrics: runtime.getRemediationMetrics(caller) };
     }
     throw new ValidationError(`Unknown remediation subcommand '${sub}'.`);
   }
@@ -1384,6 +1525,11 @@ async function executeRemoteCommand(
       const id = requireArg(positionals[2], 'scheduleId');
       return await callHttpApi(serverUrl, 'POST', `/api/schedules/${encodeURIComponent(id)}/cancel`, token, scopeSpec, {});
     }
+    if (sub === 'update') {
+      const id = requireArg(positionals[2], 'scheduleId');
+      const updates = parseScheduleUpdateFlags(flags);
+      return await callHttpApi(serverUrl, 'PATCH', `/api/schedules/${encodeURIComponent(id)}`, token, scopeSpec, updates);
+    }
     throw new ValidationError(`Unknown schedule subcommand '${sub}'.`);
   }
 
@@ -1551,10 +1697,48 @@ async function executeRemoteCommand(
     }
     if (sub === 'scan') {
       const staleAfterDays = getIntFlag(flags, 'stale-days');
+      const maxFindingsPerScan = getIntFlag(flags, 'max-findings');
+      const maxProposalsPerScan = getIntFlag(flags, 'max-proposals');
       return await callHttpApi(serverUrl, 'POST', '/api/memory/remediations/scan', token, scopeSpec, {
         ...(staleAfterDays !== undefined ? { staleAfterDays } : {}),
+        ...(maxFindingsPerScan !== undefined ? { maxFindingsPerScan } : {}),
+        ...(maxProposalsPerScan !== undefined ? { maxProposalsPerScan } : {}),
         proposeRemediations: true
       });
+    }
+    if (sub === 'scans') {
+      const qs = new URLSearchParams();
+      const scheduleId = getStringFlag(flags, 'schedule-id');
+      const status = getStringFlag(flags, 'status');
+      const trigger = getStringFlag(flags, 'trigger');
+      const limit = getIntFlag(flags, 'limit');
+      const offset = getIntFlag(flags, 'offset');
+      if (scheduleId) qs.set('scheduleId', scheduleId);
+      if (status) qs.set('status', status);
+      if (trigger) qs.set('trigger', trigger);
+      if (limit !== undefined) qs.set('limit', String(limit));
+      if (offset !== undefined) qs.set('offset', String(offset));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return await callHttpApi(serverUrl, 'GET', `/api/memory/remediations/scans${suffix}`, token, scopeSpec);
+    }
+    if (sub === 'scan-get') {
+      const id = requireArg(positionals[2], 'scanId');
+      return await callHttpApi(
+        serverUrl,
+        'GET',
+        `/api/memory/remediations/scans/${encodeURIComponent(id)}`,
+        token,
+        scopeSpec
+      );
+    }
+    if (sub === 'pending') {
+      const qs = new URLSearchParams();
+      const limit = getIntFlag(flags, 'limit');
+      const offset = getIntFlag(flags, 'offset');
+      if (limit !== undefined) qs.set('limit', String(limit));
+      if (offset !== undefined) qs.set('offset', String(offset));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return await callHttpApi(serverUrl, 'GET', `/api/memory/remediations/pending${suffix}`, token, scopeSpec);
     }
     if (sub === 'approve') {
       const id = requireArg(positionals[2], 'proposalId');
@@ -1570,6 +1754,21 @@ async function executeRemoteCommand(
         { decision, ...(reason ? { reason } : {}), enqueueExecution }
       );
     }
+    if (sub === 'batch-approve') {
+      const idsRaw = requireArg(positionals[2], 'proposalIds');
+      const proposalIds = idsRaw.split(',').map((s) => s.trim()).filter(Boolean);
+      const decision = getBoolFlag(flags, 'reject') ? 'REJECTED' : 'APPROVED';
+      const reason = getStringFlag(flags, 'reason');
+      const enqueueExecution = !getBoolFlag(flags, 'no-enqueue');
+      return await callHttpApi(
+        serverUrl,
+        'POST',
+        '/api/memory/remediations/batch-approve',
+        token,
+        scopeSpec,
+        { proposalIds, decision, ...(reason ? { reason } : {}), enqueueExecution }
+      );
+    }
     if (sub === 'cancel') {
       const id = requireArg(positionals[2], 'proposalId');
       const reason = getStringFlag(flags, 'reason');
@@ -1581,6 +1780,62 @@ async function executeRemoteCommand(
         scopeSpec,
         reason ? { reason } : {}
       );
+    }
+    if (sub === 'policy') {
+      const action = requireArg(positionals[2], 'policy subcommand (get|set|history)');
+      if (action === 'get') {
+        return await callHttpApi(serverUrl, 'GET', '/api/memory/remediations/policy', token, scopeSpec);
+      }
+      if (action === 'history') {
+        const qs = new URLSearchParams();
+        const limit = getIntFlag(flags, 'limit');
+        const offset = getIntFlag(flags, 'offset');
+        if (limit !== undefined) qs.set('limit', String(limit));
+        if (offset !== undefined) qs.set('offset', String(offset));
+        const suffix = qs.toString() ? `?${qs.toString()}` : '';
+        return await callHttpApi(serverUrl, 'GET', `/api/memory/remediations/policy/history${suffix}`, token, scopeSpec);
+      }
+      if (action === 'set') {
+        const rolesRaw = getStringFlag(flags, 'approver-roles');
+        const authorizedApproverRoles = rolesRaw
+          ? rolesRaw.split(',').map((s) => s.trim()).filter(Boolean)
+          : undefined;
+        const expirationMs = getIntFlag(flags, 'expiration-ms');
+        const maxPending = getIntFlag(flags, 'max-pending');
+        const maxPropsPerScan = getIntFlag(flags, 'max-proposals-per-scan');
+        const maxFindingsPerScan = getIntFlag(flags, 'max-findings-per-scan');
+        const maxBatch = getIntFlag(flags, 'max-batch');
+        const reason = getStringFlag(flags, 'reason');
+        return await callHttpApi(serverUrl, 'PUT', '/api/memory/remediations/policy', token, scopeSpec, {
+          ...(expirationMs !== undefined ? { approvalExpirationMs: expirationMs } : {}),
+          ...(authorizedApproverRoles ? { authorizedApproverRoles } : {}),
+          ...(maxPending !== undefined ? { maxPendingProposals: maxPending } : {}),
+          ...(maxPropsPerScan !== undefined ? { maxProposalsPerScan: maxPropsPerScan } : {}),
+          ...(maxFindingsPerScan !== undefined ? { maxFindingsPerScan: maxFindingsPerScan } : {}),
+          ...(maxBatch !== undefined ? { maxBatchApproveSize: maxBatch } : {}),
+          ...(flags.has('require-reason-approve') ? { requireReasonOnApprove: true } : {}),
+          ...(flags.has('require-reason-reject') ? { requireReasonOnReject: true } : {}),
+          ...(reason ? { reason } : {})
+        });
+      }
+      throw new ValidationError(`Unknown remediation policy subcommand '${action}'.`);
+    }
+    if (sub === 'maintenance-run') {
+      return await callHttpApi(serverUrl, 'POST', '/api/memory/remediations/maintenance/run', token, scopeSpec, {});
+    }
+    if (sub === 'maintenance-list') {
+      const qs = new URLSearchParams();
+      const scheduleId = getStringFlag(flags, 'schedule-id');
+      const limit = getIntFlag(flags, 'limit');
+      const offset = getIntFlag(flags, 'offset');
+      if (scheduleId) qs.set('scheduleId', scheduleId);
+      if (limit !== undefined) qs.set('limit', String(limit));
+      if (offset !== undefined) qs.set('offset', String(offset));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return await callHttpApi(serverUrl, 'GET', `/api/memory/remediations/maintenance${suffix}`, token, scopeSpec);
+    }
+    if (sub === 'metrics') {
+      return await callHttpApi(serverUrl, 'GET', '/api/memory/remediations/metrics', token, scopeSpec);
     }
     throw new ValidationError(`Unknown remediation subcommand '${sub}'.`);
   }

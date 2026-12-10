@@ -20,9 +20,22 @@ export type RuntimeEventType =
   | 'occurrence.updated'
   | 'background_job.updated'
   | 'lease.updated'
+  | 'worker.lease_lost'
   | 'maintenance.report_created'
   | 'maintenance.conflict_detected'
-  | 'remediation.updated';
+  | 'scan.started'
+  | 'scan.completed'
+  | 'scan.failed'
+  | 'remediation.updated'
+  | 'remediation.proposed'
+  | 'remediation.awaiting_approval'
+  | 'remediation.approved'
+  | 'remediation.rejected'
+  | 'remediation.expired'
+  | 'remediation.completed'
+  | 'remediation.failed'
+  | 'remediation.maintenance_completed'
+  | 'remediation.policy_updated';
 
 export interface RuntimeEvent {
   readonly id: string;
@@ -46,7 +59,13 @@ function scrubPayload(value: unknown): unknown {
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (k === 'approvalToken' || k === '_scopeAttestation' || k === '_proof') {
+      if (
+        k === 'approvalToken' ||
+        k === 'leaseToken' ||
+        k === 'approvalSignature' ||
+        k === '_scopeAttestation' ||
+        k === '_proof'
+      ) {
         continue;
       }
       out[k] = scrubPayload(v);

@@ -321,6 +321,38 @@ export class WorkerLeaseRepository {
     });
   }
 
+  /**
+   * Idempotently reclaims elapsed ACTIVE leases and deletes historical EXPIRED/RELEASED rows
+   * older than `olderThanIso`. Never deletes unexpired ACTIVE leases or monotonic counters.
+   */
+  public cleanupExpiredOrReleasedLeases(params: {
+    readonly olderThanIso: string;
+    readonly nowIso?: string;
+    readonly resourceType?: WorkerLeaseResourceType;
+  }): { readonly reclaimedExpiredCount: number; readonly deletedCount: number } {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    return this.db.transaction(() => {
+      const reclaimed = this.reclaimExpiredLeases(nowIso, params.resourceType);
+
+      const clauses = ["status IN ('EXPIRED', 'RELEASED')", 'COALESCE(released_at, expires_at) <= ?'];
+      const args: Array<string> = [params.olderThanIso];
+      if (params.resourceType) {
+        clauses.push('resource_type = ?');
+        args.push(params.resourceType);
+      }
+
+      const delRes = this.db.prepare(`
+        DELETE FROM worker_leases
+        WHERE ${clauses.join(' AND ')}
+      `).run(...args);
+
+      return {
+        reclaimedExpiredCount: reclaimed.length,
+        deletedCount: Number(delRes.changes)
+      };
+    });
+  }
+
   public countActiveLeases(
     nowIso: string = new Date().toISOString(),
     resourceType?: WorkerLeaseResourceType

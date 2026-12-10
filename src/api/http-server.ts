@@ -13,6 +13,7 @@ import type {
   BackgroundJobApprovalStatus,
   BackgroundJobKind,
   BackgroundJobStatus,
+  BatchApproveRemediationInput,
   ClaimConflictType,
   ConversationMessageRole,
   ConversationStatus,
@@ -24,14 +25,18 @@ import type {
   MemoryCategory,
   MemoryExportBundle,
   MemoryStatus,
+  ProactiveScanRunStatus,
   ProposalDecision,
   RemediationActionType,
   RemediationFindingType,
+  RemediationMaintenanceConfig,
   RemediationStatus,
   ScheduleStatus,
   ScopeIdentifier,
   TaskStatus,
   UpdateMemoryInput,
+  UpdateRemediationPolicyInput,
+  UpdateScheduleInput,
   WorkerLeaseResourceType,
   WorkerLeaseStatus,
   WritableMemoryStatus
@@ -713,6 +718,14 @@ export class DotsHttpServer {
       return;
     }
 
+    if (match && method === 'PATCH') {
+      const scheduleId = decodePathParam(match[1]!);
+      const body = await this.readJsonObject(req);
+      const schedule = this.runtime.updateSchedule(caller, scheduleId, body as unknown as UpdateScheduleInput);
+      this.sendJson(res, 200, { schedule });
+      return;
+    }
+
     match = /^\/api\/schedules\/([^/]+)\/occurrences$/.exec(pathname);
     if (match && method === 'GET') {
       const scheduleId = decodePathParam(match[1]!);
@@ -957,10 +970,100 @@ export class DotsHttpServer {
         ...(typeof body.minConfidence === 'number' ? { minConfidence: body.minConfidence } : {}),
         ...(typeof body.minRepeatedFailures === 'number' ? { minRepeatedFailures: body.minRepeatedFailures } : {}),
         ...(typeof body.maxItems === 'number' ? { maxItems: body.maxItems } : {}),
+        ...(typeof body.maxFindingsPerScan === 'number' ? { maxFindingsPerScan: body.maxFindingsPerScan } : {}),
+        ...(typeof body.maxProposalsPerScan === 'number' ? { maxProposalsPerScan: body.maxProposalsPerScan } : {}),
         ...(typeof body.proposeRemediations === 'boolean' ? { proposeRemediations: body.proposeRemediations } : {}),
         ...(typeof body.includeStale === 'boolean' ? { includeStale: body.includeStale } : {})
       });
       this.sendJson(res, 200, result);
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/memory/remediations/scans') {
+      const scheduleId = url.searchParams.get('scheduleId')?.trim() || undefined;
+      const status = (url.searchParams.get('status')?.trim() || undefined) as ProactiveScanRunStatus | undefined;
+      const triggerRaw = url.searchParams.get('trigger')?.trim();
+      const trigger = triggerRaw === 'MANUAL' || triggerRaw === 'SCHEDULED' ? triggerRaw : undefined;
+      const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
+      const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
+      const scans = this.runtime.listProactiveScanRuns(caller, { scheduleId, status, trigger, limit, offset });
+      this.sendJson(res, 200, { scans });
+      return;
+    }
+
+    match = /^\/api\/memory\/remediations\/scans\/([^/]+)$/.exec(pathname);
+    if (match && method === 'GET') {
+      const scanId = decodePathParam(match[1]!);
+      const scan = this.runtime.getProactiveScanRun(caller, scanId);
+      this.sendJson(res, 200, { scan });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/memory/remediations/pending') {
+      const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
+      const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
+      const pending = this.runtime.listPendingRemediations(caller, limit, offset);
+      this.sendJson(res, 200, { remediations: pending });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/memory/remediations/policy') {
+      const policy = this.runtime.getRemediationPolicy(caller);
+      this.sendJson(res, 200, { policy });
+      return;
+    }
+
+    if ((method === 'PUT' || method === 'PATCH') && pathname === '/api/memory/remediations/policy') {
+      const body = await this.readJsonObject(req);
+      const resPolicy = this.runtime.updateRemediationPolicy(
+        caller,
+        principal,
+        body as unknown as UpdateRemediationPolicyInput
+      );
+      this.sendJson(res, 200, resPolicy);
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/memory/remediations/policy/history') {
+      const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
+      const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
+      const events = this.runtime.listRemediationPolicyHistory(caller, limit, offset);
+      this.sendJson(res, 200, { events });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/memory/remediations/batch-approve') {
+      const body = await this.readJsonObject(req);
+      const result = this.runtime.approveRemediationBatch(
+        caller,
+        principal,
+        body as unknown as BatchApproveRemediationInput
+      );
+      this.sendJson(res, 200, result);
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/memory/remediations/maintenance') {
+      const scheduleId = url.searchParams.get('scheduleId')?.trim() || undefined;
+      const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
+      const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
+      const runs = this.runtime.listRemediationMaintenanceRuns(caller, { scheduleId, limit, offset });
+      this.sendJson(res, 200, { runs });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/memory/remediations/maintenance/run') {
+      const body = await this.readOptionalJsonObject(req);
+      const run = this.runtime.runRemediationMaintenance(caller, {
+        config: body as unknown as RemediationMaintenanceConfig
+      });
+      this.sendJson(res, 200, { run });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/memory/remediations/metrics') {
+      const metrics = this.runtime.getRemediationMetrics(caller);
+      this.sendJson(res, 200, { metrics });
       return;
     }
 

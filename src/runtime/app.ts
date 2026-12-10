@@ -16,6 +16,8 @@ import type {
   BackgroundJobExecution,
   BackgroundJobKind,
   BackgroundJobStatus,
+  BatchApproveRemediationInput,
+  BatchApproveRemediationResult,
   BusinessTaskResultView,
   CallerContext,
   Conversation,
@@ -32,16 +34,24 @@ import type {
   ListConversationsFilter,
   ListMaintenanceReportsFilter,
   ListMessagesFilter,
+  ListProactiveScanRunsFilter,
+  ListRemediationMaintenanceRunsFilter,
   ListRemediationsFilter,
   ListSchedulesFilter,
   ListWorkerLeasesFilter,
   MemoryMaintenanceReport,
   ProactiveMonitorOptions,
   ProactiveMonitorResult,
+  ProactiveScanRun,
   PublicApprovalView,
   PublicTaskView,
+  RemediationApprovalPolicy,
   RemediationApprovalRecord,
   RemediationHistoryEvent,
+  RemediationMaintenanceConfig,
+  RemediationMaintenanceRun,
+  RemediationMetricsSummary,
+  RemediationPolicyEvent,
   RemediationProposal,
   Schedule,
   ScheduleOccurrence,
@@ -53,6 +63,8 @@ import type {
   TaskStatus,
   TaskStep,
   UpdateConversationInput,
+  UpdateRemediationPolicyInput,
+  UpdateScheduleInput,
   WorkerLease
 } from '../domain/types.ts';
 import {
@@ -641,6 +653,8 @@ export class DotsRuntime {
       authorizer: this.authorizer,
       hostAuthority: this.hostAuthority,
       maintenanceService: this.memoryMaintenance,
+      remediationService: this.memoryRemediation,
+      workerLeaseRepo: this.workerLeaseRepo,
       logger: this.logger,
       eventBus: this.eventBus,
       pollIntervalMs: this.config.schedulerPollIntervalMs,
@@ -1020,6 +1034,15 @@ export class DotsRuntime {
     return this.scheduler.cancelSchedule(caller, scheduleId);
   }
 
+  public updateSchedule(
+    caller: CallerContext,
+    scheduleId: string,
+    input: UpdateScheduleInput,
+    now?: Date
+  ): Schedule {
+    return this.scheduler.updateSchedule(caller, scheduleId, input, now);
+  }
+
   public async triggerSchedulerTick(caller: CallerContext, now?: Date): Promise<void> {
     this.requirePermission(caller, 'WRITE');
     await this.scheduler.tick(now);
@@ -1147,6 +1170,71 @@ export class DotsRuntime {
     reason?: string
   ): RemediationProposal {
     return this.memoryRemediation.cancelProposal(caller, proposalId, reason);
+  }
+
+  public approveRemediationBatch(
+    caller: CallerContext,
+    principal: AuthenticatedPrincipal | string,
+    input: BatchApproveRemediationInput
+  ): BatchApproveRemediationResult {
+    return this.memoryRemediation.approveProposalsBatch(caller, principal, input);
+  }
+
+  public listPendingRemediations(
+    caller: CallerContext,
+    limit?: number,
+    offset?: number
+  ): RemediationProposal[] {
+    return this.memoryRemediation.listPendingApprovals(caller, limit, offset);
+  }
+
+  public listProactiveScanRuns(
+    caller: CallerContext,
+    filter: Omit<ListProactiveScanRunsFilter, 'scopeType' | 'scopeId'> = {}
+  ): ProactiveScanRun[] {
+    return this.memoryRemediation.listScanRuns(caller, filter);
+  }
+
+  public getProactiveScanRun(caller: CallerContext, scanRunId: string): ProactiveScanRun {
+    return this.memoryRemediation.getScanRun(caller, scanRunId);
+  }
+
+  public getRemediationPolicy(caller: CallerContext): RemediationApprovalPolicy {
+    return this.memoryRemediation.getApprovalPolicy(caller);
+  }
+
+  public updateRemediationPolicy(
+    caller: CallerContext,
+    principal: AuthenticatedPrincipal | string,
+    updates: UpdateRemediationPolicyInput
+  ): { readonly policy: RemediationApprovalPolicy; readonly event: RemediationPolicyEvent } {
+    return this.memoryRemediation.updateApprovalPolicy(caller, principal, updates);
+  }
+
+  public listRemediationPolicyHistory(
+    caller: CallerContext,
+    limit?: number,
+    offset?: number
+  ): RemediationPolicyEvent[] {
+    return this.memoryRemediation.listApprovalPolicyHistory(caller, limit, offset);
+  }
+
+  public runRemediationMaintenance(
+    caller: CallerContext,
+    options: { readonly config?: RemediationMaintenanceConfig; readonly now?: Date } = {}
+  ): RemediationMaintenanceRun {
+    return this.memoryRemediation.runRemediationMaintenance(caller, options);
+  }
+
+  public listRemediationMaintenanceRuns(
+    caller: CallerContext,
+    filter: Omit<ListRemediationMaintenanceRunsFilter, 'scopeType' | 'scopeId'> = {}
+  ): RemediationMaintenanceRun[] {
+    return this.memoryRemediation.listMaintenanceRuns(caller, filter);
+  }
+
+  public getRemediationMetrics(caller: CallerContext): RemediationMetricsSummary {
+    return this.memoryRemediation.getMetrics(caller);
   }
 
   // --- Conversations ---

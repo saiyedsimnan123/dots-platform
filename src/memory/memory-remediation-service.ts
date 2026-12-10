@@ -17,8 +17,13 @@
 import { randomUUID } from 'node:crypto';
 import type {
   BackgroundJob,
+  BatchApproveRemediationInput,
+  BatchApproveRemediationItemResult,
+  BatchApproveRemediationResult,
   CallerContext,
   CreateRemediationProposalInput,
+  ListProactiveScanRunsFilter,
+  ListRemediationMaintenanceRunsFilter,
   ListRemediationsFilter,
   Memory,
   MemoryMaintenanceFinding,
@@ -27,15 +32,26 @@ import type {
   MemoryScopeType,
   ProactiveMonitorOptions,
   ProactiveMonitorResult,
+  ProactiveScanFindingRecord,
+  ProactiveScanRun,
+  ProactiveScanScheduleConfig,
   RemediationActionPayload,
   RemediationActionType,
+  RemediationApprovalPolicy,
   RemediationApprovalRecord,
+  RemediationApproverRole,
   RemediationFindingType,
   RemediationHistoryEvent,
+  RemediationMaintenanceConfig,
+  RemediationMaintenanceRun,
+  RemediationMetricsSummary,
+  RemediationPolicyEvent,
   RemediationProposal,
-  ScopeIdentifier
+  ScopeIdentifier,
+  UpdateRemediationPolicyInput
 } from '../domain/types.ts';
 import {
+  LeaseFencingError,
   RemediationConflictError,
   RemediationNotFoundError,
   SecurityViolationError,
@@ -61,6 +77,126 @@ import { defaultSecretScrubber } from '../model/secret-scrubber.ts';
 
 const SYSTEM_REMEDIATION_TASK_ID = '__system_memory_remediation__';
 const DEFAULT_EXPIRY_MS = 7 * 24 * 60 * 60_000;
+const VALID_APPROVER_ROLES: ReadonlySet<RemediationApproverRole> = new Set(['ADMIN', 'MEMBER']);
+
+export function validateProactiveScanConfig(raw: unknown): ProactiveScanScheduleConfig {
+  if (raw === undefined || raw === null) {
+    return {};
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ValidationError('proactiveScanConfig must be an object.');
+  }
+  const obj = raw as Record<string, unknown>;
+  const out: {
+    memoryIds?: readonly string[];
+    staleAfterDays?: number;
+    minConfidence?: number;
+    minRepeatedFailures?: number;
+    maxFindingsPerScan?: number;
+    maxProposalsPerScan?: number;
+    proposeRemediations?: boolean;
+    includeStale?: boolean;
+  } = {};
+
+  if (obj.memoryIds !== undefined) {
+    if (!Array.isArray(obj.memoryIds) || obj.memoryIds.some((id) => typeof id !== 'string' || id.trim() === '')) {
+      throw new ValidationError('proactiveScanConfig.memoryIds must be an array of non-empty strings.');
+    }
+    out.memoryIds = [...obj.memoryIds];
+  }
+  if (obj.staleAfterDays !== undefined) {
+    if (typeof obj.staleAfterDays !== 'number' || !Number.isInteger(obj.staleAfterDays) || obj.staleAfterDays < 1 || obj.staleAfterDays > 3650) {
+      throw new ValidationError('proactiveScanConfig.staleAfterDays must be an integer between 1 and 3650.');
+    }
+    out.staleAfterDays = obj.staleAfterDays;
+  }
+  if (obj.minConfidence !== undefined) {
+    if (typeof obj.minConfidence !== 'number' || !Number.isFinite(obj.minConfidence) || obj.minConfidence < 0 || obj.minConfidence > 1) {
+      throw new ValidationError('proactiveScanConfig.minConfidence must be a number between 0 and 1.');
+    }
+    out.minConfidence = obj.minConfidence;
+  }
+  if (obj.minRepeatedFailures !== undefined) {
+    if (typeof obj.minRepeatedFailures !== 'number' || !Number.isInteger(obj.minRepeatedFailures) || obj.minRepeatedFailures < 1 || obj.minRepeatedFailures > 50) {
+      throw new ValidationError('proactiveScanConfig.minRepeatedFailures must be an integer between 1 and 50.');
+    }
+    out.minRepeatedFailures = obj.minRepeatedFailures;
+  }
+  if (obj.maxFindingsPerScan !== undefined) {
+    if (typeof obj.maxFindingsPerScan !== 'number' || !Number.isInteger(obj.maxFindingsPerScan) || obj.maxFindingsPerScan < 1 || obj.maxFindingsPerScan > 5000) {
+      throw new ValidationError('proactiveScanConfig.maxFindingsPerScan must be an integer between 1 and 5000.');
+    }
+    out.maxFindingsPerScan = obj.maxFindingsPerScan;
+  }
+  if (obj.maxProposalsPerScan !== undefined) {
+    if (typeof obj.maxProposalsPerScan !== 'number' || !Number.isInteger(obj.maxProposalsPerScan) || obj.maxProposalsPerScan < 1 || obj.maxProposalsPerScan > 1000) {
+      throw new ValidationError('proactiveScanConfig.maxProposalsPerScan must be an integer between 1 and 1000.');
+    }
+    out.maxProposalsPerScan = obj.maxProposalsPerScan;
+  }
+  if (obj.proposeRemediations !== undefined) {
+    if (typeof obj.proposeRemediations !== 'boolean') {
+      throw new ValidationError('proactiveScanConfig.proposeRemediations must be a boolean.');
+    }
+    out.proposeRemediations = obj.proposeRemediations;
+  }
+  if (obj.includeStale !== undefined) {
+    if (typeof obj.includeStale !== 'boolean') {
+      throw new ValidationError('proactiveScanConfig.includeStale must be a boolean.');
+    }
+    out.includeStale = obj.includeStale;
+  }
+  return out;
+}
+
+export function validateRemediationMaintenanceConfig(raw: unknown): RemediationMaintenanceConfig {
+  if (raw === undefined || raw === null) {
+    return {};
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ValidationError('remediationMaintenanceConfig must be an object.');
+  }
+  const obj = raw as Record<string, unknown>;
+  const out: {
+    expireStaleProposals?: boolean;
+    recoverAbandonedExecutions?: boolean;
+    cleanupExpiredLeases?: boolean;
+    leaseRetentionMs?: number;
+    executionAbandonmentTimeoutMs?: number;
+  } = {};
+
+  if (obj.expireStaleProposals !== undefined) {
+    if (typeof obj.expireStaleProposals !== 'boolean') {
+      throw new ValidationError('remediationMaintenanceConfig.expireStaleProposals must be a boolean.');
+    }
+    out.expireStaleProposals = obj.expireStaleProposals;
+  }
+  if (obj.recoverAbandonedExecutions !== undefined) {
+    if (typeof obj.recoverAbandonedExecutions !== 'boolean') {
+      throw new ValidationError('remediationMaintenanceConfig.recoverAbandonedExecutions must be a boolean.');
+    }
+    out.recoverAbandonedExecutions = obj.recoverAbandonedExecutions;
+  }
+  if (obj.cleanupExpiredLeases !== undefined) {
+    if (typeof obj.cleanupExpiredLeases !== 'boolean') {
+      throw new ValidationError('remediationMaintenanceConfig.cleanupExpiredLeases must be a boolean.');
+    }
+    out.cleanupExpiredLeases = obj.cleanupExpiredLeases;
+  }
+  if (obj.leaseRetentionMs !== undefined) {
+    if (typeof obj.leaseRetentionMs !== 'number' || !Number.isInteger(obj.leaseRetentionMs) || obj.leaseRetentionMs < 100 || obj.leaseRetentionMs > 30 * 24 * 60 * 60_000) {
+      throw new ValidationError('remediationMaintenanceConfig.leaseRetentionMs must be an integer between 100 and 2592000000.');
+    }
+    out.leaseRetentionMs = obj.leaseRetentionMs;
+  }
+  if (obj.executionAbandonmentTimeoutMs !== undefined) {
+    if (typeof obj.executionAbandonmentTimeoutMs !== 'number' || !Number.isInteger(obj.executionAbandonmentTimeoutMs) || obj.executionAbandonmentTimeoutMs < 100 || obj.executionAbandonmentTimeoutMs > 24 * 60 * 60_000) {
+      throw new ValidationError('remediationMaintenanceConfig.executionAbandonmentTimeoutMs must be an integer between 100 and 86400000.');
+    }
+    out.executionAbandonmentTimeoutMs = obj.executionAbandonmentTimeoutMs;
+  }
+  return out;
+}
 
 const VALID_FINDING_TYPES: ReadonlySet<RemediationFindingType> = new Set([
   'STALE_MEMORY',
@@ -195,7 +331,8 @@ export class MemoryRemediationService {
   }
 
   /**
-   * Scans caller's authorized scope for all 7 health conditions and optionally creates
+   * Scans caller's authorized scope for all 7 health conditions, persists scan run history,
+   * respects finding/proposal limits & partial failure isolation, and optionally creates
    * approval-backed remediation proposals (never auto-approving or auto-mutating).
    */
   public runProactiveMonitor(
@@ -203,146 +340,266 @@ export class MemoryRemediationService {
     options: ProactiveMonitorOptions = {}
   ): ProactiveMonitorResult {
     const verified = this.verifyCaller(caller, 'READ');
+    const scope: ScopeIdentifier = verified.scope;
+    const policy = this.remediationRepo.getApprovalPolicy(scope.scopeType, scope.scopeId);
+
     const maxItems = options.maxItems ?? 100;
     const staleAfterDays = options.staleAfterDays ?? 30;
     const minConfidence = options.minConfidence ?? 0.6;
     const minRepeatedFailures = options.minRepeatedFailures ?? 2;
+    const maxFindingsPerScan = options.maxFindingsPerScan ?? policy.maxFindingsPerScan;
+    const maxProposalsPerScan = options.maxProposalsPerScan ?? policy.maxProposalsPerScan;
     const proposeRemediations = options.proposeRemediations ?? true;
     const now = options.now ?? new Date();
+    const startWallMs = Date.now();
     const nowMs = now.getTime();
     const nowIso = now.toISOString();
+    const currentNowIso = (): string =>
+      new Date(now.getTime() + Math.max(0, Date.now() - startWallMs)).toISOString();
 
     if (!Number.isInteger(maxItems) || maxItems < 1 || maxItems > 500) {
       throw new ValidationError('Proactive monitor maxItems must be an integer between 1 and 500.');
+    }
+    if (!Number.isInteger(maxFindingsPerScan) || maxFindingsPerScan < 1 || maxFindingsPerScan > 5000) {
+      throw new ValidationError('Proactive monitor maxFindingsPerScan must be an integer between 1 and 5000.');
+    }
+    if (!Number.isInteger(maxProposalsPerScan) || maxProposalsPerScan < 1 || maxProposalsPerScan > 1000) {
+      throw new ValidationError('Proactive monitor maxProposalsPerScan must be an integer between 1 and 1000.');
     }
 
     if (proposeRemediations) {
       this.verifyCaller(verified, 'WRITE');
     }
 
-    const activeMemories = options.memoryIds && options.memoryIds.length > 0
-      ? options.memoryIds
-        .slice(0, maxItems)
-        .map((id) => this.memoryService.getMemoryById(verified, id))
-        .filter((m): m is Memory => Boolean(m && m.status === 'ACTIVE'))
-      : this.memoryService.listMemories(verified, { status: 'ACTIVE', limit: maxItems });
-
-    const scope: ScopeIdentifier = verified.scope;
-    const currentVerifs = this.memoryRepo.listClaimVerifications({
+    const trigger = options.trigger ?? (options.scheduleId ? 'SCHEDULED' : 'MANUAL');
+    const scanRun = this.remediationRepo.createScanRun({
+      scheduleId: options.scheduleId ?? null,
+      occurrenceId: options.occurrenceId ?? null,
+      backgroundJobId: options.backgroundJobId ?? null,
       scopeType: scope.scopeType,
       scopeId: scope.scopeId,
-      status: 'CURRENT'
-    });
-    const allVerifsWithStale = this.memoryRepo.listClaimVerifications({
-      scopeType: scope.scopeType,
-      scopeId: scope.scopeId,
-      includeStale: true
-    });
-    const pastReports = this.backgroundJobRepo.listMaintenanceReports({
-      scopeType: scope.scopeType,
-      scopeId: scope.scopeId,
-      limit: 25
+      trigger,
+      requestedBy: verified.principalId ?? verified.actor,
+      workerId: options.workerId ?? null,
+      fencingToken: options.fencingToken ?? null,
+      startedAt: nowIso
     });
 
-    const failureCountByMemoryId = new Map<string, number>();
-    for (const r of pastReports) {
-      for (const f of r.findings) {
-        if (f.category === 'VERIFICATION_FAILED' && f.memoryId) {
-          failureCountByMemoryId.set(f.memoryId, (failureCountByMemoryId.get(f.memoryId) ?? 0) + 1);
-        }
+    this.appendAudit(verified, 'PROACTIVE_SCAN_STARTED', {
+      scanRunId: scanRun.id,
+      trigger,
+      scheduleId: options.scheduleId ?? null,
+      scopeType: scope.scopeType,
+      scopeId: scope.scopeId
+    });
+    this.eventBus?.emit({
+      type: 'scan.started',
+      scope,
+      scheduleId: options.scheduleId ?? undefined,
+      data: {
+        scanRunId: scanRun.id,
+        trigger,
+        scheduleId: options.scheduleId ?? null,
+        startedAt: nowIso
       }
-    }
-
-    const activeConflicts = this.memoryRepo.listClaimConflicts({
-      scopeType: scope.scopeType,
-      scopeId: scope.scopeId,
-      includeHistorical: false,
-      limit: maxItems
     });
-    const conflictsByMemoryId = new Map<string, typeof activeConflicts.conflicts[number][]>();
-    for (const c of activeConflicts.conflicts) {
-      for (const origin of c.memories) {
-        const list = conflictsByMemoryId.get(origin.memoryId) ?? [];
-        list.push(c);
-        conflictsByMemoryId.set(origin.memoryId, list);
-      }
-    }
 
-    const maintenanceFindings: MemoryMaintenanceFinding[] = [];
-    const recommendations = new Set<string>();
-    const createdProposals: RemediationProposal[] = [];
-    let deduplicatedCount = 0;
-    let staleDetected = 0;
-    let inconsistenciesDetected = 0;
-    let conflictsDetected = activeConflicts.conflicts.length;
-    const conflictsByType: Record<string, number> = {};
-    for (const c of activeConflicts.conflicts) {
-      conflictsByType[c.conflictType] = (conflictsByType[c.conflictType] ?? 0) + 1;
-    }
-
-    const queueCandidate = (candidate: {
-      readonly memory: Memory;
-      readonly findingType: RemediationFindingType;
-      readonly actionType: RemediationActionType;
-      readonly severity: 'INFO' | 'LOW' | 'MEDIUM' | 'HIGH';
-      readonly reason: string;
-      readonly claimId?: string | null;
-      readonly evidenceId?: string | null;
-      readonly dedupKey: string;
-      readonly actionPayload?: RemediationActionPayload;
-    }) => {
-      maintenanceFindings.push({
-        category:
-          candidate.findingType === 'STALE_MEMORY'
-            ? 'STALE_MEMORY'
-            : candidate.findingType === 'CONFLICTING_CLAIMS'
-              ? 'CONFLICT'
-              : candidate.findingType === 'REPEATED_VERIFICATION_FAILURES'
-                ? 'VERIFICATION_FAILED'
-                : 'INCONSISTENCY',
-        severity: candidate.severity,
-        memoryId: candidate.memory.id,
-        ...(candidate.claimId ? { claimId: candidate.claimId } : {}),
-        ...(candidate.evidenceId ? { evidenceId: candidate.evidenceId } : {}),
-        message: candidate.reason,
-        details: {
-          findingType: candidate.findingType,
-          recommendedAction: candidate.actionType,
-          scopeType: scope.scopeType,
-          scopeId: scope.scopeId,
-          detectedAt: nowIso
-        }
-      });
-
-      if (!proposeRemediations) {
-        return;
-      }
-
-      const result = this.createProposalInternal(verified, candidate.memory, {
-        targetMemoryId: candidate.memory.id,
-        findingType: candidate.findingType,
-        actionType: candidate.actionType,
-        severity: candidate.severity,
-        reason: candidate.reason,
-        claimId: candidate.claimId ?? null,
-        evidenceId: candidate.evidenceId ?? null,
-        dedupKey: candidate.dedupKey,
-        actionPayload: candidate.actionPayload
-      }, now);
-
-      if (result.deduplicated) {
-        deduplicatedCount += 1;
-      } else {
-        createdProposals.push(result.proposal);
+    const assertScanLeaseIfAny = () => {
+      if (options.leaseToken && options.fencingToken !== undefined && options.fencingToken !== null && options.workerId && options.leaseResourceId) {
+        this.backgroundJobRepo.leaseRepo.assertValidLease({
+          resourceType: 'MAINTENANCE_SWEEP',
+          resourceId: options.leaseResourceId,
+          workerId: options.workerId,
+          leaseToken: options.leaseToken,
+          fencingToken: options.fencingToken,
+          nowIso: currentNowIso()
+        });
       }
     };
 
-    for (const memory of activeMemories) {
-      const claims = this.memoryRepo.getClaimsByMemoryId(memory.id, scope);
-      const claimIds = new Set(claims.map((c) => c.id));
-      const assocsAll = this.memoryRepo.getClaimEvidenceAssociationsByMemoryId(memory.id, scope, {
-        includeInvalidated: true
+    try {
+      assertScanLeaseIfAny();
+
+      const activeMemories = options.memoryIds && options.memoryIds.length > 0
+        ? options.memoryIds
+          .slice(0, maxItems)
+          .map((id) => this.memoryService.getMemoryById(verified, id))
+          .filter((m): m is Memory => Boolean(m && m.status === 'ACTIVE'))
+        : this.memoryService.listMemories(verified, { status: 'ACTIVE', limit: maxItems });
+
+      const currentVerifs = this.memoryRepo.listClaimVerifications({
+        scopeType: scope.scopeType,
+        scopeId: scope.scopeId,
+        status: 'CURRENT'
       });
+      const allVerifsWithStale = this.memoryRepo.listClaimVerifications({
+        scopeType: scope.scopeType,
+        scopeId: scope.scopeId,
+        includeStale: true
+      });
+      const pastReports = this.backgroundJobRepo.listMaintenanceReports({
+        scopeType: scope.scopeType,
+        scopeId: scope.scopeId,
+        limit: 25
+      });
+
+      const failureCountByMemoryId = new Map<string, number>();
+      for (const r of pastReports) {
+        for (const f of r.findings) {
+          if (f.category === 'VERIFICATION_FAILED' && f.memoryId) {
+            failureCountByMemoryId.set(f.memoryId, (failureCountByMemoryId.get(f.memoryId) ?? 0) + 1);
+          }
+        }
+      }
+
+      const activeConflicts = this.memoryRepo.listClaimConflicts({
+        scopeType: scope.scopeType,
+        scopeId: scope.scopeId,
+        includeHistorical: false,
+        limit: maxItems
+      });
+      const conflictsByMemoryId = new Map<string, typeof activeConflicts.conflicts[number][]>();
+      for (const c of activeConflicts.conflicts) {
+        for (const origin of c.memories) {
+          const list = conflictsByMemoryId.get(origin.memoryId) ?? [];
+          list.push(c);
+          conflictsByMemoryId.set(origin.memoryId, list);
+        }
+      }
+
+      const maintenanceFindings: MemoryMaintenanceFinding[] = [];
+      const scanFindings: ProactiveScanFindingRecord[] = [];
+      const findingsByCategory: Record<string, number> = {};
+      const recommendations = new Set<string>();
+      const createdProposals: RemediationProposal[] = [];
+      const errors: string[] = [];
+      let deduplicatedCount = 0;
+      let staleDetected = 0;
+      let inconsistenciesDetected = 0;
+      const conflictsDetected = activeConflicts.conflicts.length;
+      const conflictsByType: Record<string, number> = {};
+      for (const c of activeConflicts.conflicts) {
+        conflictsByType[c.conflictType] = (conflictsByType[c.conflictType] ?? 0) + 1;
+      }
+
+      const queueCandidate = (candidate: {
+        readonly memory: Memory;
+        readonly findingType: RemediationFindingType;
+        readonly actionType: RemediationActionType;
+        readonly severity: 'INFO' | 'LOW' | 'MEDIUM' | 'HIGH';
+        readonly reason: string;
+        readonly claimId?: string | null;
+        readonly evidenceId?: string | null;
+        readonly dedupKey: string;
+        readonly actionPayload?: RemediationActionPayload;
+      }) => {
+        if (scanFindings.length >= maxFindingsPerScan) {
+          return;
+        }
+
+        findingsByCategory[candidate.findingType] = (findingsByCategory[candidate.findingType] ?? 0) + 1;
+
+        maintenanceFindings.push({
+          category:
+            candidate.findingType === 'STALE_MEMORY'
+              ? 'STALE_MEMORY'
+              : candidate.findingType === 'CONFLICTING_CLAIMS'
+                ? 'CONFLICT'
+                : candidate.findingType === 'REPEATED_VERIFICATION_FAILURES'
+                  ? 'VERIFICATION_FAILED'
+                  : 'INCONSISTENCY',
+          severity: candidate.severity,
+          memoryId: candidate.memory.id,
+          ...(candidate.claimId ? { claimId: candidate.claimId } : {}),
+          ...(candidate.evidenceId ? { evidenceId: candidate.evidenceId } : {}),
+          message: candidate.reason,
+          details: {
+            findingType: candidate.findingType,
+            recommendedAction: candidate.actionType,
+            scopeType: scope.scopeType,
+            scopeId: scope.scopeId,
+            scanRunId: scanRun.id,
+            detectedAt: nowIso
+          }
+        });
+
+        let proposalId: string | null = null;
+        let deduplicated = false;
+
+        if (proposeRemediations) {
+          if (createdProposals.length >= maxProposalsPerScan) {
+            scanFindings.push({
+              memoryId: candidate.memory.id,
+              findingType: candidate.findingType,
+              actionType: candidate.actionType,
+              severity: candidate.severity,
+              reason: candidate.reason,
+              claimId: candidate.claimId ?? null,
+              evidenceId: candidate.evidenceId ?? null,
+              detectedAt: nowIso,
+              proposalId: null,
+              deduplicated: false
+            });
+            return;
+          }
+
+          try {
+            assertScanLeaseIfAny();
+            const result = this.createProposalInternal(verified, candidate.memory, {
+              targetMemoryId: candidate.memory.id,
+              findingType: candidate.findingType,
+              actionType: candidate.actionType,
+              severity: candidate.severity,
+              reason: candidate.reason,
+              claimId: candidate.claimId ?? null,
+              evidenceId: candidate.evidenceId ?? null,
+              scheduleId: options.scheduleId ?? null,
+              scanRunId: scanRun.id,
+              dedupKey: candidate.dedupKey,
+              actionPayload: candidate.actionPayload
+            }, now, { enforceMaxPendingLimit: true });
+
+            proposalId = result.proposal.id;
+            deduplicated = result.deduplicated;
+            if (result.deduplicated) {
+              deduplicatedCount += 1;
+            } else {
+              createdProposals.push(result.proposal);
+            }
+          } catch (propErr) {
+            if (propErr instanceof LeaseFencingError || (propErr instanceof Error && propErr.name === 'LeaseLostError')) {
+              throw propErr;
+            }
+            const errMsg = defaultSecretScrubber.scrub(propErr instanceof Error ? propErr.message : String(propErr));
+            errors.push(`proposal(${candidate.memory.id}/${candidate.findingType}): ${errMsg}`);
+          }
+        }
+
+        scanFindings.push({
+          memoryId: candidate.memory.id,
+          findingType: candidate.findingType,
+          actionType: candidate.actionType,
+          severity: candidate.severity,
+          reason: candidate.reason,
+          claimId: candidate.claimId ?? null,
+          evidenceId: candidate.evidenceId ?? null,
+          detectedAt: nowIso,
+          proposalId,
+          deduplicated
+        });
+      };
+
+      for (const memory of activeMemories) {
+        if (scanFindings.length >= maxFindingsPerScan) {
+          break;
+        }
+        assertScanLeaseIfAny();
+        try {
+          const claims = this.memoryRepo.getClaimsByMemoryId(memory.id, scope);
+          const claimIds = new Set(claims.map((c) => c.id));
+          const assocsAll = this.memoryRepo.getClaimEvidenceAssociationsByMemoryId(memory.id, scope, {
+            includeInvalidated: true
+          });
       const activeAssocs = assocsAll.filter((a) => a.status === 'ACTIVE');
       const invalidatedAssocs = assocsAll.filter((a) => a.status === 'INVALIDATED');
       const memCurrentVerifs = currentVerifs.filter((v) => claimIds.has(v.claimId));
@@ -505,40 +762,163 @@ export class MemoryRemediationService {
           recommendations.add(`Review potentially stale memory '${memory.id}' (never treated as automatically false).`);
         }
       }
+        } catch (memErr) {
+          if (memErr instanceof LeaseFencingError || (memErr instanceof Error && memErr.name === 'LeaseLostError')) {
+            throw memErr;
+          }
+          const errMsg = defaultSecretScrubber.scrub(memErr instanceof Error ? memErr.message : String(memErr));
+          errors.push(`memory(${memory.id}): ${errMsg}`);
+        }
+      }
+
+      assertScanLeaseIfAny();
+
+      const summary: MemoryMaintenanceReportSummary = {
+        totalActiveMemoriesScanned: activeMemories.length,
+        verifiedPairsCount: 0,
+        failedVerificationsCount: 0,
+        staleMemoriesDetected: staleDetected,
+        inconsistenciesDetected,
+        activeConflictsDetected: conflictsDetected,
+        conflictsByType,
+        retriedVerificationsCount: 0,
+        autoMutatedCount: 0, // Strictly zero unapproved mutations
+        pendingApprovalActionsCount: createdProposals.length
+      };
+
+      const completedIso = currentNowIso();
+      const report = this.backgroundJobRepo.saveMaintenanceReport({
+        jobId: options.backgroundJobId ?? null,
+        scheduleId: options.scheduleId ?? null,
+        scopeType: scope.scopeType,
+        scopeId: scope.scopeId,
+        requestedBy: verified.principalId ?? verified.actor,
+        operations: ['DETECT_STALE', 'CONSISTENCY_CHECK', 'MONITOR_CONFLICTS', 'VERIFY_MEMORIES'],
+        status: errors.length > 0 ? 'PARTIAL' : createdProposals.length > 0 ? 'AWAITING_APPROVAL' : 'COMPLETED',
+        summary,
+        findings: maintenanceFindings,
+        recommendations: Array.from(recommendations),
+        createdAt: completedIso
+      });
+
+      const finalizedRun = this.remediationRepo.finalizeScanRun({
+        scanRunId: scanRun.id,
+        status: errors.length > 0 ? 'PARTIAL' : 'COMPLETED',
+        scannedMemoriesCount: activeMemories.length,
+        findingsCount: scanFindings.length,
+        findingsByCategory,
+        proposalsCreatedCount: createdProposals.length,
+        proposalsDeduplicatedCount: deduplicatedCount,
+        partialFailureCount: errors.length,
+        errors,
+        findings: scanFindings,
+        reportId: report.id,
+        completedAt: completedIso,
+        durationMs: Math.max(0, Date.now() - startWallMs)
+      });
+
+      this.appendAudit(verified, 'PROACTIVE_SCAN_COMPLETED', {
+        scanRunId: finalizedRun.id,
+        scheduleId: options.scheduleId ?? null,
+        status: finalizedRun.status,
+        findingsCount: finalizedRun.findingsCount,
+        proposalsCreatedCount: finalizedRun.proposalsCreatedCount,
+        proposalsDeduplicatedCount: finalizedRun.proposalsDeduplicatedCount,
+        partialFailureCount: finalizedRun.partialFailureCount,
+        durationMs: finalizedRun.durationMs,
+        scopeType: scope.scopeType,
+        scopeId: scope.scopeId
+      });
+
+      this.eventBus?.emit({
+        type: 'scan.completed',
+        scope,
+        scheduleId: options.scheduleId ?? undefined,
+        data: {
+          scanRunId: finalizedRun.id,
+          scheduleId: options.scheduleId ?? null,
+          status: finalizedRun.status,
+          scannedMemoriesCount: finalizedRun.scannedMemoriesCount,
+          findingsCount: finalizedRun.findingsCount,
+          findingsByCategory: finalizedRun.findingsByCategory,
+          proposalsCreatedCount: finalizedRun.proposalsCreatedCount,
+          proposalsDeduplicatedCount: finalizedRun.proposalsDeduplicatedCount,
+          partialFailureCount: finalizedRun.partialFailureCount,
+          durationMs: finalizedRun.durationMs
+        }
+      });
+
+      return {
+        scanRun: finalizedRun,
+        scannedMemoriesCount: activeMemories.length,
+        findingsCount: scanFindings.length,
+        createdProposals,
+        deduplicatedCount,
+        report
+      };
+    } catch (scanErr) {
+      const errMsg = defaultSecretScrubber.scrub(scanErr instanceof Error ? scanErr.message : String(scanErr));
+      const completedIso = currentNowIso();
+      const isLeaseLoss = scanErr instanceof LeaseFencingError || (scanErr instanceof Error && scanErr.name === 'LeaseLostError');
+
+      if (isLeaseLoss) {
+        this.appendAudit(verified, 'WORKER_LEASE_FENCING_REJECTED', {
+          scanRunId: scanRun.id,
+          scheduleId: options.scheduleId ?? null,
+          workerId: options.workerId ?? null,
+          fencingToken: options.fencingToken ?? null,
+          scopeType: scope.scopeType,
+          scopeId: scope.scopeId,
+          reason: errMsg
+        });
+        this.eventBus?.emit({
+          type: 'worker.lease_lost',
+          scope,
+          scheduleId: options.scheduleId ?? undefined,
+          data: {
+            scanRunId: scanRun.id,
+            workerId: options.workerId ?? null,
+            fencingToken: options.fencingToken ?? null,
+            reason: errMsg
+          }
+        });
+      } else {
+        this.remediationRepo.finalizeScanRun({
+          scanRunId: scanRun.id,
+          status: 'FAILED',
+          scannedMemoriesCount: 0,
+          findingsCount: 0,
+          findingsByCategory: {},
+          proposalsCreatedCount: 0,
+          proposalsDeduplicatedCount: 0,
+          partialFailureCount: 1,
+          errors: [errMsg],
+          findings: [],
+          reportId: null,
+          completedAt: completedIso,
+          durationMs: Math.max(0, Date.now() - startWallMs)
+        });
+        this.appendAudit(verified, 'PROACTIVE_SCAN_FAILED', {
+          scanRunId: scanRun.id,
+          scheduleId: options.scheduleId ?? null,
+          scopeType: scope.scopeType,
+          scopeId: scope.scopeId,
+          error: errMsg
+        });
+        this.eventBus?.emit({
+          type: 'scan.failed',
+          scope,
+          scheduleId: options.scheduleId ?? undefined,
+          data: {
+            scanRunId: scanRun.id,
+            scheduleId: options.scheduleId ?? null,
+            error: errMsg
+          }
+        });
+      }
+
+      throw scanErr;
     }
-
-    const summary: MemoryMaintenanceReportSummary = {
-      totalActiveMemoriesScanned: activeMemories.length,
-      verifiedPairsCount: 0,
-      failedVerificationsCount: 0,
-      staleMemoriesDetected: staleDetected,
-      inconsistenciesDetected,
-      activeConflictsDetected: conflictsDetected,
-      conflictsByType,
-      retriedVerificationsCount: 0,
-      autoMutatedCount: 0, // Strictly zero unapproved mutations
-      pendingApprovalActionsCount: createdProposals.length
-    };
-
-    const report = this.backgroundJobRepo.saveMaintenanceReport({
-      scopeType: scope.scopeType,
-      scopeId: scope.scopeId,
-      requestedBy: verified.principalId ?? verified.actor,
-      operations: ['DETECT_STALE', 'CONSISTENCY_CHECK', 'MONITOR_CONFLICTS', 'VERIFY_MEMORIES'],
-      status: createdProposals.length > 0 ? 'AWAITING_APPROVAL' : 'COMPLETED',
-      summary,
-      findings: maintenanceFindings,
-      recommendations: Array.from(recommendations),
-      createdAt: nowIso
-    });
-
-    return {
-      scannedMemoriesCount: activeMemories.length,
-      findingsCount: maintenanceFindings.length,
-      createdProposals,
-      deduplicatedCount,
-      report
-    };
   }
 
   /**
@@ -587,11 +967,13 @@ export class MemoryRemediationService {
   private createProposalInternal(
     verifiedCaller: CallerContext,
     memory: Memory,
-    input: CreateRemediationProposalInput,
-    now: Date
+    input: CreateRemediationProposalInput & { readonly scanRunId?: string | null },
+    now: Date,
+    internalOpts: { readonly enforceMaxPendingLimit?: boolean } = {}
   ): { readonly proposal: RemediationProposal; readonly deduplicated: boolean } {
     const nowIso = now.toISOString();
-    const expiresInMs = input.expiresInMs ?? DEFAULT_EXPIRY_MS;
+    const policy = this.remediationRepo.getApprovalPolicy(verifiedCaller.scope.scopeType, verifiedCaller.scope.scopeId);
+    const expiresInMs = input.expiresInMs ?? policy.approvalExpirationMs;
     if (!Number.isInteger(expiresInMs) || expiresInMs < 100 || expiresInMs > 90 * 24 * 60 * 60_000) {
       throw new ValidationError('expiresInMs must be an integer between 100 and 7776000000.');
     }
@@ -620,6 +1002,7 @@ export class MemoryRemediationService {
       evidenceId: input.evidenceId ?? null,
       reportId: input.reportId ?? null,
       scheduleId: input.scheduleId ?? null,
+      scanRunId: input.scanRunId ?? null,
       dedupKey,
       reason: defaultSecretScrubber.scrub(input.reason.trim()),
       severity: input.severity ?? 'MEDIUM',
@@ -631,6 +1014,7 @@ export class MemoryRemediationService {
       ownerPrincipalId: verifiedCaller.principalId ?? verifiedCaller.actor,
       maxRetries,
       expiresAt,
+      ...(internalOpts.enforceMaxPendingLimit !== false ? { maxPendingProposals: policy.maxPendingProposals } : {}),
       nowIso
     });
 
@@ -639,6 +1023,7 @@ export class MemoryRemediationService {
         proposalId: proposal.id,
         findingType: proposal.findingType,
         targetMemoryId: proposal.targetMemoryId,
+        scanRunId: proposal.scanRunId,
         scopeType: proposal.scopeType,
         scopeId: proposal.scopeId
       });
@@ -648,8 +1033,38 @@ export class MemoryRemediationService {
         targetMemoryId: proposal.targetMemoryId,
         targetVersion: proposal.targetVersion,
         proposalDigest: proposal.proposalDigest,
+        scanRunId: proposal.scanRunId,
         scopeType: proposal.scopeType,
         scopeId: proposal.scopeId
+      });
+      this.eventBus?.emit({
+        type: 'remediation.proposed',
+        scope: { scopeType: proposal.scopeType, scopeId: proposal.scopeId },
+        scheduleId: proposal.scheduleId ?? undefined,
+        data: {
+          proposalId: proposal.id,
+          findingType: proposal.findingType,
+          actionType: proposal.actionType,
+          targetMemoryId: proposal.targetMemoryId,
+          severity: proposal.severity,
+          scanRunId: proposal.scanRunId,
+          status: proposal.status,
+          expiresAt: proposal.expiresAt
+        }
+      });
+      this.eventBus?.emit({
+        type: 'remediation.awaiting_approval',
+        scope: { scopeType: proposal.scopeType, scopeId: proposal.scopeId },
+        scheduleId: proposal.scheduleId ?? undefined,
+        data: {
+          proposalId: proposal.id,
+          findingType: proposal.findingType,
+          actionType: proposal.actionType,
+          targetMemoryId: proposal.targetMemoryId,
+          severity: proposal.severity,
+          reason: proposal.reason,
+          expiresAt: proposal.expiresAt
+        }
       });
       this.emitProposalUpdated(proposal);
     }
@@ -754,6 +1169,33 @@ export class MemoryRemediationService {
       throw new ValidationError("Remediation decision must be 'APPROVED' or 'REJECTED'.");
     }
 
+    const policy = this.remediationRepo.getApprovalPolicy(verified.scope.scopeType, verified.scope.scopeId);
+    const callerRole: RemediationApproverRole =
+      typeof principal === 'object' && principal !== null
+        ? (principal.role as RemediationApproverRole)
+        : perms.has('DELETE')
+          ? 'ADMIN'
+          : 'MEMBER';
+    if (!policy.authorizedApproverRoles.includes(callerRole)) {
+      this.appendAudit(verified, 'MEMORY_ACCESS_DENIED', {
+        reason: 'POLICY_APPROVER_ROLE_DENIED',
+        proposalId,
+        role: callerRole,
+        allowedRoles: policy.authorizedApproverRoles
+      });
+      throw new SecurityViolationError(
+        `Role '${callerRole}' is not authorized by scope approval policy to decide remediation proposals.`,
+        'PERMISSION_DENIED',
+        { proposalId, role: callerRole }
+      );
+    }
+    if (decision === 'APPROVED' && policy.requireReasonOnApprove && (!options.reason || options.reason.trim() === '')) {
+      throw new ValidationError('Scope approval policy requires a non-empty reason when approving.');
+    }
+    if (decision === 'REJECTED' && policy.requireReasonOnReject && (!options.reason || options.reason.trim() === '')) {
+      throw new ValidationError('Scope approval policy requires a non-empty reason when rejecting.');
+    }
+
     const existing = this.remediationRepo.getProposalById(proposalId);
     if (!existing) {
       throw new RemediationNotFoundError(proposalId);
@@ -762,10 +1204,7 @@ export class MemoryRemediationService {
 
     const decidedBy = typeof principal === 'string' ? principal : principal.principalId;
     const now = options.now ?? new Date();
-    const startWallMs = Date.now();
     const nowIso = now.toISOString();
-    const currentNowIso = (): string =>
-      new Date(now.getTime() + Math.max(0, Date.now() - startWallMs)).toISOString();
 
     const { proposal, approval } = this.remediationRepo.recordApprovalDecision({
       proposalId,
@@ -798,8 +1237,497 @@ export class MemoryRemediationService {
     }
 
     const updatedProposal = this.remediationRepo.getProposalById(proposal.id)!;
+    this.eventBus?.emit({
+      type: decision === 'APPROVED' ? 'remediation.approved' : 'remediation.rejected',
+      scope: { scopeType: updatedProposal.scopeType, scopeId: updatedProposal.scopeId },
+      scheduleId: updatedProposal.scheduleId ?? undefined,
+      data: {
+        proposalId: updatedProposal.id,
+        actionType: updatedProposal.actionType,
+        targetMemoryId: updatedProposal.targetMemoryId,
+        decision,
+        decidedBy,
+        status: updatedProposal.status,
+        reason: options.reason ?? null
+      }
+    });
     this.emitProposalUpdated(updatedProposal);
     return { proposal: updatedProposal, approval, job };
+  }
+
+  /**
+   * Processes batch decisions while enforcing independent per-proposal validation,
+   * role/permission checks, and cryptographic grant binding (zero bypass).
+   */
+  public approveProposalsBatch(
+    caller: CallerContext,
+    principal: AuthenticatedPrincipal | string,
+    input: BatchApproveRemediationInput,
+    now: Date = new Date()
+  ): BatchApproveRemediationResult {
+    const verified = this.verifyCaller(caller, 'APPROVE');
+    if (verified.actor !== 'USER') {
+      throw new SecurityViolationError(
+        `Only human USER callers may batch-approve remediation proposals (received actor='${verified.actor}').`,
+        'UNAUTHORIZED_APPROVAL'
+      );
+    }
+    if (!input || !Array.isArray(input.proposalIds) || input.proposalIds.length === 0) {
+      throw new ValidationError('proposalIds must be a non-empty array of remediation proposal IDs.');
+    }
+
+    const policy = this.remediationRepo.getApprovalPolicy(verified.scope.scopeType, verified.scope.scopeId);
+    if (input.proposalIds.length > policy.maxBatchApproveSize) {
+      throw new ValidationError(
+        `Batch size (${input.proposalIds.length}) exceeds scope policy maxBatchApproveSize (${policy.maxBatchApproveSize}).`
+      );
+    }
+
+    const uniqueIds = Array.from(new Set(input.proposalIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length !== input.proposalIds.length) {
+      throw new ValidationError('proposalIds must contain non-empty unique IDs.');
+    }
+
+    const results: BatchApproveRemediationItemResult[] = [];
+    let succeededCount = 0;
+    let failedCount = 0;
+
+    for (const proposalId of uniqueIds) {
+      try {
+        const res = this.approveProposal(verified, principal, proposalId, input.decision, {
+          reason: input.reason,
+          enqueueExecution: input.enqueueExecution,
+          now
+        });
+        succeededCount += 1;
+        results.push({
+          proposalId,
+          ok: true,
+          proposal: res.proposal,
+          approval: res.approval,
+          job: res.job
+        });
+      } catch (err) {
+        failedCount += 1;
+        const code = err && typeof err === 'object' && 'code' in err ? String((err as { code: unknown }).code) : 'ERROR';
+        const message = defaultSecretScrubber.scrub(err instanceof Error ? err.message : String(err));
+        results.push({
+          proposalId,
+          ok: false,
+          error: { code, message }
+        });
+      }
+    }
+
+    this.appendAudit(verified, 'REMEDIATION_BATCH_DECIDED', {
+      decision: input.decision,
+      totalRequested: uniqueIds.length,
+      succeededCount,
+      failedCount,
+      scopeType: verified.scope.scopeType,
+      scopeId: verified.scope.scopeId
+    });
+
+    return {
+      decision: input.decision,
+      totalRequested: uniqueIds.length,
+      succeededCount,
+      failedCount,
+      results
+    };
+  }
+
+  public listPendingApprovals(
+    caller: CallerContext,
+    limit: number = 50,
+    offset: number = 0
+  ): RemediationProposal[] {
+    return this.listProposals(caller, { status: 'AWAITING_APPROVAL', limit, offset });
+  }
+
+  public listScanRuns(
+    caller: CallerContext,
+    filter: Omit<ListProactiveScanRunsFilter, 'scopeType' | 'scopeId'> = {}
+  ): ProactiveScanRun[] {
+    const verified = this.verifyCaller(caller, 'READ');
+    return this.remediationRepo.listScanRuns({
+      ...filter,
+      scopeType: verified.scope.scopeType,
+      scopeId: verified.scope.scopeId
+    });
+  }
+
+  public getScanRun(caller: CallerContext, scanRunId: string): ProactiveScanRun {
+    const verified = this.verifyCaller(caller, 'READ');
+    const scanRun = this.remediationRepo.getScanRunById(scanRunId);
+    if (!scanRun) {
+      throw new RemediationNotFoundError(scanRunId);
+    }
+    if (scanRun.scopeType !== verified.scope.scopeType || scanRun.scopeId !== verified.scope.scopeId) {
+      throw new SecurityViolationError(
+        `Scan run '${scanRunId}' belongs to scope '${scanRun.scopeType}:${scanRun.scopeId}', not caller scope '${verified.scope.scopeType}:${verified.scope.scopeId}'.`,
+        'MEMORY_SCOPE_VIOLATION'
+      );
+    }
+    return scanRun;
+  }
+
+  public getApprovalPolicy(caller: CallerContext): RemediationApprovalPolicy {
+    const verified = this.verifyCaller(caller, 'READ');
+    return this.remediationRepo.getApprovalPolicy(verified.scope.scopeType, verified.scope.scopeId);
+  }
+
+  public listApprovalPolicyHistory(
+    caller: CallerContext,
+    limit: number = 50,
+    offset: number = 0
+  ): RemediationPolicyEvent[] {
+    const verified = this.verifyCaller(caller, 'READ');
+    return this.remediationRepo.listApprovalPolicyHistory(
+      verified.scope.scopeType,
+      verified.scope.scopeId,
+      limit,
+      offset
+    );
+  }
+
+  public updateApprovalPolicy(
+    caller: CallerContext,
+    principal: AuthenticatedPrincipal | string,
+    updates: UpdateRemediationPolicyInput,
+    now: Date = new Date()
+  ): { readonly policy: RemediationApprovalPolicy; readonly event: RemediationPolicyEvent } {
+    const verified = this.verifyCaller(caller, 'APPROVE');
+    if (verified.actor !== 'USER') {
+      throw new SecurityViolationError(
+        `Only authorized human USER callers may update remediation approval policies (actor='${verified.actor}').`,
+        'PERMISSION_DENIED'
+      );
+    }
+    const perms = verified.permissions instanceof Set ? verified.permissions : new Set(verified.permissions);
+    if (!perms.has('DELETE')) {
+      throw new SecurityViolationError(
+        'Only ADMIN callers may modify scope approval policies.',
+        'PERMISSION_DENIED'
+      );
+    }
+    if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
+      throw new ValidationError('UpdateRemediationPolicyInput must be an object.');
+    }
+
+    if (updates.approvalExpirationMs !== undefined) {
+      if (!Number.isInteger(updates.approvalExpirationMs) || updates.approvalExpirationMs < 100 || updates.approvalExpirationMs > 90 * 24 * 60 * 60_000) {
+        throw new ValidationError('approvalExpirationMs must be an integer between 100 and 7776000000.');
+      }
+    }
+    if (updates.authorizedApproverRoles !== undefined) {
+      if (!Array.isArray(updates.authorizedApproverRoles) || updates.authorizedApproverRoles.length === 0) {
+        throw new ValidationError('authorizedApproverRoles must be a non-empty array.');
+      }
+      for (const r of updates.authorizedApproverRoles) {
+        if (!VALID_APPROVER_ROLES.has(r)) {
+          throw new ValidationError(`Unsupported approver role '${String(r)}'.`);
+        }
+      }
+    }
+    if (updates.maxPendingProposals !== undefined) {
+      if (!Number.isInteger(updates.maxPendingProposals) || updates.maxPendingProposals < 1 || updates.maxPendingProposals > 5000) {
+        throw new ValidationError('maxPendingProposals must be an integer between 1 and 5000.');
+      }
+    }
+    if (updates.maxProposalsPerScan !== undefined) {
+      if (!Number.isInteger(updates.maxProposalsPerScan) || updates.maxProposalsPerScan < 1 || updates.maxProposalsPerScan > 1000) {
+        throw new ValidationError('maxProposalsPerScan must be an integer between 1 and 1000.');
+      }
+    }
+    if (updates.maxFindingsPerScan !== undefined) {
+      if (!Number.isInteger(updates.maxFindingsPerScan) || updates.maxFindingsPerScan < 1 || updates.maxFindingsPerScan > 5000) {
+        throw new ValidationError('maxFindingsPerScan must be an integer between 1 and 5000.');
+      }
+    }
+    if (updates.maxBatchApproveSize !== undefined) {
+      if (!Number.isInteger(updates.maxBatchApproveSize) || updates.maxBatchApproveSize < 1 || updates.maxBatchApproveSize > 200) {
+        throw new ValidationError('maxBatchApproveSize must be an integer between 1 and 200.');
+      }
+    }
+    if (updates.leaseCleanupRetentionMs !== undefined) {
+      if (!Number.isInteger(updates.leaseCleanupRetentionMs) || updates.leaseCleanupRetentionMs < 100 || updates.leaseCleanupRetentionMs > 30 * 24 * 60 * 60_000) {
+        throw new ValidationError('leaseCleanupRetentionMs must be an integer between 100 and 2592000000.');
+      }
+    }
+
+    const changedBy = typeof principal === 'string' ? principal : principal.principalId;
+    const nowIso = now.toISOString();
+    const res = this.remediationRepo.upsertApprovalPolicy({
+      scopeType: verified.scope.scopeType,
+      scopeId: verified.scope.scopeId,
+      updates,
+      changedBy,
+      nowIso
+    });
+
+    this.appendAudit(verified, 'REMEDIATION_POLICY_UPDATED', {
+      scopeType: res.policy.scopeType,
+      scopeId: res.policy.scopeId,
+      changedBy,
+      reason: res.policy.reason
+    });
+    this.eventBus?.emit({
+      type: 'remediation.policy_updated',
+      scope: verified.scope,
+      data: {
+        policy: res.policy,
+        changedBy,
+        reason: res.policy.reason
+      }
+    });
+
+    return res;
+  }
+
+  /**
+   * Executes idempotent scope maintenance: expires elapsed proposals and unused approval grants,
+   * reclaims abandoned EXECUTING proposals and expired leases safely (never touching unexpired active leases
+   * or memory content), reports permanently failed jobs, and cleans historical lease rows.
+   */
+  public runRemediationMaintenance(
+    caller: CallerContext,
+    options: {
+      readonly config?: RemediationMaintenanceConfig;
+      readonly scheduleId?: string | null;
+      readonly backgroundJobId?: string | null;
+      readonly workerId?: string;
+      readonly leaseToken?: string;
+      readonly fencingToken?: number;
+      readonly leaseResourceId?: string;
+      readonly now?: Date;
+    } = {}
+  ): RemediationMaintenanceRun {
+    const verified = this.verifyCaller(caller, 'WRITE');
+    const scope = verified.scope;
+    const policy = this.remediationRepo.getApprovalPolicy(scope.scopeType, scope.scopeId);
+    const config = validateRemediationMaintenanceConfig(options.config);
+    const now = options.now ?? new Date();
+    const startWallMs = Date.now();
+    const startedIso = now.toISOString();
+    const currentNowIso = (): string =>
+      new Date(now.getTime() + Math.max(0, Date.now() - startWallMs)).toISOString();
+
+    const workerId = options.workerId ?? `remed-maint-${randomUUID().slice(0, 8)}`;
+    const leaseResourceId = options.leaseResourceId ?? `maint:${scope.scopeType}:${scope.scopeId}`;
+    let acquiredOwnLease: { leaseToken: string; fencingToken: number } | null = null;
+
+    if (options.leaseToken && options.fencingToken !== undefined) {
+      this.backgroundJobRepo.leaseRepo.assertValidLease({
+        resourceType: 'MAINTENANCE_SWEEP',
+        resourceId: leaseResourceId,
+        workerId,
+        leaseToken: options.leaseToken,
+        fencingToken: options.fencingToken,
+        nowIso: currentNowIso()
+      });
+    } else {
+      const acq = this.backgroundJobRepo.leaseRepo.acquireLease({
+        resourceType: 'MAINTENANCE_SWEEP',
+        resourceId: leaseResourceId,
+        workerId,
+        leaseDurationMs: 30_000,
+        nowIso: startedIso
+      });
+      if (!acq.acquired || !acq.lease) {
+        throw new RemediationConflictError(
+          `Another worker currently holds maintenance lease for scope '${scope.scopeType}:${scope.scopeId}'.`,
+          leaseResourceId
+        );
+      }
+      acquiredOwnLease = {
+        leaseToken: acq.lease.leaseToken,
+        fencingToken: acq.lease.fencingToken
+      };
+    }
+
+    const activeLeaseToken = options.leaseToken ?? acquiredOwnLease!.leaseToken;
+    const activeFencingToken = options.fencingToken ?? acquiredOwnLease!.fencingToken;
+
+    const assertMaintLease = () => {
+      this.backgroundJobRepo.leaseRepo.assertValidLease({
+        resourceType: 'MAINTENANCE_SWEEP',
+        resourceId: leaseResourceId,
+        workerId,
+        leaseToken: activeLeaseToken,
+        fencingToken: activeFencingToken,
+        nowIso: currentNowIso()
+      });
+    };
+
+    try {
+      const errors: string[] = [];
+      let expiredProposalsCount = 0;
+      let expiredApprovalsCount = 0;
+      let abandonedExecutionsRecoveredCount = 0;
+      let retriedJobsCount = 0;
+      let permanentlyFailedJobsCount = 0;
+      let cleanedLeasesCount = 0;
+
+      if (config.expireStaleProposals ?? true) {
+        assertMaintLease();
+        const { expiredProposals, expiredApprovalsCount: expApp } =
+          this.remediationRepo.expireStaleProposalsAndApprovals(currentNowIso(), scope);
+        expiredProposalsCount = expiredProposals.length;
+        expiredApprovalsCount = expApp;
+        if (expiredProposalsCount > 0) {
+          this.appendAudit(verified, 'REMEDIATION_PROPOSALS_EXPIRED', {
+            scopeType: scope.scopeType,
+            scopeId: scope.scopeId,
+            expiredProposalsCount,
+            expiredApprovalsCount,
+            proposalIds: expiredProposals.map((p) => p.id)
+          });
+          for (const p of expiredProposals) {
+            this.eventBus?.emit({
+              type: 'remediation.expired',
+              scope,
+              scheduleId: p.scheduleId ?? undefined,
+              data: {
+                proposalId: p.id,
+                targetMemoryId: p.targetMemoryId,
+                actionType: p.actionType,
+                expiresAt: p.expiresAt,
+                status: 'EXPIRED'
+              }
+            });
+          }
+        }
+      }
+
+      if (config.recoverAbandonedExecutions ?? true) {
+        assertMaintLease();
+        const reclaimedJobs = this.backgroundJobRepo.reclaimExpiredJobLeases(currentNowIso());
+        const scopedReclaimed = reclaimedJobs.filter(
+          (j) => j.scopeType === scope.scopeType && j.scopeId === scope.scopeId
+        );
+        retriedJobsCount = scopedReclaimed.filter((j) => j.status === 'RETRYING').length;
+
+        const abandonTimeoutMs = config.executionAbandonmentTimeoutMs ?? 60_000;
+        const staleBeforeIso = new Date(now.getTime() - abandonTimeoutMs).toISOString();
+        const recovered = this.remediationRepo.recoverAbandonedExecutions({
+          scopeType: scope.scopeType,
+          scopeId: scope.scopeId,
+          staleBeforeIso,
+          nowIso: currentNowIso()
+        });
+        abandonedExecutionsRecoveredCount = recovered.length;
+        for (const rec of recovered) {
+          if (rec.status === 'RETRYING') {
+            try {
+              const retryJob = this.enqueueExecutionJobInternal(verified, rec, now);
+              this.remediationRepo.linkBackgroundJob(rec.id, retryJob.id, currentNowIso());
+            } catch (enqErr) {
+              errors.push(`enqueueRetry(${rec.id}): ${enqErr instanceof Error ? enqErr.message : String(enqErr)}`);
+            }
+          }
+        }
+      }
+
+      const failedJobs = this.backgroundJobRepo.listJobs({
+        scopeType: scope.scopeType,
+        scopeId: scope.scopeId,
+        deadLettered: true,
+        limit: 200
+      });
+      permanentlyFailedJobsCount = failedJobs.length;
+
+      if (config.cleanupExpiredLeases ?? true) {
+        assertMaintLease();
+        const retentionMs = config.leaseRetentionMs ?? policy.leaseCleanupRetentionMs;
+        const olderThanIso = new Date(now.getTime() - retentionMs).toISOString();
+        const cleaned = this.backgroundJobRepo.leaseRepo.cleanupExpiredOrReleasedLeases({
+          olderThanIso,
+          nowIso: currentNowIso()
+        });
+        cleanedLeasesCount = cleaned.deletedCount;
+      }
+
+      assertMaintLease();
+      const completedIso = currentNowIso();
+      const run = this.remediationRepo.createMaintenanceRun({
+        scheduleId: options.scheduleId ?? null,
+        backgroundJobId: options.backgroundJobId ?? null,
+        scopeType: scope.scopeType,
+        scopeId: scope.scopeId,
+        status: errors.length > 0 ? 'PARTIAL' : 'COMPLETED',
+        workerId,
+        fencingToken: activeFencingToken,
+        expiredProposalsCount,
+        expiredApprovalsCount,
+        abandonedExecutionsRecoveredCount,
+        retriedJobsCount,
+        permanentlyFailedJobsCount,
+        cleanedLeasesCount,
+        errors,
+        startedAt: startedIso,
+        completedAt: completedIso,
+        durationMs: Math.max(0, Date.now() - startWallMs)
+      });
+
+      this.appendAudit(verified, 'REMEDIATION_MAINTENANCE_COMPLETED', {
+        maintenanceRunId: run.id,
+        scopeType: scope.scopeType,
+        scopeId: scope.scopeId,
+        expiredProposalsCount,
+        expiredApprovalsCount,
+        abandonedExecutionsRecoveredCount,
+        retriedJobsCount,
+        permanentlyFailedJobsCount,
+        cleanedLeasesCount
+      });
+
+      this.eventBus?.emit({
+        type: 'remediation.maintenance_completed',
+        scope,
+        scheduleId: options.scheduleId ?? undefined,
+        data: {
+          maintenanceRunId: run.id,
+          expiredProposalsCount,
+          expiredApprovalsCount,
+          abandonedExecutionsRecoveredCount,
+          retriedJobsCount,
+          permanentlyFailedJobsCount,
+          cleanedLeasesCount,
+          durationMs: run.durationMs
+        }
+      });
+
+      return run;
+    } finally {
+      if (acquiredOwnLease) {
+        this.backgroundJobRepo.leaseRepo.releaseLease({
+          resourceType: 'MAINTENANCE_SWEEP',
+          resourceId: leaseResourceId,
+          workerId,
+          leaseToken: acquiredOwnLease.leaseToken,
+          fencingToken: acquiredOwnLease.fencingToken,
+          nowIso: currentNowIso()
+        });
+      }
+    }
+  }
+
+  public listMaintenanceRuns(
+    caller: CallerContext,
+    filter: Omit<ListRemediationMaintenanceRunsFilter, 'scopeType' | 'scopeId'> = {}
+  ): RemediationMaintenanceRun[] {
+    const verified = this.verifyCaller(caller, 'READ');
+    return this.remediationRepo.listMaintenanceRuns({
+      ...filter,
+      scopeType: verified.scope.scopeType,
+      scopeId: verified.scope.scopeId
+    });
+  }
+
+  public getMetrics(caller: CallerContext): RemediationMetricsSummary {
+    const verified = this.verifyCaller(caller, 'READ');
+    return this.remediationRepo.getMetrics(verified.scope.scopeType, verified.scope.scopeId);
   }
 
   public cancelProposal(
@@ -1035,6 +1963,17 @@ export class MemoryRemediationService {
         }
       );
 
+      this.eventBus?.emit({
+        type: 'remediation.completed',
+        scope,
+        scheduleId: completed.scheduleId ?? undefined,
+        data: {
+          proposalId: completed.id,
+          actionType: completed.actionType,
+          targetMemoryId: completed.targetMemoryId,
+          status: completed.status
+        }
+      });
       this.emitProposalUpdated(completed);
       return completed;
     } catch (err) {
@@ -1050,9 +1989,22 @@ export class MemoryRemediationService {
             proposalId: proposal.id,
             workerId: options.workerId,
             jobId: options.jobId ?? null,
+            scopeType: proposal.scopeType,
+            scopeId: proposal.scopeId,
             reason: msg
           }
         );
+        this.eventBus?.emit({
+          type: 'worker.lease_lost',
+          scope,
+          scheduleId: proposal.scheduleId ?? undefined,
+          data: {
+            proposalId: proposal.id,
+            workerId: options.workerId,
+            jobId: options.jobId ?? null,
+            reason: msg
+          }
+        });
         throw err;
       }
 
@@ -1063,6 +2015,18 @@ export class MemoryRemediationService {
           failureCategory: err.category,
           errorSummary: msg,
           nowIso: endIso
+        });
+        this.eventBus?.emit({
+          type: 'remediation.failed',
+          scope,
+          scheduleId: failed.scheduleId ?? undefined,
+          data: {
+            proposalId: failed.id,
+            actionType: failed.actionType,
+            targetMemoryId: failed.targetMemoryId,
+            failureCategory: failed.failureCategory,
+            error: msg
+          }
         });
         this.emitProposalUpdated(failed);
         throw err;
@@ -1086,6 +2050,18 @@ export class MemoryRemediationService {
           failureCategory: 'PERMANENT',
           errorSummary: msg,
           nowIso: endIso
+        });
+        this.eventBus?.emit({
+          type: 'remediation.failed',
+          scope,
+          scheduleId: failed.scheduleId ?? undefined,
+          data: {
+            proposalId: failed.id,
+            actionType: failed.actionType,
+            targetMemoryId: failed.targetMemoryId,
+            failureCategory: failed.failureCategory,
+            error: msg
+          }
         });
         this.emitProposalUpdated(failed);
       }
@@ -1397,6 +2373,13 @@ export class MemoryRemediationService {
       | 'MEMORY_REMEDIATION_FAILED'
       | 'MEMORY_REMEDIATION_CANCELLED'
       | 'MEMORY_REMEDIATION_EXPIRED'
+      | 'PROACTIVE_SCAN_STARTED'
+      | 'PROACTIVE_SCAN_COMPLETED'
+      | 'PROACTIVE_SCAN_FAILED'
+      | 'REMEDIATION_POLICY_UPDATED'
+      | 'REMEDIATION_PROPOSALS_EXPIRED'
+      | 'REMEDIATION_MAINTENANCE_COMPLETED'
+      | 'REMEDIATION_BATCH_DECIDED'
       | 'WORKER_LEASE_FENCING_REJECTED'
       | 'MEMORY_ACCESS_DENIED',
     details: Record<string, unknown>
