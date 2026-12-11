@@ -128,7 +128,12 @@ export class TaskScheduler {
   private systemTaskInitialized: boolean = false;
 
   constructor(options: TaskSchedulerOptions) {
-    if (options.scheduleRepo.db !== options.taskRepo.db || options.taskRepo.db !== options.auditRepo.db) {
+    if (options.scheduleRepo.db !== options.auditRepo.db) {
+      throw new ValidationError(
+        'ScheduleRepository and AuditRepository must share the exact same DatabaseManager instance.'
+      );
+    }
+    if (!options.taskRepo.isPostgres && options.scheduleRepo.db !== options.taskRepo.db) {
       throw new ValidationError(
         'ScheduleRepository, TaskRepository, and AuditRepository must share the exact same DatabaseManager instance.'
       );
@@ -164,6 +169,7 @@ export class TaskScheduler {
     this.isStopping = false;
     this.isStarted = true;
 
+    await this.ensureSystemSchedulerTaskAsync();
     await this.recoverInterruptedOccurrences(now);
 
     this.timer = setInterval(() => {
@@ -719,6 +725,58 @@ export class TaskScheduler {
     return updated;
   }
 
+  public async cancelScheduleAsync(caller: CallerContext, scheduleId: string): Promise<Schedule> {
+    await this.ensureSystemSchedulerTaskAsync();
+    const verified = this.verifyCaller(caller, 'WRITE');
+    const existing = this.getSchedule(caller, scheduleId);
+    this.assertScheduleOwnershipOrAdmin(existing, verified, 'cancel');
+
+    if (existing.status === 'CANCELLED') {
+      return existing;
+    }
+
+    if (!this.taskRepo.isPostgres) {
+      return this.cancelSchedule(caller, scheduleId);
+    }
+
+    let cancelTaskId: string | null = null;
+    const updated = this.scheduleRepo.db.transaction(() => {
+      const next = this.scheduleRepo.updateScheduleStatus(
+        scheduleId,
+        ['ACTIVE', 'PAUSED'],
+        'CANCELLED',
+        { nextRunAt: null }
+      );
+      const activeOcc = this.scheduleRepo.getActiveOccurrenceForSchedule(scheduleId);
+      if (activeOcc && (activeOcc.status === 'CLAIMED' || activeOcc.status === 'TASK_CREATED')) {
+        this.scheduleRepo.updateOccurrenceStatus(activeOcc.id, 'CANCELLED', {
+          errorSummary: 'Schedule cancelled before execution.'
+        });
+        cancelTaskId = activeOcc.taskId ?? null;
+      }
+      this.appendSchedulerAudit('SCHEDULE_CANCELLED', verified.actor === 'SYSTEM' ? 'SYSTEM' : 'USER', {
+        scheduleId
+      });
+      return next;
+    });
+
+    if (cancelTaskId) {
+      const linkedTask = await this.taskRepo.getTaskByIdAsync(cancelTaskId);
+      if (linkedTask && linkedTask.status === 'SUBMITTED') {
+        await this.taskRepo.updateTaskStatusAsync(linkedTask.id, 'SUBMITTED', 'CANCELLED', 'Schedule cancelled.');
+      }
+    }
+
+    this.eventBus?.emit({
+      type: 'schedule.updated',
+      scope: { scopeType: updated.scopeType, scopeId: updated.scopeId },
+      scheduleId: updated.id,
+      data: { schedule: updated }
+    });
+
+    return updated;
+  }
+
   // --- Execution & Recovery ---
 
   /**
@@ -745,6 +803,7 @@ export class TaskScheduler {
    * Recovers interrupted occurrences after a crash across all 5 interruption points.
    */
   public async recoverInterruptedOccurrences(now: Date = new Date()): Promise<void> {
+    await this.ensureSystemSchedulerTaskAsync();
     const incomplete = this.scheduleRepo.listIncompleteOccurrences();
     for (const occ of incomplete) {
       if (this.isStopping) {
@@ -755,6 +814,7 @@ export class TaskScheduler {
   }
 
   private async runTickInternal(now: Date): Promise<void> {
+    await this.ensureSystemSchedulerTaskAsync();
     // 1. Reconcile any incomplete occurrences (e.g., tasks whose approvals were decided)
     const incomplete = this.scheduleRepo.listIncompleteOccurrences();
     for (const occ of incomplete) {
@@ -798,7 +858,7 @@ export class TaskScheduler {
     // Crash Case 2 & 3: CLAIMED without task_id
     if (currentOcc.status === 'CLAIMED' && !currentOcc.taskId) {
       const candidateTaskId = deterministicTaskIdForOccurrence(currentOcc.id);
-      const existingTask = this.taskRepo.getTaskById(candidateTaskId);
+      const existingTask = await this.taskRepo.getTaskByIdAsync(candidateTaskId);
 
       if (existingTask) {
         // Crash occurred AFTER task creation but BEFORE occurrence update
@@ -843,7 +903,7 @@ export class TaskScheduler {
           return;
         }
 
-        currentOcc = this.createTaskAndLinkOccurrence(schedule, currentOcc, now, true);
+        currentOcc = await this.createTaskAndLinkOccurrence(schedule, currentOcc, now, true);
       }
     }
 
@@ -851,7 +911,7 @@ export class TaskScheduler {
       return;
     }
 
-    let task = this.taskRepo.getTaskById(currentOcc.taskId);
+    let task = await this.taskRepo.getTaskByIdAsync(currentOcc.taskId);
     if (!task) {
       this.finalizeOccurrence(schedule, currentOcc, 'FAILED', 'Linked task missing during recovery.', now);
       return;
@@ -860,8 +920,8 @@ export class TaskScheduler {
     // Crash Case 4: Task was interrupted mid-flight (PLANNING / EXECUTING / VERIFYING)
     if (task.status === 'PLANNING' || task.status === 'EXECUTING' || task.status === 'VERIFYING') {
       const recoveryEngine = new CrashRecoveryEngine(this.taskRepo, this.auditRepo);
-      recoveryEngine.reconcileInterruptedTasks();
-      task = this.taskRepo.getTaskById(currentOcc.taskId)!;
+      await recoveryEngine.reconcileInterruptedTasksAsync();
+      task = (await this.taskRepo.getTaskByIdAsync(currentOcc.taskId))!;
     }
 
     // Crash Case 5: Task already reached terminal state before occurrence finalization
@@ -872,7 +932,7 @@ export class TaskScheduler {
 
     // Human Approval Enforcement: NEVER auto-approve AWAITING_APPROVAL
     if (task.status === 'AWAITING_APPROVAL') {
-      const approvals = this.taskRepo.getApprovalRequestsByTaskId(task.id);
+      const approvals = await this.taskRepo.getApprovalRequestsByTaskIdAsync(task.id);
       const hasPending = approvals.some((a) => a.decision === 'PENDING');
       const hasDecision = approvals.some((a) => a.decision === 'APPROVED' || a.decision === 'REJECTED');
       if (hasPending || !hasDecision) {
@@ -1085,45 +1145,47 @@ export class TaskScheduler {
     this.faultHooks?.afterClaim?.(claimedOcc);
 
     // Phase 2: Crash-Safe Task Creation + Occurrence Link + NextRunAt Advancement
-    const linkedOcc = this.createTaskAndLinkOccurrence(schedule, claimedOcc, now, false, nextFutureRunAt);
-    const task = this.taskRepo.getTaskById(linkedOcc.taskId!)!;
+    const linkedOcc = await this.createTaskAndLinkOccurrence(schedule, claimedOcc, now, false, nextFutureRunAt);
+    const task = (await this.taskRepo.getTaskByIdAsync(linkedOcc.taskId!))!;
 
     // Phase 3: Execute & Finalize
     await this.executeAndFinalizeOccurrence(schedule, linkedOcc, task, now);
   }
 
-  private createTaskAndLinkOccurrence(
+  private async createTaskAndLinkOccurrence(
     schedule: Schedule,
     occ: ScheduleOccurrence,
     now: Date,
     isRecovery: boolean,
     nextFutureRunAt?: string | null
-  ): ScheduleOccurrence {
+  ): Promise<ScheduleOccurrence> {
     const taskId = deterministicTaskIdForOccurrence(occ.id);
     const extraMeta = schedule.metadataJson
       ? (JSON.parse(schedule.metadataJson) as Record<string, unknown>)
       : {};
 
-    // Step 2a: Idempotent task creation transaction (deterministic task ID prevents duplicates)
-    const task = this.scheduleRepo.db.transaction(() => {
-      let existing = this.taskRepo.getTaskById(taskId);
-      if (!existing) {
-        existing = this.hostAuthority.createTask(this.taskRepo, {
-          id: taskId,
-          goal: schedule.goal,
-          scope: {
-            scopeType: schedule.scopeType,
-            scopeId: schedule.scopeId
-          },
-          metadata: {
-            ...extraMeta,
-            scheduleId: schedule.id,
-            occurrenceId: occ.id,
-            occurrenceKey: occ.occurrenceKey,
-            scheduledFor: occ.scheduledFor
-          }
-        });
+    // Step 2a: Idempotent task creation (deterministic task ID prevents duplicates)
+    const createTaskInput = {
+      id: taskId,
+      goal: schedule.goal,
+      scope: {
+        scopeType: schedule.scopeType,
+        scopeId: schedule.scopeId
+      },
+      metadata: {
+        ...extraMeta,
+        scheduleId: schedule.id,
+        occurrenceId: occ.id,
+        occurrenceKey: occ.occurrenceKey,
+        scheduledFor: occ.scheduledFor
+      }
+    };
 
+    let task: Task;
+    if (this.taskRepo.isPostgres) {
+      let existing = await this.taskRepo.getTaskByIdAsync(taskId);
+      if (!existing) {
+        existing = await this.hostAuthority.createTaskAsync(this.taskRepo, createTaskInput);
         this.auditRepo.appendEvent({
           taskId: existing.id,
           eventType: 'TASK_CREATED',
@@ -1136,8 +1198,28 @@ export class TaskScheduler {
           }
         });
       }
-      return existing;
-    });
+      task = existing;
+    } else {
+      task = this.scheduleRepo.db.transaction(() => {
+        let existing = this.taskRepo.getTaskById(taskId);
+        if (!existing) {
+          existing = this.hostAuthority.createTask(this.taskRepo, createTaskInput);
+
+          this.auditRepo.appendEvent({
+            taskId: existing.id,
+            eventType: 'TASK_CREATED',
+            actor: 'SYSTEM',
+            details: {
+              goal: existing.goal,
+              scope: { scopeType: schedule.scopeType, scopeId: schedule.scopeId },
+              scheduleId: schedule.id,
+              occurrenceId: occ.id
+            }
+          });
+        }
+        return existing;
+      });
+    }
 
     this.faultHooks?.afterTaskCreate?.(occ, task);
 
@@ -1199,24 +1281,29 @@ export class TaskScheduler {
       data: { occurrenceId: occ.id, status: 'RUNNING' }
     });
 
-    let currentTask = this.taskRepo.getTaskById(initialTask.id) ?? initialTask;
+    let currentTask = (await this.taskRepo.getTaskByIdAsync(initialTask.id)) ?? initialTask;
 
     // Schedule-level human approval gate (never auto-approve)
     if (schedule.requireApproval) {
-      const approvals = this.taskRepo.getApprovalRequestsByTaskId(currentTask.id);
+      const approvals = await this.taskRepo.getApprovalRequestsByTaskIdAsync(currentTask.id);
       const gateApproval = approvals.find((a) => a.actionSummary.startsWith('Approve scheduled '));
       if (!gateApproval) {
-        this.scheduleRepo.db.transaction(() => {
-          const gateStep = this.taskRepo.createStep({
+        const approvalParams = {
+          gateStep: {
             taskId: currentTask.id,
             stepOrder: 0,
             description: `Human approval gate for scheduled ${schedule.jobKind ?? 'AGENT_TASK'} '${schedule.name}'`,
             toolName: schedule.jobKind === 'MEMORY_MAINTENANCE' ? 'memory_maintenance' : 'scheduled_execution',
             toolArguments: { scheduleId: schedule.id, occurrenceId: occ.id },
             maxRetries: 0
-          });
-          this.taskRepo.updateStepStatus(gateStep.id, 'VERIFIED');
-          const approval = this.taskRepo.createApprovalRequest({
+          },
+          expiresAt: new Date(Math.max(Date.now(), now.getTime()) + 60 * 60_000).toISOString()
+        };
+        let approvalId: string;
+        if (this.taskRepo.isPostgres) {
+          const gateStep = await this.taskRepo.createStepAsync(approvalParams.gateStep);
+          await this.taskRepo.updateStepStatusAsync(gateStep.id, 'VERIFIED');
+          const approval = await this.taskRepo.createApprovalRequestAsync({
             taskId: currentTask.id,
             stepId: gateStep.id,
             riskTier: 'TIER_3',
@@ -1229,11 +1316,12 @@ export class TaskScheduler {
               scopeType: schedule.scopeType,
               scopeId: schedule.scopeId
             },
-            expiresAt: new Date(Math.max(Date.now(), now.getTime()) + 60 * 60_000).toISOString()
+            expiresAt: approvalParams.expiresAt
           });
+          approvalId = approval.id;
           if (currentTask.status === 'SUBMITTED') {
-            this.taskRepo.updateTaskStatus(currentTask.id, 'SUBMITTED', 'PLANNING');
-            currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'PLANNING', 'AWAITING_APPROVAL');
+            await this.taskRepo.updateTaskStatusAsync(currentTask.id, 'SUBMITTED', 'PLANNING');
+            currentTask = await this.taskRepo.updateTaskStatusAsync(currentTask.id, 'PLANNING', 'AWAITING_APPROVAL');
           }
           this.scheduleRepo.updateOccurrenceStatus(occ.id, 'AWAITING_APPROVAL', {
             updatedAt: new Date().toISOString()
@@ -1241,10 +1329,44 @@ export class TaskScheduler {
           this.appendSchedulerAudit('BACKGROUND_JOB_APPROVAL_REQUESTED', 'POLICY_ENGINE', {
             scheduleId: schedule.id,
             occurrenceId: occ.id,
-            approvalId: approval.id,
+            approvalId,
             taskId: currentTask.id
           }, currentTask.id);
-        });
+        } else {
+          this.scheduleRepo.db.transaction(() => {
+            const gateStep = this.taskRepo.createStep(approvalParams.gateStep);
+            this.taskRepo.updateStepStatus(gateStep.id, 'VERIFIED');
+            const approval = this.taskRepo.createApprovalRequest({
+              taskId: currentTask.id,
+              stepId: gateStep.id,
+              riskTier: 'TIER_3',
+              actionSummary: `Approve scheduled ${schedule.jobKind ?? 'AGENT_TASK'}: ${schedule.name}`,
+              targetResource: `schedule:${schedule.id}`,
+              parameterDiff: {
+                scheduleId: schedule.id,
+                occurrenceId: occ.id,
+                jobKind: schedule.jobKind ?? 'AGENT_TASK',
+                scopeType: schedule.scopeType,
+                scopeId: schedule.scopeId
+              },
+              expiresAt: approvalParams.expiresAt
+            });
+            approvalId = approval.id;
+            if (currentTask.status === 'SUBMITTED') {
+              this.taskRepo.updateTaskStatus(currentTask.id, 'SUBMITTED', 'PLANNING');
+              currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'PLANNING', 'AWAITING_APPROVAL');
+            }
+            this.scheduleRepo.updateOccurrenceStatus(occ.id, 'AWAITING_APPROVAL', {
+              updatedAt: new Date().toISOString()
+            });
+            this.appendSchedulerAudit('BACKGROUND_JOB_APPROVAL_REQUESTED', 'POLICY_ENGINE', {
+              scheduleId: schedule.id,
+              occurrenceId: occ.id,
+              approvalId,
+              taskId: currentTask.id
+            }, currentTask.id);
+          });
+        }
         this.eventBus?.emit({
           type: 'approval.requested',
           scope: { scopeType: schedule.scopeType, scopeId: schedule.scopeId },
@@ -1266,7 +1388,7 @@ export class TaskScheduler {
 
       if (gateApproval.decision === 'REJECTED' || gateApproval.decision === 'EXPIRED') {
         if (currentTask.status === 'AWAITING_APPROVAL') {
-          currentTask = this.taskRepo.updateTaskStatus(
+          currentTask = await this.taskRepo.updateTaskStatusAsync(
             currentTask.id,
             'AWAITING_APPROVAL',
             'CANCELLED',
@@ -1279,10 +1401,10 @@ export class TaskScheduler {
 
       // APPROVED: advance out of AWAITING_APPROVAL for planning or maintenance execution
       if (currentTask.status === 'AWAITING_APPROVAL') {
-        currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'AWAITING_APPROVAL', 'EXECUTING');
+        currentTask = await this.taskRepo.updateTaskStatusAsync(currentTask.id, 'AWAITING_APPROVAL', 'EXECUTING');
         if (schedule.jobKind !== 'MEMORY_MAINTENANCE') {
-          currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'EXECUTING', 'VERIFYING');
-          currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'VERIFYING', 'PLANNING');
+          currentTask = await this.taskRepo.updateTaskStatusAsync(currentTask.id, 'EXECUTING', 'VERIFYING');
+          currentTask = await this.taskRepo.updateTaskStatusAsync(currentTask.id, 'VERIFYING', 'PLANNING');
         }
       }
     }
@@ -1303,12 +1425,12 @@ export class TaskScheduler {
           throw new ValidationError('MemoryMaintenanceService is not configured on TaskScheduler.');
         }
         if (currentTask.status === 'SUBMITTED') {
-          currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'SUBMITTED', 'PLANNING');
-          currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'PLANNING', 'EXECUTING');
+          currentTask = await this.taskRepo.updateTaskStatusAsync(currentTask.id, 'SUBMITTED', 'PLANNING');
+          currentTask = await this.taskRepo.updateTaskStatusAsync(currentTask.id, 'PLANNING', 'EXECUTING');
         } else if (currentTask.status === 'PLANNING') {
-          currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'PLANNING', 'EXECUTING');
+          currentTask = await this.taskRepo.updateTaskStatusAsync(currentTask.id, 'PLANNING', 'EXECUTING');
         }
-        const agentCaller = this.authorizer.authorizeAgent({
+        const agentCaller = await this.authorizer.authorizeAgentAsync({
           taskId: currentTask.id,
           agentId: 'scheduled-maintenance'
         });
@@ -1325,17 +1447,17 @@ export class TaskScheduler {
           timeoutPromise
         ]);
 
-        currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'EXECUTING', 'VERIFYING');
-        finalTask = this.taskRepo.updateTaskStatus(currentTask.id, 'VERIFYING', 'COMPLETED');
+        currentTask = await this.taskRepo.updateTaskStatusAsync(currentTask.id, 'EXECUTING', 'VERIFYING');
+        finalTask = await this.taskRepo.updateTaskStatusAsync(currentTask.id, 'VERIFYING', 'COMPLETED');
       } else if (schedule.jobKind === 'PROACTIVE_REMEDIATION_SCAN' || schedule.jobKind === 'REMEDIATION_MAINTENANCE') {
         if (!this.remediationService) {
           throw new ValidationError('MemoryRemediationService is not configured on TaskScheduler.');
         }
         if (currentTask.status === 'SUBMITTED') {
-          currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'SUBMITTED', 'PLANNING');
-          currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'PLANNING', 'EXECUTING');
+          currentTask = await this.taskRepo.updateTaskStatusAsync(currentTask.id, 'SUBMITTED', 'PLANNING');
+          currentTask = await this.taskRepo.updateTaskStatusAsync(currentTask.id, 'PLANNING', 'EXECUTING');
         } else if (currentTask.status === 'PLANNING') {
-          currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'PLANNING', 'EXECUTING');
+          currentTask = await this.taskRepo.updateTaskStatusAsync(currentTask.id, 'PLANNING', 'EXECUTING');
         }
 
         const workerId = `sched-${schedule.id.slice(0, 8)}-${occ.id.slice(0, 8)}`;
@@ -1366,7 +1488,7 @@ export class TaskScheduler {
 
         try {
           // Strict non-escalating AGENT identity: may scan and create proposals, NEVER approve/mutate memories!
-          const agentCaller = this.authorizer.authorizeAgent({
+          const agentCaller = await this.authorizer.authorizeAgentAsync({
             taskId: currentTask.id,
             agentId: schedule.jobKind === 'PROACTIVE_REMEDIATION_SCAN' ? 'scheduled-proactive-scan' : 'scheduled-remediation-maintenance'
           });
@@ -1377,17 +1499,15 @@ export class TaskScheduler {
           if (schedule.jobKind === 'PROACTIVE_REMEDIATION_SCAN') {
             const scanCfg = rawConfig as ProactiveScanScheduleConfig;
             await Promise.race([
-              Promise.resolve().then(() =>
-                this.remediationService!.runProactiveMonitor(agentCaller, {
-                  ...scanCfg,
-                  trigger: 'SCHEDULED',
-                  scheduleId: schedule.id,
-                  occurrenceId: occ.id,
-                  workerId,
-                  ...(heldLease ? { leaseToken: heldLease.leaseToken, fencingToken: heldLease.fencingToken, leaseResourceId } : {}),
-                  now
-                })
-              ),
+              this.remediationService!.runProactiveMonitorAsync(agentCaller, {
+                ...scanCfg,
+                trigger: 'SCHEDULED',
+                scheduleId: schedule.id,
+                occurrenceId: occ.id,
+                workerId,
+                ...(heldLease ? { leaseToken: heldLease.leaseToken, fencingToken: heldLease.fencingToken, leaseResourceId } : {}),
+                now
+              }),
               timeoutPromise
             ]);
           } else {
@@ -1415,8 +1535,8 @@ export class TaskScheduler {
             });
           }
 
-          currentTask = this.taskRepo.updateTaskStatus(currentTask.id, 'EXECUTING', 'VERIFYING');
-          finalTask = this.taskRepo.updateTaskStatus(currentTask.id, 'VERIFYING', 'COMPLETED');
+          currentTask = await this.taskRepo.updateTaskStatusAsync(currentTask.id, 'EXECUTING', 'VERIFYING');
+          finalTask = await this.taskRepo.updateTaskStatusAsync(currentTask.id, 'VERIFYING', 'COMPLETED');
         } catch (err) {
           if (err instanceof LeaseFencingError || (err instanceof Error && err.name === 'LeaseLostError')) {
             this.eventBus?.emit({
@@ -1453,9 +1573,9 @@ export class TaskScheduler {
       }
     } catch (err) {
       const msg = defaultSecretScrubber.scrub(err instanceof Error ? err.message : String(err));
-      const latest = this.taskRepo.getTaskById(currentTask.id);
+      const latest = await this.taskRepo.getTaskByIdAsync(currentTask.id);
       if (latest && !TaskStateMachine.isTerminal(latest.status) && TaskStateMachine.canTransition(latest.status, 'FAILED')) {
-        this.taskRepo.updateTaskStatus(latest.id, latest.status, 'FAILED', msg);
+        await this.taskRepo.updateTaskStatusAsync(latest.id, latest.status, 'FAILED', msg);
       }
       this.finalizeOccurrence(schedule, occ, 'FAILED', msg, new Date());
       return;
@@ -1663,6 +1783,21 @@ export class TaskScheduler {
       actor,
       details
     });
+  }
+
+  private async ensureSystemSchedulerTaskAsync(): Promise<string> {
+    if (!this.systemTaskInitialized) {
+      const existing = await this.taskRepo.getTaskByIdAsync(SYSTEM_SCHEDULER_TASK_ID);
+      if (!existing) {
+        await this.hostAuthority.createTaskAsync(this.taskRepo, {
+          id: SYSTEM_SCHEDULER_TASK_ID,
+          goal: 'System persistent scheduler audit anchor',
+          scope: { scopeType: 'GLOBAL', scopeId: 'default' }
+        });
+      }
+      this.systemTaskInitialized = true;
+    }
+    return SYSTEM_SCHEDULER_TASK_ID;
   }
 
   private getOrCreateSystemSchedulerTaskId(): string {

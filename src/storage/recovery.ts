@@ -62,102 +62,158 @@ export class CrashRecoveryEngine {
 
         const steps = this.taskRepo.getStepsByTaskId(task.id);
         const latestStep = steps.length > 0 ? steps[steps.length - 1] : null;
+        const plan = this.determineReconciliationAction(task, latestStep);
 
-        if (latestStep && latestStep.status === 'EXECUTING') {
-          // The process was abruptly terminated while a tool was executing
-          if (latestStep.retryCount < latestStep.maxRetries) {
-            const nextRetry = latestStep.retryCount + 1;
-            this.taskRepo.updateStepStatus(latestStep.id, 'FAILED', nextRetry);
-            
-            const updatedTask = this.taskRepo.updateTaskStatus(
-              task.id,
-              task.status,
-              'RECOVERING',
-              `Process interrupted during step ${latestStep.stepOrder} execution. Recovery scheduled (retry ${nextRetry}/${latestStep.maxRetries}).`
-            );
-
-            this.auditRepo.appendEvent({
-              taskId: task.id,
-              eventType: 'CRASH_INTERRUPTION_DETECTED',
-              actor: 'SYSTEM',
-              details: {
-                previousStatus: task.status,
-                newStatus: updatedTask.status,
-                interruptedStepId: latestStep.id,
-                retryCount: nextRetry,
-                maxRetries: latestStep.maxRetries
-              }
-            });
-
-            results.push({
-              taskId: task.id,
-              previousStatus: task.status,
-              newStatus: updatedTask.status,
-              actionTaken: `Step ${latestStep.stepOrder} marked for bounded retry ${nextRetry}/${latestStep.maxRetries}.`
-            });
-          } else {
-            // Retries exhausted on crash
-            this.taskRepo.updateStepStatus(latestStep.id, 'FAILED');
-            
-            const updatedTask = this.taskRepo.updateTaskStatus(
-              task.id,
-              task.status,
-              'FAILED',
-              `Process interrupted during step ${latestStep.stepOrder} execution. Max retries exhausted.`
-            );
-
-            this.auditRepo.appendEvent({
-              taskId: task.id,
-              eventType: 'CRASH_INTERRUPTION_DETECTED',
-              actor: 'SYSTEM',
-              details: {
-                previousStatus: task.status,
-                newStatus: updatedTask.status,
-                interruptedStepId: latestStep.id,
-                reason: 'MAX_RETRIES_EXHAUSTED_AFTER_CRASH'
-              }
-            });
-
-            results.push({
-              taskId: task.id,
-              previousStatus: task.status,
-              newStatus: updatedTask.status,
-              actionTaken: `Task marked FAILED because step ${latestStep.stepOrder} exhausted retries.`
-            });
-          }
-        } else {
-          // Task was in PLANNING or RECOVERING with no running step
-          const updatedTask = this.taskRepo.updateTaskStatus(
-            task.id,
-            task.status,
-            'FAILED',
-            'Process interrupted during planning/coordination phase.'
+        if (plan.stepStatusUpdate) {
+          this.taskRepo.updateStepStatus(
+            plan.stepStatusUpdate.stepId,
+            plan.stepStatusUpdate.status,
+            plan.stepStatusUpdate.retryCount
           );
-
-          this.auditRepo.appendEvent({
-            taskId: task.id,
-            eventType: 'CRASH_INTERRUPTION_DETECTED',
-            actor: 'SYSTEM',
-            details: {
-              previousStatus: task.status,
-              newStatus: updatedTask.status,
-              reason: 'PROCESS_TERMINATION_DURING_COORDINATION'
-            }
-          });
-
-          results.push({
-            taskId: task.id,
-            previousStatus: task.status,
-            newStatus: updatedTask.status,
-            actionTaken: 'Interrupted coordination marked FAILED.'
-          });
         }
+
+        const updatedTask = this.taskRepo.updateTaskStatus(
+          task.id,
+          task.status,
+          plan.newTaskStatus,
+          plan.errorSummary
+        );
+
+        this.auditRepo.appendEvent({
+          taskId: task.id,
+          eventType: 'CRASH_INTERRUPTION_DETECTED',
+          actor: 'SYSTEM',
+          details: plan.auditDetails(updatedTask.status)
+        });
+
+        results.push({
+          taskId: task.id,
+          previousStatus: task.status,
+          newStatus: updatedTask.status,
+          actionTaken: plan.actionTaken
+        });
       }
     }
 
     return {
       scannedCount,
       reconciledTasks: results
+    };
+  }
+
+  public async reconcileInterruptedTasksAsync(): Promise<RecoveryReport> {
+    const activeStatuses: TaskStatus[] = [
+      'PLANNING',
+      'EXECUTING',
+      'VERIFYING',
+      'RECOVERING'
+    ];
+
+    const results: ReconciledTaskResult[] = [];
+    const processedTaskIds = new Set<string>();
+    let scannedCount = 0;
+
+    for (const status of activeStatuses) {
+      const tasks = await this.taskRepo.listTasksAsync({ status, limit: 100 });
+
+      for (const task of tasks) {
+        if (processedTaskIds.has(task.id)) {
+          continue;
+        }
+        processedTaskIds.add(task.id);
+        scannedCount++;
+
+        const steps = await this.taskRepo.getStepsByTaskIdAsync(task.id);
+        const latestStep = steps.length > 0 ? steps[steps.length - 1] : null;
+        const plan = this.determineReconciliationAction(task, latestStep);
+
+        if (plan.stepStatusUpdate) {
+          await this.taskRepo.updateStepStatusAsync(
+            plan.stepStatusUpdate.stepId,
+            plan.stepStatusUpdate.status,
+            plan.stepStatusUpdate.retryCount
+          );
+        }
+
+        const updatedTask = await this.taskRepo.updateTaskStatusAsync(
+          task.id,
+          task.status,
+          plan.newTaskStatus,
+          plan.errorSummary
+        );
+
+        this.auditRepo.appendEvent({
+          taskId: task.id,
+          eventType: 'CRASH_INTERRUPTION_DETECTED',
+          actor: 'SYSTEM',
+          details: plan.auditDetails(updatedTask.status)
+        });
+
+        results.push({
+          taskId: task.id,
+          previousStatus: task.status,
+          newStatus: updatedTask.status,
+          actionTaken: plan.actionTaken
+        });
+      }
+    }
+
+    return {
+      scannedCount,
+      reconciledTasks: results
+    };
+  }
+
+  private determineReconciliationAction(
+    task: { readonly id: string; readonly status: TaskStatus },
+    latestStep: { readonly id: string; readonly status: string; readonly stepOrder: number; readonly retryCount: number; readonly maxRetries: number } | null
+  ): {
+    readonly stepStatusUpdate?: { readonly stepId: string; readonly status: 'FAILED'; readonly retryCount?: number };
+    readonly newTaskStatus: TaskStatus;
+    readonly errorSummary: string;
+    readonly actionTaken: string;
+    readonly auditDetails: (newStatus: TaskStatus) => Record<string, unknown>;
+  } {
+    if (latestStep && latestStep.status === 'EXECUTING') {
+      if (latestStep.retryCount < latestStep.maxRetries) {
+        const nextRetry = latestStep.retryCount + 1;
+        return {
+          stepStatusUpdate: { stepId: latestStep.id, status: 'FAILED', retryCount: nextRetry },
+          newTaskStatus: 'RECOVERING',
+          errorSummary: `Process interrupted during step ${latestStep.stepOrder} execution. Recovery scheduled (retry ${nextRetry}/${latestStep.maxRetries}).`,
+          actionTaken: `Step ${latestStep.stepOrder} marked for bounded retry ${nextRetry}/${latestStep.maxRetries}.`,
+          auditDetails: (newStatus) => ({
+            previousStatus: task.status,
+            newStatus,
+            interruptedStepId: latestStep.id,
+            retryCount: nextRetry,
+            maxRetries: latestStep.maxRetries
+          })
+        };
+      }
+      return {
+        stepStatusUpdate: { stepId: latestStep.id, status: 'FAILED' },
+        newTaskStatus: 'FAILED',
+        errorSummary: `Process interrupted during step ${latestStep.stepOrder} execution. Max retries exhausted.`,
+        actionTaken: `Task marked FAILED because step ${latestStep.stepOrder} exhausted retries.`,
+        auditDetails: (newStatus) => ({
+          previousStatus: task.status,
+          newStatus,
+          interruptedStepId: latestStep.id,
+          reason: 'MAX_RETRIES_EXHAUSTED_AFTER_CRASH'
+        })
+      };
+    }
+
+    return {
+      newTaskStatus: 'FAILED',
+      errorSummary: 'Process interrupted during planning/coordination phase.',
+      actionTaken: 'Interrupted coordination marked FAILED.',
+      auditDetails: (newStatus) => ({
+        previousStatus: task.status,
+        newStatus,
+        reason: 'PROCESS_TERMINATION_DURING_COORDINATION'
+      })
     };
   }
 }

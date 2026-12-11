@@ -76,6 +76,7 @@ import {
 } from '../domain/errors.ts';
 import { TaskStateMachine } from '../domain/state-machine.ts';
 import { DatabaseManager } from '../storage/db.ts';
+import { PostgresDatabaseManager } from '../storage/postgres-database.ts';
 import { TaskRepository } from '../storage/task-repository.ts';
 import { AuditRepository } from '../storage/audit-repository.ts';
 import { MemoryRepository } from '../storage/memory-repository.ts';
@@ -287,6 +288,7 @@ export class DotsRuntime {
   public readonly logger: OperationalLogger;
   public readonly eventBus: RuntimeEventBus;
   public readonly db: DatabaseManager;
+  public readonly postgresDb: PostgresDatabaseManager | null;
   public readonly taskRepo: TaskRepository;
   public readonly auditRepo: AuditRepository;
   public readonly memoryRepo: MemoryRepository;
@@ -362,28 +364,58 @@ export class DotsRuntime {
     this.db = new DatabaseManager(this.config.dbPath);
     this.eventJournalRepo = new EventJournalRepository(this.db);
     this.eventBus.attachJournal(this.eventJournalRepo, this.logger);
-    this.taskRepo = new TaskRepository(this.db);
     this.auditRepo = new AuditRepository(this.db);
     this.memoryRepo = new MemoryRepository(this.db);
     this.scheduleRepo = new ScheduleRepository(this.db);
     this.workerLeaseRepo = new WorkerLeaseRepository(this.db);
-    if (customLeaseAdapter) {
-      this.leaseAdapter = customLeaseAdapter;
-    } else if (this.config.leaseBackend === 'postgres') {
-      if (!customPostgresExecutor) {
+
+    if (this.config.storageBackend === 'postgres') {
+      if (this.config.leaseBackend !== 'postgres') {
         throw new ValidationError(
-          "Configured leaseBackend='postgres' requires options.leaseAdapter or options.postgresExecutor because no built-in PostgreSQL client driver is bundled."
+          "Incompatible backend configuration: storageBackend='postgres' requires leaseBackend='postgres'."
         );
       }
-      this.leaseAdapter = new PostgresLeaseAdapter(customPostgresExecutor);
+      this.postgresDb = new PostgresDatabaseManager({
+        connectionString: this.config.postgresUrl,
+        executor: customPostgresExecutor,
+        poolMax: this.config.postgresPoolMax,
+        idleTimeoutMs: this.config.postgresIdleTimeoutMs,
+        connectionTimeoutMs: this.config.postgresConnectionTimeoutMs,
+        ssl: this.config.postgresSsl
+      });
+      // Stage 1 multi-host persistence stores tasks & background_jobs exclusively in PostgreSQL.
+      // Disable cross-DB SQLite foreign_keys after migrations so legacy SQLite audit/budget/schedule
+      // rows can reference PG task/job IDs until those tables migrate in later Phase 5E stages.
+      this.db.setForeignKeysEnabled(false);
+      this.leaseAdapter = customLeaseAdapter ?? new PostgresLeaseAdapter(this.postgresDb);
+      this.taskRepo = new TaskRepository(null, this.postgresDb);
+      this.backgroundJobRepo = new BackgroundJobRepository(
+        null,
+        null,
+        this.leaseAdapter,
+        this.postgresDb
+      );
     } else {
-      this.leaseAdapter = new SqliteLeaseAdapter(this.workerLeaseRepo);
+      this.postgresDb = null;
+      this.taskRepo = new TaskRepository(this.db);
+      if (customLeaseAdapter) {
+        this.leaseAdapter = customLeaseAdapter;
+      } else if (this.config.leaseBackend === 'postgres') {
+        if (!customPostgresExecutor) {
+          throw new ValidationError(
+            "Configured leaseBackend='postgres' requires options.leaseAdapter or options.postgresExecutor because no built-in PostgreSQL client driver is bundled."
+          );
+        }
+        this.leaseAdapter = new PostgresLeaseAdapter(customPostgresExecutor);
+      } else {
+        this.leaseAdapter = new SqliteLeaseAdapter(this.workerLeaseRepo);
+      }
+      this.backgroundJobRepo = new BackgroundJobRepository(
+        this.db,
+        this.workerLeaseRepo,
+        this.leaseAdapter
+      );
     }
-    this.backgroundJobRepo = new BackgroundJobRepository(
-      this.db,
-      this.workerLeaseRepo,
-      this.leaseAdapter
-    );
     this.remediationRepo = new RemediationRepository(this.db, this.config.hostSecret);
     this.embeddingRepo = new MemoryEmbeddingRepository(this.db);
     this.embeddingJobRepo = new EmbeddingJobRepository(this.db);
@@ -740,6 +772,9 @@ export class DotsRuntime {
     if (this.started || this.stopped) {
       return;
     }
+    if (this.postgresDb) {
+      await this.postgresDb.initialize();
+    }
     this.started = true;
 
     await this.leaseAdapter.initialize?.();
@@ -756,7 +791,7 @@ export class DotsRuntime {
     }, pruneIntervalMs);
     this.eventPruneTimer.unref?.();
 
-    const recovery = this.crashRecovery.reconcileInterruptedTasks();
+    const recovery = await this.crashRecovery.reconcileInterruptedTasksAsync();
     if (recovery.scannedCount > 0) {
       this.logger.info('runtime', 'boot_crash_recovery', {
         scannedCount: recovery.scannedCount,
@@ -821,8 +856,11 @@ export class DotsRuntime {
     await this.scheduler.stop();
     await this.backgroundOrchestrator.stop(5000);
 
-    // 2. Close distributed lease adapter (if external pool/connections exist)
+    // 2. Close distributed lease adapter & shared PostgreSQL pool (if configured)
     await this.leaseAdapter.close?.();
+    if (this.postgresDb) {
+      await this.postgresDb.close();
+    }
 
     // 2. Stop embedding lifecycle manager worker and drain in-flight operations
     if (this.lifecycleManager) {
@@ -898,9 +936,24 @@ export class DotsRuntime {
       evidenceVerificationEnabled: verificationStatus.enabled,
       evidenceVerificationStatus: verificationStatus.status,
       evidenceVerification: verificationStatus,
+      storageBackend: this.config.storageBackend,
       leaseBackend: this.leaseAdapter.backend,
+      postgresConfigured: Boolean(this.postgresDb),
       eventJournal: this.eventJournalRepo.getStats(),
       eventBus: this.eventBus.getJournalHealth()
+    };
+  }
+
+  public async checkHealthAsync(): Promise<Record<string, unknown>> {
+    const base = this.getHealth();
+    if (!this.postgresDb) {
+      return base;
+    }
+    const pgHealth = await this.postgresDb.checkHealth();
+    return {
+      ...base,
+      status: !this.stopped && pgHealth.connected ? 'ok' : this.stopped ? 'stopped' : 'degraded',
+      postgres: pgHealth
     };
   }
 
@@ -1081,11 +1134,22 @@ export class DotsRuntime {
     return this.taskWorkflow.cancelTask(caller, taskId, reason);
   }
 
+  public async cancelTaskAsync(caller: CallerContext, taskId: string, reason?: string): Promise<PublicTaskView> {
+    return await this.taskWorkflow.cancelTaskAsync(caller, taskId, reason);
+  }
+
   public listTasks(
     caller: CallerContext,
     filter: ListBusinessTasksFilter = {}
   ): PublicTaskView[] {
     return this.taskWorkflow.listTasks(caller, filter).tasks;
+  }
+
+  public async listTasksAsync(
+    caller: CallerContext,
+    filter: ListBusinessTasksFilter = {}
+  ): Promise<PublicTaskView[]> {
+    return (await this.taskWorkflow.listTasksAsync(caller, filter)).tasks;
   }
 
   public listTasksWithTotal(
@@ -1095,12 +1159,27 @@ export class DotsRuntime {
     return this.taskWorkflow.listTasks(caller, filter);
   }
 
+  public async listTasksWithTotalAsync(
+    caller: CallerContext,
+    filter: ListBusinessTasksFilter = {}
+  ): Promise<{ tasks: PublicTaskView[]; total: number }> {
+    return await this.taskWorkflow.listTasksAsync(caller, filter);
+  }
+
   public getTaskDetails(caller: CallerContext, taskId: string): TaskDetailsView {
     return this.taskWorkflow.getTask(caller, taskId);
   }
 
+  public async getTaskDetailsAsync(caller: CallerContext, taskId: string): Promise<TaskDetailsView> {
+    return await this.taskWorkflow.getTaskAsync(caller, taskId);
+  }
+
   public getTaskResult(caller: CallerContext, taskId: string): BusinessTaskResultView {
     return this.taskWorkflow.getTaskResult(caller, taskId);
+  }
+
+  public async getTaskResultAsync(caller: CallerContext, taskId: string): Promise<BusinessTaskResultView> {
+    return await this.taskWorkflow.getTaskResultAsync(caller, taskId);
   }
 
   // --- Approvals ---
@@ -1137,6 +1216,38 @@ export class DotsRuntime {
     return out;
   }
 
+  public async listApprovalsAsync(
+    caller: CallerContext,
+    filter: { readonly decision?: ApprovalDecision; readonly limit?: number } = {}
+  ): Promise<PublicApprovalView[]> {
+    const verified = this.requirePermission(caller, 'READ');
+    const limit = Math.min(200, Math.max(1, filter.limit ?? 100));
+    const raw = await this.taskRepo.listApprovalRequestsAsync({
+      decision: filter.decision,
+      limit: 500
+    });
+
+    const out: PublicApprovalView[] = [];
+    for (const req of raw) {
+      const task = await this.taskRepo.getTaskByIdAsync(req.taskId);
+      if (!task) {
+        continue;
+      }
+      const taskScope = this.tryVerifyTaskScope(task);
+      if (
+        taskScope &&
+        taskScope.scopeType === verified.scope.scopeType &&
+        taskScope.scopeId === verified.scope.scopeId
+      ) {
+        out.push(this.toPublicApproval(req));
+        if (out.length >= limit) {
+          break;
+        }
+      }
+    }
+    return out;
+  }
+
   public async decideApproval(
     caller: CallerContext,
     principal: AuthenticatedPrincipal,
@@ -1151,14 +1262,14 @@ export class DotsRuntime {
     }
 
     const existing =
-      this.taskRepo.getApprovalRequestById(approvalIdOrToken) ??
-      this.taskRepo.getApprovalRequestByToken(approvalIdOrToken);
+      (await this.taskRepo.getApprovalRequestByIdAsync(approvalIdOrToken)) ??
+      (await this.taskRepo.getApprovalRequestByTokenAsync(approvalIdOrToken));
     if (!existing) {
       throw new ValidationError(`Approval request '${approvalIdOrToken}' was not found.`);
     }
 
-    const { task, scope } = this.loadScopedTask(existing.taskId, verified);
-    const updatedApproval = this.approvalBroker.submitDecision(
+    const { task, scope } = await this.loadScopedTaskAsync(existing.taskId, verified);
+    const updatedApproval = await this.approvalBroker.submitDecisionAsync(
       existing.approvalToken,
       decision,
       principal.principalId
@@ -1179,11 +1290,11 @@ export class DotsRuntime {
     let updatedTask: PublicTaskView;
     if (shouldResume && typeof taskMeta.scheduleId === 'string') {
       await this.scheduler.recoverInterruptedOccurrences();
-      updatedTask = this.toPublicTask(this.taskRepo.getTaskById(task.id)!, scope);
+      updatedTask = this.toPublicTask((await this.taskRepo.getTaskByIdAsync(task.id))!, scope);
     } else if (shouldResume) {
       updatedTask = await this.runTask(verified, task.id);
     } else {
-      updatedTask = this.toPublicTask(this.taskRepo.getTaskById(task.id)!, scope);
+      updatedTask = this.toPublicTask((await this.taskRepo.getTaskByIdAsync(task.id))!, scope);
     }
 
     return {
@@ -1235,6 +1346,10 @@ export class DotsRuntime {
     return this.scheduler.cancelSchedule(caller, scheduleId);
   }
 
+  public async cancelScheduleAsync(caller: CallerContext, scheduleId: string): Promise<Schedule> {
+    return await this.scheduler.cancelScheduleAsync(caller, scheduleId);
+  }
+
   public updateSchedule(
     caller: CallerContext,
     scheduleId: string,
@@ -1255,12 +1370,24 @@ export class DotsRuntime {
     return this.backgroundOrchestrator.submitJob(caller, input);
   }
 
+  public async submitBackgroundJobAsync(caller: CallerContext, input: CreateBackgroundJobInput): Promise<BackgroundJob> {
+    return await this.backgroundOrchestrator.submitJobAsync(caller, input);
+  }
+
   public getBackgroundJob(caller: CallerContext, jobId: string): BackgroundJob {
     return this.backgroundOrchestrator.getJob(caller, jobId);
   }
 
+  public async getBackgroundJobAsync(caller: CallerContext, jobId: string): Promise<BackgroundJob> {
+    return await this.backgroundOrchestrator.getJobAsync(caller, jobId);
+  }
+
   public listBackgroundJobs(caller: CallerContext, filter: ListBackgroundJobsFilter = {}): BackgroundJob[] {
     return this.backgroundOrchestrator.listJobs(caller, filter);
+  }
+
+  public async listBackgroundJobsAsync(caller: CallerContext, filter: ListBackgroundJobsFilter = {}): Promise<BackgroundJob[]> {
+    return await this.backgroundOrchestrator.listJobsAsync(caller, filter);
   }
 
   public listBackgroundJobExecutions(
@@ -1272,16 +1399,37 @@ export class DotsRuntime {
     return this.backgroundOrchestrator.listExecutions(caller, jobId, limit, offset);
   }
 
+  public async listBackgroundJobExecutionsAsync(
+    caller: CallerContext,
+    jobId: string,
+    limit: number = 50,
+    offset: number = 0
+  ): Promise<BackgroundJobExecution[]> {
+    return await this.backgroundOrchestrator.listExecutionsAsync(caller, jobId, limit, offset);
+  }
+
   public pauseBackgroundJob(caller: CallerContext, jobId: string, reason?: string): BackgroundJob {
     return this.backgroundOrchestrator.pauseJob(caller, jobId, reason);
+  }
+
+  public async pauseBackgroundJobAsync(caller: CallerContext, jobId: string, reason?: string): Promise<BackgroundJob> {
+    return await this.backgroundOrchestrator.pauseJobAsync(caller, jobId, reason);
   }
 
   public resumeBackgroundJob(caller: CallerContext, jobId: string): BackgroundJob {
     return this.backgroundOrchestrator.resumeJob(caller, jobId);
   }
 
+  public async resumeBackgroundJobAsync(caller: CallerContext, jobId: string): Promise<BackgroundJob> {
+    return await this.backgroundOrchestrator.resumeJobAsync(caller, jobId);
+  }
+
   public cancelBackgroundJob(caller: CallerContext, jobId: string, reason?: string): BackgroundJob {
     return this.backgroundOrchestrator.cancelJob(caller, jobId, reason);
+  }
+
+  public async cancelBackgroundJobAsync(caller: CallerContext, jobId: string, reason?: string): Promise<BackgroundJob> {
+    return await this.backgroundOrchestrator.cancelJobAsync(caller, jobId, reason);
   }
 
   public approveBackgroundJob(
@@ -1291,6 +1439,15 @@ export class DotsRuntime {
     decision: 'APPROVED' | 'REJECTED'
   ): BackgroundJob {
     return this.backgroundOrchestrator.approveJob(caller, principal, jobId, decision);
+  }
+
+  public async approveBackgroundJobAsync(
+    caller: CallerContext,
+    principal: AuthenticatedPrincipal | string,
+    jobId: string,
+    decision: 'APPROVED' | 'REJECTED'
+  ): Promise<BackgroundJob> {
+    return await this.backgroundOrchestrator.approveJobAsync(caller, principal, jobId, decision);
   }
 
   public async triggerBackgroundTick(caller: CallerContext, now?: Date): Promise<void> {
@@ -1305,8 +1462,19 @@ export class DotsRuntime {
     return this.memoryMaintenance.listReports(caller, filter);
   }
 
+  public async listMaintenanceReportsAsync(
+    caller: CallerContext,
+    filter: Omit<ListMaintenanceReportsFilter, 'scopeType' | 'scopeId'> = {}
+  ): Promise<MemoryMaintenanceReport[]> {
+    return await this.memoryMaintenance.listReportsAsync(caller, filter);
+  }
+
   public getMaintenanceReport(caller: CallerContext, reportId: string): MemoryMaintenanceReport | null {
     return this.memoryMaintenance.getReport(caller, reportId);
+  }
+
+  public async getMaintenanceReportAsync(caller: CallerContext, reportId: string): Promise<MemoryMaintenanceReport | null> {
+    return await this.memoryMaintenance.getReportAsync(caller, reportId);
   }
 
   public listWorkerLeases(caller: CallerContext, filter: ListWorkerLeasesFilter = {}): WorkerLease[] {
@@ -1327,6 +1495,13 @@ export class DotsRuntime {
     options: ProactiveMonitorOptions = {}
   ): ProactiveMonitorResult {
     return this.memoryRemediation.runProactiveMonitor(caller, options);
+  }
+
+  public async runProactiveMemoryMonitorAsync(
+    caller: CallerContext,
+    options: ProactiveMonitorOptions = {}
+  ): Promise<ProactiveMonitorResult> {
+    return await this.memoryRemediation.runProactiveMonitorAsync(caller, options);
   }
 
   public createRemediationProposal(
@@ -1372,6 +1547,20 @@ export class DotsRuntime {
     return this.memoryRemediation.approveProposal(caller, principal, proposalId, decision, options);
   }
 
+  public async approveRemediationProposalAsync(
+    caller: CallerContext,
+    principal: AuthenticatedPrincipal | string,
+    proposalId: string,
+    decision: 'APPROVED' | 'REJECTED',
+    options: { readonly reason?: string; readonly enqueueExecution?: boolean } = {}
+  ): Promise<{
+    readonly proposal: RemediationProposal;
+    readonly approval: RemediationApprovalRecord;
+    readonly job: BackgroundJob | null;
+  }> {
+    return await this.memoryRemediation.approveProposalAsync(caller, principal, proposalId, decision, options);
+  }
+
   public cancelRemediationProposal(
     caller: CallerContext,
     proposalId: string,
@@ -1380,12 +1569,28 @@ export class DotsRuntime {
     return this.memoryRemediation.cancelProposal(caller, proposalId, reason);
   }
 
+  public async cancelRemediationProposalAsync(
+    caller: CallerContext,
+    proposalId: string,
+    reason?: string
+  ): Promise<RemediationProposal> {
+    return await this.memoryRemediation.cancelProposalAsync(caller, proposalId, reason);
+  }
+
   public approveRemediationBatch(
     caller: CallerContext,
     principal: AuthenticatedPrincipal | string,
     input: BatchApproveRemediationInput
   ): BatchApproveRemediationResult {
     return this.memoryRemediation.approveProposalsBatch(caller, principal, input);
+  }
+
+  public async approveRemediationBatchAsync(
+    caller: CallerContext,
+    principal: AuthenticatedPrincipal | string,
+    input: BatchApproveRemediationInput
+  ): Promise<BatchApproveRemediationResult> {
+    return await this.memoryRemediation.approveProposalsBatchAsync(caller, principal, input);
   }
 
   public listPendingRemediations(
@@ -1537,6 +1742,26 @@ export class DotsRuntime {
     }
 
     const task = this.taskRepo.getTaskById(taskId);
+    return this.verifyLoadedTaskAccess(taskId, task, verifiedCaller);
+  }
+
+  private async loadScopedTaskAsync(
+    taskId: string,
+    verifiedCaller: CallerContext
+  ): Promise<{ readonly task: Task; readonly scope: ScopeIdentifier }> {
+    if (!taskId || taskId === SYSTEM_SCHEDULER_TASK_ID) {
+      throw new TaskNotFoundError(taskId || '');
+    }
+
+    const task = await this.taskRepo.getTaskByIdAsync(taskId);
+    return this.verifyLoadedTaskAccess(taskId, task, verifiedCaller);
+  }
+
+  private verifyLoadedTaskAccess(
+    taskId: string,
+    task: Task | null,
+    verifiedCaller: CallerContext
+  ): { readonly task: Task; readonly scope: ScopeIdentifier } {
     if (!task) {
       throw new TaskNotFoundError(taskId);
     }

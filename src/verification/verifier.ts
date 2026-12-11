@@ -43,6 +43,56 @@ export class VerificationEngine {
     execution: ToolExecution,
     assertion: VerificationAssertion
   ): VerificationOutcome {
+    const outcome = this.evaluateAssertion(step, execution, assertion);
+
+    let record: VerificationRecord | undefined;
+    if (this.taskRepo) {
+      record = this.taskRepo.recordVerification({
+        stepId: step.id,
+        checkType: assertion.checkType,
+        passed: outcome.passed,
+        expectedValue: assertion.expectedValue,
+        actualValue: outcome.actualValue,
+        evidenceData: outcome.evidenceData
+      });
+    }
+
+    return {
+      ...outcome,
+      record
+    };
+  }
+
+  public async verifyAsync(
+    step: TaskStep,
+    execution: ToolExecution,
+    assertion: VerificationAssertion
+  ): Promise<VerificationOutcome> {
+    const outcome = this.evaluateAssertion(step, execution, assertion);
+
+    let record: VerificationRecord | undefined;
+    if (this.taskRepo) {
+      record = await this.taskRepo.recordVerificationAsync({
+        stepId: step.id,
+        checkType: assertion.checkType,
+        passed: outcome.passed,
+        expectedValue: assertion.expectedValue,
+        actualValue: outcome.actualValue,
+        evidenceData: outcome.evidenceData
+      });
+    }
+
+    return {
+      ...outcome,
+      record
+    };
+  }
+
+  private evaluateAssertion(
+    step: TaskStep,
+    execution: ToolExecution,
+    assertion: VerificationAssertion
+  ): Omit<VerificationOutcome, 'record'> {
     let passed = false;
     let actualValue = '';
     const evidenceData: Record<string, unknown> = {
@@ -123,25 +173,12 @@ export class VerificationEngine {
       }
     }
 
-    let record: VerificationRecord | undefined;
-    if (this.taskRepo) {
-      record = this.taskRepo.recordVerification({
-        stepId: step.id,
-        checkType: assertion.checkType,
-        passed,
-        expectedValue: assertion.expectedValue,
-        actualValue,
-        evidenceData
-      });
-    }
-
     return {
       passed,
       checkType: assertion.checkType,
       expectedValue: assertion.expectedValue,
       actualValue,
-      evidenceData,
-      record
+      evidenceData
     };
   }
 }

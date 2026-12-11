@@ -488,4 +488,27 @@ export class EventCursorUnknownError extends DomainError {
   }
 }
 
+/**
+ * Thrown when configuring or initializing a configured database backend fails.
+ */
+export class PersistenceInitializationError extends DomainError {
+  public readonly backend: string;
+
+  constructor(backend: string, message: string, details: Record<string, unknown> = {}) {
+    super(message, 'PERSISTENCE_INIT_ERROR', { backend, ...details });
+    this.backend = backend;
+  }
+}
+
+/**
+ * Thrown when executing a database query or transaction fails cleanly.
+ */
+export class PersistenceQueryError extends DomainError {
+  public readonly backend: string;
+
+  constructor(backend: string, message: string, details: Record<string, unknown> = {}) {
+    super(message, 'PERSISTENCE_QUERY_ERROR', { backend, ...details });
+    this.backend = backend;
+  }
+}
 

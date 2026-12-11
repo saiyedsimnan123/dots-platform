@@ -243,7 +243,7 @@ export class TaskWorkflowService {
    */
   public async runTask(caller: CallerContext, taskId: string): Promise<PublicTaskView> {
     const verified = this.requirePermission(caller, 'WRITE');
-    const { task, scope } = this.loadScopedTask(taskId, verified);
+    const { task, scope } = await this.loadScopedTaskAsync(taskId, verified);
 
     if (TaskStateMachine.isTerminal(task.status)) {
       return this.toPublicTask(task, scope);
@@ -260,8 +260,7 @@ export class TaskWorkflowService {
     });
 
     if (updated.status === 'AWAITING_APPROVAL') {
-      const pending = this.taskRepo
-        .getApprovalRequestsByTaskId(updated.id)
+      const pending = (await this.taskRepo.getApprovalRequestsByTaskIdAsync(updated.id))
         .filter((a) => a.decision === 'PENDING')
         .map((a) => this.toPublicApproval(a));
       this.eventBus?.emit({
@@ -281,23 +280,56 @@ export class TaskWorkflowService {
   public cancelTask(caller: CallerContext, taskId: string, reason?: string): PublicTaskView {
     const verified = this.requirePermission(caller, 'WRITE');
     const { task, scope } = this.loadScopedTask(taskId, verified);
+    return this.finishCancelTask(
+      task,
+      scope,
+      reason,
+      (safeReason) => this.taskRepo.updateTaskStatus(task.id, task.status, 'CANCELLED', safeReason)
+    );
+  }
 
+  public async cancelTaskAsync(caller: CallerContext, taskId: string, reason?: string): Promise<PublicTaskView> {
+    const verified = this.requirePermission(caller, 'WRITE');
+    const { task, scope } = await this.loadScopedTaskAsync(taskId, verified);
     if (task.status === 'CANCELLED') {
       return this.toPublicTask(task, scope);
     }
-
     if (TaskStateMachine.isTerminal(task.status)) {
       throw new InvalidStateTransitionError(task.status, 'CANCELLED', task.id);
     }
-
     const safeReason = reason ? defaultSecretScrubber.scrub(reason) : 'Cancelled by user.';
-    const updated = this.taskRepo.updateTaskStatus(task.id, task.status, 'CANCELLED', safeReason);
+    const updated = await this.taskRepo.updateTaskStatusAsync(task.id, task.status, 'CANCELLED', safeReason);
+    return this.recordCancelledTask(task, updated, scope, safeReason);
+  }
 
+  private finishCancelTask(
+    task: Task,
+    scope: ScopeIdentifier,
+    reason: string | undefined,
+    performUpdate: (safeReason: string) => Task
+  ): PublicTaskView {
+    if (task.status === 'CANCELLED') {
+      return this.toPublicTask(task, scope);
+    }
+    if (TaskStateMachine.isTerminal(task.status)) {
+      throw new InvalidStateTransitionError(task.status, 'CANCELLED', task.id);
+    }
+    const safeReason = reason ? defaultSecretScrubber.scrub(reason) : 'Cancelled by user.';
+    const updated = performUpdate(safeReason);
+    return this.recordCancelledTask(task, updated, scope, safeReason);
+  }
+
+  private recordCancelledTask(
+    previous: Task,
+    updated: Task,
+    scope: ScopeIdentifier,
+    safeReason: string
+  ): PublicTaskView {
     this.auditRepo.appendEvent({
-      taskId: task.id,
+      taskId: previous.id,
       eventType: 'STATE_TRANSITION',
       actor: 'USER',
-      details: { from: task.status, to: 'CANCELLED', reason: safeReason }
+      details: { from: previous.status, to: 'CANCELLED', reason: safeReason }
     });
 
     const publicTask = this.toPublicTask(updated, scope);
@@ -317,11 +349,29 @@ export class TaskWorkflowService {
   public getTask(caller: CallerContext, taskId: string): TaskDetailsView {
     const verified = this.requirePermission(caller, 'READ');
     const { task, scope } = this.loadScopedTask(taskId, verified);
+    const steps = this.taskRepo.getStepsByTaskId(task.id);
+    const approvals = this.taskRepo.getApprovalRequestsByTaskId(task.id);
+    return this.assembleTaskDetailsView(task, scope, steps, approvals);
+  }
 
-    const steps = this.taskRepo.getStepsByTaskId(task.id).map((s) => this.toPublicStep(s));
-    const approvals = this.taskRepo
-      .getApprovalRequestsByTaskId(task.id)
-      .map((a) => this.toPublicApproval(a));
+  public async getTaskAsync(caller: CallerContext, taskId: string): Promise<TaskDetailsView> {
+    const verified = this.requirePermission(caller, 'READ');
+    const { task, scope } = await this.loadScopedTaskAsync(taskId, verified);
+    const [steps, approvals] = await Promise.all([
+      this.taskRepo.getStepsByTaskIdAsync(task.id),
+      this.taskRepo.getApprovalRequestsByTaskIdAsync(task.id)
+    ]);
+    return this.assembleTaskDetailsView(task, scope, steps, approvals);
+  }
+
+  private assembleTaskDetailsView(
+    task: Task,
+    scope: ScopeIdentifier,
+    rawSteps: readonly TaskStep[],
+    rawApprovals: readonly any[]
+  ): TaskDetailsView {
+    const steps = rawSteps.map((s) => this.toPublicStep(s));
+    const approvals = rawApprovals.map((a) => this.toPublicApproval(a));
     const auditEvents = this.auditRepo
       .getEventsByTaskId(task.id)
       .map((e) => this.toPublicAuditEvent(e));
@@ -347,11 +397,8 @@ export class TaskWorkflowService {
 
     const meta = safeJsonParse(task.metadataJson);
     const steps = this.taskRepo.getStepsByTaskId(task.id);
-    const usage = this.budgetTracker ? this.budgetTracker.getUsageForTask(task.id) : undefined;
-
     let output: unknown = meta.output ?? meta.agentOutput ?? null;
 
-    // If no direct agent output is present, collect step tool outputs
     if (output === null && steps.length > 0) {
       const stepOutputs: Record<string, unknown>[] = [];
       for (const step of steps) {
@@ -370,8 +417,47 @@ export class TaskWorkflowService {
       }
     }
 
+    return this.assembleTaskResultView(task, meta, steps.length, output);
+  }
+
+  public async getTaskResultAsync(caller: CallerContext, taskId: string): Promise<BusinessTaskResultView> {
+    const verified = this.requirePermission(caller, 'READ');
+    const { task } = await this.loadScopedTaskAsync(taskId, verified);
+
+    const meta = safeJsonParse(task.metadataJson);
+    const steps = await this.taskRepo.getStepsByTaskIdAsync(task.id);
+    let output: unknown = meta.output ?? meta.agentOutput ?? null;
+
+    if (output === null && steps.length > 0) {
+      const stepOutputs: Record<string, unknown>[] = [];
+      for (const step of steps) {
+        const execs = await this.taskRepo.getToolExecutionsByStepIdAsync(step.id);
+        const last = execs[execs.length - 1];
+        if (last) {
+          stepOutputs.push({
+            stepOrder: step.stepOrder,
+            toolName: step.toolName,
+            output: safeJsonParse(last.outputJson)
+          });
+        }
+      }
+      if (stepOutputs.length > 0) {
+        output = stepOutputs;
+      }
+    }
+
+    return this.assembleTaskResultView(task, meta, steps.length, output);
+  }
+
+  private assembleTaskResultView(
+    task: Task,
+    meta: Record<string, unknown>,
+    stepCount: number,
+    output: unknown
+  ): BusinessTaskResultView {
+    const usage = this.budgetTracker ? this.budgetTracker.getUsageForTask(task.id) : undefined;
     const durationMs = typeof meta.durationMs === 'number' ? meta.durationMs : null;
-    const stepsExecuted = typeof meta.stepsExecuted === 'number' ? meta.stepsExecuted : steps.length;
+    const stepsExecuted = typeof meta.stepsExecuted === 'number' ? meta.stepsExecuted : stepCount;
     const summary = typeof meta.summary === 'string' ? defaultSecretScrubber.scrub(meta.summary) : undefined;
     const error = task.errorSummary ?? (typeof meta.error === 'string' ? defaultSecretScrubber.scrub(meta.error) : undefined);
     const agentId = typeof meta.agentId === 'string' ? meta.agentId : undefined;
@@ -424,24 +510,7 @@ export class TaskWorkflowService {
       if (rows.length === 0) {
         break;
       }
-      for (const task of rows) {
-        if (task.id === SYSTEM_SCHEDULER_TASK_ID) {
-          continue;
-        }
-        const taskScope = this.tryVerifyTaskScope(task);
-        if (
-          taskScope &&
-          taskScope.scopeType === verified.scope.scopeType &&
-          taskScope.scopeId === verified.scope.scopeId
-        ) {
-          const publicTask = this.toPublicTask(task, taskScope);
-          // Agent filtering if requested
-          if (filter.agentId && publicTask.metadata.agentId !== filter.agentId) {
-            continue;
-          }
-          matched.push(publicTask);
-        }
-      }
+      this.collectMatchingPublicTasks(rows, verified, filter, matched);
       if (rows.length < batchSize) {
         break;
       }
@@ -451,6 +520,64 @@ export class TaskWorkflowService {
     const total = matched.length;
     const paged = matched.slice(offset, offset + limit);
     return { tasks: paged, total };
+  }
+
+  public async listTasksAsync(
+    caller: CallerContext,
+    filter: ListBusinessTasksFilter = {}
+  ): Promise<{ tasks: PublicTaskView[]; total: number }> {
+    const verified = this.requirePermission(caller, 'READ');
+    const limit = Math.min(200, Math.max(1, filter.limit ?? 50));
+    const offset = Math.max(0, filter.offset ?? 0);
+
+    const matched: PublicTaskView[] = [];
+    const batchSize = 200;
+    let scanOffset = 0;
+
+    while (true) {
+      const rows = await this.taskRepo.listTasksAsync({
+        status: filter.status,
+        limit: batchSize,
+        offset: scanOffset
+      });
+      if (rows.length === 0) {
+        break;
+      }
+      this.collectMatchingPublicTasks(rows, verified, filter, matched);
+      if (rows.length < batchSize) {
+        break;
+      }
+      scanOffset += batchSize;
+    }
+
+    const total = matched.length;
+    const paged = matched.slice(offset, offset + limit);
+    return { tasks: paged, total };
+  }
+
+  private collectMatchingPublicTasks(
+    rows: readonly Task[],
+    verified: CallerContext,
+    filter: ListBusinessTasksFilter,
+    matched: PublicTaskView[]
+  ): void {
+    for (const task of rows) {
+      if (task.id === SYSTEM_SCHEDULER_TASK_ID) {
+        continue;
+      }
+      const taskScope = this.tryVerifyTaskScope(task);
+      if (
+        taskScope &&
+        taskScope.scopeType === verified.scope.scopeType &&
+        taskScope.scopeId === verified.scope.scopeId
+      ) {
+        const publicTask = this.toPublicTask(task, taskScope);
+        if (filter.agentId && publicTask.metadata.agentId !== filter.agentId) {
+          continue;
+        }
+        matched.push(publicTask);
+      }
+    }
   }
 
   // --- Internal Helpers ---
@@ -463,6 +590,25 @@ export class TaskWorkflowService {
       throw new ValidationError('Task ID must be provided.');
     }
     const task = this.taskRepo.getTaskById(taskId);
+    return this.verifyLoadedScopedTask(taskId, task, caller);
+  }
+
+  private async loadScopedTaskAsync(
+    taskId: string,
+    caller: CallerContext
+  ): Promise<{ task: Task; scope: ScopeIdentifier }> {
+    if (!taskId || taskId.trim() === '') {
+      throw new ValidationError('Task ID must be provided.');
+    }
+    const task = await this.taskRepo.getTaskByIdAsync(taskId);
+    return this.verifyLoadedScopedTask(taskId, task, caller);
+  }
+
+  private verifyLoadedScopedTask(
+    taskId: string,
+    task: Task | null,
+    caller: CallerContext
+  ): { task: Task; scope: ScopeIdentifier } {
     if (!task) {
       throw new TaskNotFoundError(taskId);
     }

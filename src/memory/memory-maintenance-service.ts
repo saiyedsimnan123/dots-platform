@@ -146,6 +146,7 @@ export class MemoryMaintenanceService {
     caller: CallerContext,
     options: RunMaintenanceOptions = {}
   ): Promise<MemoryMaintenanceReport> {
+    await this.ensureAnchorTaskAsync();
     const verified = this.verifyCaller(caller, 'READ');
     const config = validateMaintenanceConfig(options.config);
     const operations = config.operations ?? DEFAULT_OPERATIONS;
@@ -529,7 +530,7 @@ export class MemoryMaintenanceService {
           ? 'PARTIAL'
           : 'COMPLETED';
 
-    const report = this.backgroundJobRepo.saveMaintenanceReport({
+    const report = await this.backgroundJobRepo.saveMaintenanceReportAsync({
       jobId: options.jobId ?? null,
       scheduleId: options.scheduleId ?? null,
       scopeType: verified.scope.scopeType,
@@ -567,6 +568,20 @@ export class MemoryMaintenanceService {
   public getReport(caller: CallerContext, reportId: string): MemoryMaintenanceReport | null {
     const verified = this.verifyCaller(caller, 'READ');
     const report = this.backgroundJobRepo.getMaintenanceReportById(reportId);
+    return this.assertReportScope(verified, reportId, report);
+  }
+
+  public async getReportAsync(caller: CallerContext, reportId: string): Promise<MemoryMaintenanceReport | null> {
+    const verified = this.verifyCaller(caller, 'READ');
+    const report = await this.backgroundJobRepo.getMaintenanceReportByIdAsync(reportId);
+    return this.assertReportScope(verified, reportId, report);
+  }
+
+  private assertReportScope(
+    verified: CallerContext,
+    reportId: string,
+    report: MemoryMaintenanceReport | null
+  ): MemoryMaintenanceReport | null {
     if (!report) {
       return null;
     }
@@ -585,6 +600,18 @@ export class MemoryMaintenanceService {
   ): MemoryMaintenanceReport[] {
     const verified = this.verifyCaller(caller, 'READ');
     return this.backgroundJobRepo.listMaintenanceReports({
+      ...filter,
+      scopeType: verified.scope.scopeType,
+      scopeId: verified.scope.scopeId
+    });
+  }
+
+  public async listReportsAsync(
+    caller: CallerContext,
+    filter: Omit<ListMaintenanceReportsFilter, 'scopeType' | 'scopeId'> = {}
+  ): Promise<MemoryMaintenanceReport[]> {
+    const verified = this.verifyCaller(caller, 'READ');
+    return await this.backgroundJobRepo.listMaintenanceReportsAsync({
       ...filter,
       scopeType: verified.scope.scopeType,
       scopeId: verified.scope.scopeId
@@ -635,6 +662,21 @@ export class MemoryMaintenanceService {
       actor: caller.actor === 'SYSTEM' ? 'SYSTEM' : caller.actor === 'AGENT' ? 'AGENT' : 'USER',
       details
     });
+  }
+
+  private async ensureAnchorTaskAsync(): Promise<string> {
+    if (!this.systemTaskInitialized) {
+      const existing = await this.taskRepo.getTaskByIdAsync(SYSTEM_MAINTENANCE_TASK_ID);
+      if (!existing) {
+        await this.hostAuthority.createTaskAsync(this.taskRepo, {
+          id: SYSTEM_MAINTENANCE_TASK_ID,
+          goal: 'System memory maintenance audit anchor',
+          scope: { scopeType: 'GLOBAL', scopeId: 'default' }
+        });
+      }
+      this.systemTaskInitialized = true;
+    }
+    return SYSTEM_MAINTENANCE_TASK_ID;
   }
 
   private getOrCreateAnchorTaskId(): string {

@@ -104,6 +104,14 @@ export class HostMemoryAuthority {
    * Privileged host operation: creates an attested task in designated workspace.
    */
   public createTask(taskRepo: TaskRepository, input: CreateTaskWithScopeInput): Task {
+    return taskRepo.createTask(this.prepareAttestedTaskInput(input));
+  }
+
+  public async createTaskAsync(taskRepo: TaskRepository, input: CreateTaskWithScopeInput): Promise<Task> {
+    return await taskRepo.createTaskAsync(this.prepareAttestedTaskInput(input));
+  }
+
+  private prepareAttestedTaskInput(input: CreateTaskWithScopeInput) {
     if (!input.goal || input.goal.trim() === '') {
       throw new ValidationError('Task goal must not be empty.');
     }
@@ -119,11 +127,11 @@ export class HostMemoryAuthority {
       _scopeAttestation: attestation
     };
 
-    return taskRepo.createTask({
+    return {
       id,
       goal: input.goal.trim(),
       metadata
-    });
+    };
   }
 
   /**

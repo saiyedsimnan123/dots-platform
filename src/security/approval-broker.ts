@@ -35,9 +35,7 @@ export class ApprovalBroker {
    * Generates a pending approval request and transitions the task to AWAITING_APPROVAL.
    */
   public requestApproval(input: RequestApprovalInput): ApprovalRequest {
-    const minutes = input.expiresInMinutes ?? 10;
-    const expiresAt = new Date(Date.now() + minutes * 60 * 1000).toISOString();
-
+    const expiresAt = this.computeExpiresAt(input);
     const request = this.taskRepo.createApprovalRequest({
       taskId: input.taskId,
       stepId: input.stepId,
@@ -47,24 +45,22 @@ export class ApprovalBroker {
       parameterDiff: input.parameterDiff,
       expiresAt
     });
+    this.auditApprovalRequested(input, request, expiresAt);
+    return request;
+  }
 
-    // Log audit event
-    if (this.auditRepo) {
-      this.auditRepo.appendEvent({
-        taskId: input.taskId,
-        eventType: 'APPROVAL_REQUESTED',
-        actor: 'POLICY_ENGINE',
-        details: {
-          approvalId: request.id,
-          stepId: input.stepId,
-          riskTier: input.riskTier,
-          actionSummary: input.actionSummary,
-          targetResource: input.targetResource,
-          expiresAt
-        }
-      });
-    }
-
+  public async requestApprovalAsync(input: RequestApprovalInput): Promise<ApprovalRequest> {
+    const expiresAt = this.computeExpiresAt(input);
+    const request = await this.taskRepo.createApprovalRequestAsync({
+      taskId: input.taskId,
+      stepId: input.stepId,
+      riskTier: input.riskTier,
+      actionSummary: input.actionSummary,
+      targetResource: input.targetResource,
+      parameterDiff: input.parameterDiff,
+      expiresAt
+    });
+    this.auditApprovalRequested(input, request, expiresAt);
     return request;
   }
 
@@ -91,8 +87,80 @@ export class ApprovalBroker {
     }
 
     const updated = this.taskRepo.updateApprovalDecision(existing.id, decision, decidedBy);
+    this.auditApprovalDecided(existing, decision, decidedBy, updated.decidedAt);
+    return updated;
+  }
 
-    // Record audit event
+  public async submitDecisionAsync(
+    token: string,
+    decision: 'APPROVED' | 'REJECTED',
+    decidedBy: string
+  ): Promise<ApprovalRequest> {
+    const existing = await this.taskRepo.getApprovalRequestByTokenAsync(token);
+    if (!existing) {
+      throw new ValidationError(`Approval request token '${token}' is invalid or does not exist.`);
+    }
+
+    if (existing.decision !== 'PENDING') {
+      throw new ValidationError(`Approval request '${existing.id}' has already been decided (${existing.decision}).`);
+    }
+
+    if (new Date(existing.expiresAt).getTime() < Date.now()) {
+      await this.taskRepo.updateApprovalDecisionAsync(existing.id, 'EXPIRED', decidedBy);
+      throw new ValidationError(`Approval request '${existing.id}' has expired.`);
+    }
+
+    const updated = await this.taskRepo.updateApprovalDecisionAsync(existing.id, decision, decidedBy);
+    this.auditApprovalDecided(existing, decision, decidedBy, updated.decidedAt);
+    return updated;
+  }
+
+  /**
+   * Checks whether an approval request token has been approved and is not expired.
+   */
+  public isApproved(token: string): boolean {
+    const existing = this.taskRepo.getApprovalRequestByToken(token);
+    return Boolean(existing && existing.decision === 'APPROVED' && new Date(existing.expiresAt).getTime() >= Date.now());
+  }
+
+  public async isApprovedAsync(token: string): Promise<boolean> {
+    const existing = await this.taskRepo.getApprovalRequestByTokenAsync(token);
+    return Boolean(existing && existing.decision === 'APPROVED' && new Date(existing.expiresAt).getTime() >= Date.now());
+  }
+
+  private computeExpiresAt(input: RequestApprovalInput): string {
+    const minutes = input.expiresInMinutes ?? 10;
+    return new Date(Date.now() + minutes * 60 * 1000).toISOString();
+  }
+
+  private auditApprovalRequested(
+    input: RequestApprovalInput,
+    request: ApprovalRequest,
+    expiresAt: string
+  ): void {
+    if (this.auditRepo) {
+      this.auditRepo.appendEvent({
+        taskId: input.taskId,
+        eventType: 'APPROVAL_REQUESTED',
+        actor: 'POLICY_ENGINE',
+        details: {
+          approvalId: request.id,
+          stepId: input.stepId,
+          riskTier: input.riskTier,
+          actionSummary: input.actionSummary,
+          targetResource: input.targetResource,
+          expiresAt
+        }
+      });
+    }
+  }
+
+  private auditApprovalDecided(
+    existing: ApprovalRequest,
+    decision: 'APPROVED' | 'REJECTED',
+    decidedBy: string,
+    decidedAt: string | null
+  ): void {
     if (this.auditRepo) {
       this.auditRepo.appendEvent({
         taskId: existing.taskId,
@@ -102,22 +170,9 @@ export class ApprovalBroker {
           approvalId: existing.id,
           decision,
           decidedBy,
-          decidedAt: updated.decidedAt
+          decidedAt
         }
       });
     }
-
-    return updated;
-  }
-
-  /**
-   * Checks whether an approval request token has been approved and is not expired.
-   */
-  public isApproved(token: string): boolean {
-    const existing = this.taskRepo.getApprovalRequestByToken(token);
-    if (!existing || existing.decision !== 'APPROVED') {
-      return false;
-    }
-    return new Date(existing.expiresAt).getTime() >= Date.now();
   }
 }

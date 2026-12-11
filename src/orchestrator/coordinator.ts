@@ -14,6 +14,7 @@ import type {
   Task,
   TaskStep,
   ToolExecution,
+  ApprovalRequest,
   CallerContext,
   ScopeIdentifier,
   BuiltMemoryContext,
@@ -190,7 +191,7 @@ export class TaskCoordinator {
   public readonly enableEvidenceVerification: boolean;
 
   constructor(options: CoordinatorOptions) {
-    if (options.memoryService) {
+    if (options.memoryService && !options.taskRepo.isPostgres) {
       if (options.taskRepo.db !== options.auditRepo.db) {
         throw new ValidationError(
           'TaskRepository and AuditRepository must share the exact same DatabaseManager instance when memory integration is enabled.'
@@ -281,7 +282,7 @@ export class TaskCoordinator {
     }
 
     const sanitizedMeta = sanitizeMetadata(metadata);
-    const task = this.taskRepo.createTask({ goal: goal.trim(), metadata: sanitizedMeta });
+    const task = await this.taskRepo.createTaskAsync({ goal: goal.trim(), metadata: sanitizedMeta });
 
     this.auditRepo.appendEvent({
       taskId: task.id,
@@ -399,7 +400,7 @@ export class TaskCoordinator {
     const sanitizedMeta = sanitizeMetadata(metadata);
 
     // 7. Create task via privileged HostMemoryAuthority (generates cryptographic host attestation)
-    const task = this.hostAuthority.createTask(this.taskRepo, {
+    const task = await this.hostAuthority.createTaskAsync(this.taskRepo, {
       goal: goal.trim(),
       scope: effectiveScope,
       principalId: verifiedCaller.principalId,
@@ -451,7 +452,7 @@ export class TaskCoordinator {
    * Executes the next logical step in the task lifecycle state machine.
    */
   public async step(taskId: string): Promise<Task> {
-    const task = this.taskRepo.getTaskById(taskId);
+    const task = await this.taskRepo.getTaskByIdAsync(taskId);
     if (!task) {
       throw new TaskNotFoundError(taskId);
     }
@@ -488,7 +489,7 @@ export class TaskCoordinator {
    * Runs the task lifecycle in a loop until reaching a terminal state or hitting maxIterations.
    */
   public async runToCompletion(taskId: string, maxIterations: number = 50): Promise<Task> {
-    let currentTask = this.taskRepo.getTaskById(taskId);
+    let currentTask = await this.taskRepo.getTaskByIdAsync(taskId);
     if (!currentTask) {
       throw new TaskNotFoundError(taskId);
     }
@@ -512,7 +513,7 @@ export class TaskCoordinator {
    * Plans a task using the legacy planner (advances task through PLANNING state).
    */
   public async planTask(taskId: string): Promise<Task> {
-    const task = this.taskRepo.getTaskById(taskId);
+    const task = await this.taskRepo.getTaskByIdAsync(taskId);
     if (!task) {
       throw new TaskNotFoundError(taskId);
     }
@@ -567,7 +568,7 @@ export class TaskCoordinator {
 
     let task: Task;
     if (input.taskId) {
-      const existing = this.taskRepo.getTaskById(input.taskId);
+      const existing = await this.taskRepo.getTaskByIdAsync(input.taskId);
       if (!existing) {
         throw new TaskNotFoundError(input.taskId);
       }
@@ -590,7 +591,7 @@ export class TaskCoordinator {
 
     // Advance task status from SUBMITTED -> PLANNING -> EXECUTING if needed
     if (task.status === 'SUBMITTED') {
-      task = this.taskRepo.updateTaskStatus(task.id, 'SUBMITTED', 'PLANNING');
+      task = await this.taskRepo.updateTaskStatusAsync(task.id, 'SUBMITTED', 'PLANNING');
       this.auditRepo.appendEvent({
         taskId: task.id,
         eventType: 'STATE_TRANSITION',
@@ -600,7 +601,7 @@ export class TaskCoordinator {
     }
 
     if (task.status === 'PLANNING') {
-      task = this.taskRepo.updateTaskStatus(task.id, 'PLANNING', 'EXECUTING');
+      task = await this.taskRepo.updateTaskStatusAsync(task.id, 'PLANNING', 'EXECUTING');
       this.auditRepo.appendEvent({
         taskId: task.id,
         eventType: 'STATE_TRANSITION',
@@ -617,7 +618,7 @@ export class TaskCoordinator {
     if (this.authorizer) {
       const taskScope = this.verifyTaskScope(task);
       if (taskScope !== null) {
-        agentCaller = this.authorizer.authorizeAgent({ taskId: task.id, agentId });
+        agentCaller = await this.authorizer.authorizeAgentAsync({ taskId: task.id, agentId });
 
         // Phase 4B.1: Pre-Execution Memory Retrieval
         if (this.memoryService && !input.context?._memoryInjected) {
@@ -632,7 +633,7 @@ export class TaskCoordinator {
           }
 
           try {
-            memoryContext = await this.memoryService.buildTaskMemoryContext(agentCaller, {
+            memoryContext = await this.memoryService.buildTaskMemoryContextAsync(agentCaller, {
               query: task.goal,
               taskId: task.id,
               recordInjections: false,
@@ -649,7 +650,7 @@ export class TaskCoordinator {
                 });
               }
 
-              this.memoryService.recordTaskInjectionsBatch(agentCaller, stagedInjections);
+              await this.memoryService.recordTaskInjectionsBatchAsync(agentCaller, stagedInjections);
             }
           } catch (err) {
             if (
@@ -723,10 +724,10 @@ export class TaskCoordinator {
         durationMs: output.durationMs,
         ...(output.usage ? { usage: output.usage } : {})
       };
-      this.taskRepo.updateTaskMetadata(task.id, updatedMeta);
+      await this.taskRepo.updateTaskMetadataAsync(task.id, updatedMeta);
 
-      this.taskRepo.updateTaskStatus(task.id, 'EXECUTING', 'VERIFYING');
-      this.taskRepo.updateTaskStatus(task.id, 'VERIFYING', 'COMPLETED');
+      await this.taskRepo.updateTaskStatusAsync(task.id, 'EXECUTING', 'VERIFYING');
+      await this.taskRepo.updateTaskStatusAsync(task.id, 'VERIFYING', 'COMPLETED');
       this.auditRepo.appendEvent({
         taskId: task.id,
         eventType: 'AGENT_EXECUTION_COMPLETED',
@@ -779,9 +780,9 @@ export class TaskCoordinator {
         cancelled: true,
         reason: output.error
       };
-      this.taskRepo.updateTaskMetadata(task.id, updatedMeta);
+      await this.taskRepo.updateTaskMetadataAsync(task.id, updatedMeta);
 
-      this.taskRepo.updateTaskStatus(
+      await this.taskRepo.updateTaskStatusAsync(
         task.id,
         'EXECUTING',
         'CANCELLED',
@@ -801,9 +802,9 @@ export class TaskCoordinator {
         summary: output.summary,
         durationMs: output.durationMs
       };
-      this.taskRepo.updateTaskMetadata(task.id, updatedMeta);
+      await this.taskRepo.updateTaskMetadataAsync(task.id, updatedMeta);
 
-      this.taskRepo.updateTaskStatus(
+      await this.taskRepo.updateTaskStatusAsync(
         task.id,
         'EXECUTING',
         'FAILED',
@@ -826,7 +827,7 @@ export class TaskCoordinator {
   // --- State Handlers ---
 
   private async handleSubmitted(task: Task): Promise<Task> {
-    const updated = this.taskRepo.updateTaskStatus(task.id, 'SUBMITTED', 'PLANNING');
+    const updated = await this.taskRepo.updateTaskStatusAsync(task.id, 'SUBMITTED', 'PLANNING');
     this.auditRepo.appendEvent({
       taskId: task.id,
       eventType: 'STATE_TRANSITION',
@@ -837,7 +838,7 @@ export class TaskCoordinator {
   }
 
   private async handlePlanning(task: Task): Promise<Task> {
-    let steps = this.taskRepo.getStepsByTaskId(task.id);
+    let steps = await this.taskRepo.getStepsByTaskIdAsync(task.id);
 
     // Initial plan formulation if no steps exist yet
     if (steps.length === 0) {
@@ -846,7 +847,7 @@ export class TaskCoordinator {
         const agentId = taskMeta.agentId.trim();
         if (!this.agentRegistry.has(agentId)) {
           const errorMsg = `Agent '${agentId}' was not found in registry.`;
-          const failed = this.taskRepo.updateTaskStatus(task.id, 'PLANNING', 'FAILED', errorMsg);
+          const failed = await this.taskRepo.updateTaskStatusAsync(task.id, 'PLANNING', 'FAILED', errorMsg);
           this.auditRepo.appendEvent({
             taskId: task.id,
             eventType: 'AGENT_EXECUTION_FAILED',
@@ -859,7 +860,7 @@ export class TaskCoordinator {
         const agent = this.agentRegistry.getOrThrow(agentId);
         if (agent.capabilities.length === 0) {
           const errorMsg = `Agent '${agentId}' has no supported capabilities.`;
-          const failed = this.taskRepo.updateTaskStatus(task.id, 'PLANNING', 'FAILED', errorMsg);
+          const failed = await this.taskRepo.updateTaskStatusAsync(task.id, 'PLANNING', 'FAILED', errorMsg);
           this.auditRepo.appendEvent({
             taskId: task.id,
             eventType: 'AGENT_EXECUTION_FAILED',
@@ -869,7 +870,7 @@ export class TaskCoordinator {
           return failed;
         }
 
-        const updated = this.taskRepo.updateTaskStatus(task.id, 'PLANNING', 'EXECUTING');
+        const updated = await this.taskRepo.updateTaskStatusAsync(task.id, 'PLANNING', 'EXECUTING');
         this.auditRepo.appendEvent({
           taskId: task.id,
           eventType: 'STATE_TRANSITION',
@@ -888,7 +889,7 @@ export class TaskCoordinator {
       if (this.memoryService && this.authorizer) {
         const taskScope = this.verifyTaskScope(task);
         if (taskScope !== null) {
-          agentCaller = this.authorizer.authorizeAgent({ taskId: task.id });
+          agentCaller = await this.authorizer.authorizeAgentAsync({ taskId: task.id });
           const permissions = agentCaller.permissions instanceof Set
             ? agentCaller.permissions
             : new Set(agentCaller.permissions);
@@ -899,7 +900,7 @@ export class TaskCoordinator {
             );
           }
 
-          memoryContext = await this.memoryService.buildTaskMemoryContext(agentCaller, {
+          memoryContext = await this.memoryService.buildTaskMemoryContextAsync(agentCaller, {
             query: task.goal,
             taskId: task.id,
             recordInjections: false,
@@ -933,7 +934,7 @@ export class TaskCoordinator {
       );
 
       if (planResult.steps.length === 0) {
-        return this.taskRepo.updateTaskStatus(
+        return await this.taskRepo.updateTaskStatusAsync(
           task.id,
           'PLANNING',
           'FAILED',
@@ -943,7 +944,7 @@ export class TaskCoordinator {
 
       // Hard circuit breaker on step count
       if (planResult.steps.length > this.maxPlanSteps) {
-        return this.taskRepo.updateTaskStatus(
+        return await this.taskRepo.updateTaskStatusAsync(
           task.id,
           'PLANNING',
           'FAILED',
@@ -970,25 +971,7 @@ export class TaskCoordinator {
         }
       }
 
-      // Persist plan steps, memory-injection provenance, and PLAN_GENERATED audit event atomically
-      this.taskRepo.db.transaction(() => {
-        // 1. Persist plan steps
-        for (const step of planResult.steps) {
-          this.taskRepo.createStep({
-            taskId: task.id,
-            stepOrder: step.stepOrder,
-            description: step.description,
-            toolName: step.toolName,
-            toolArguments: step.arguments
-          });
-        }
-
-        // 2. Persist memory-injection provenance records (only for memories actually included)
-        if (stagedInjections.length > 0 && this.memoryService && agentCaller) {
-          this.memoryService.recordTaskInjectionsBatch(agentCaller, stagedInjections);
-        }
-
-        // 3. Persist PLAN_GENERATED audit event
+      const appendPlanAudit = () => {
         this.auditRepo.appendEvent({
           taskId: task.id,
           eventType: 'PLAN_GENERATED',
@@ -1003,16 +986,48 @@ export class TaskCoordinator {
               .filter((id): id is string => id !== null && id !== undefined)
           }
         });
-      });
+      };
 
-      steps = this.taskRepo.getStepsByTaskId(task.id);
+      if (this.taskRepo.isPostgres) {
+        steps = await this.taskRepo.createStepsBatchAsync(
+          planResult.steps.map((step) => ({
+            taskId: task.id,
+            stepOrder: step.stepOrder,
+            description: step.description,
+            toolName: step.toolName,
+            toolArguments: step.arguments
+          }))
+        );
+        if (stagedInjections.length > 0 && this.memoryService && agentCaller) {
+          await this.memoryService.recordTaskInjectionsBatchAsync(agentCaller, stagedInjections);
+        }
+        appendPlanAudit();
+      } else {
+        // Persist plan steps, memory-injection provenance, and PLAN_GENERATED audit event atomically
+        this.taskRepo.db.transaction(() => {
+          for (const step of planResult.steps) {
+            this.taskRepo.createStep({
+              taskId: task.id,
+              stepOrder: step.stepOrder,
+              description: step.description,
+              toolName: step.toolName,
+              toolArguments: step.arguments
+            });
+          }
+          if (stagedInjections.length > 0 && this.memoryService && agentCaller) {
+            this.memoryService.recordTaskInjectionsBatch(agentCaller, stagedInjections);
+          }
+          appendPlanAudit();
+        });
+        steps = this.taskRepo.getStepsByTaskId(task.id);
+      }
     }
 
     // Identify next step to execute
     const nextStep = steps.find((s) => s.status === 'PENDING');
     if (!nextStep) {
       // All steps are completed or skipped
-      return this.taskRepo.updateTaskStatus(task.id, 'PLANNING', 'EXECUTING');
+      return await this.taskRepo.updateTaskStatusAsync(task.id, 'PLANNING', 'EXECUTING');
     }
 
     // Collect completed step outputs for variable interpolation
@@ -1020,7 +1035,7 @@ export class TaskCoordinator {
     const completedContexts: StepOutputContext[] = [];
 
     for (const vs of verifiedSteps) {
-      const execs = this.taskRepo.getToolExecutionsByStepId(vs.id);
+      const execs = await this.taskRepo.getToolExecutionsByStepIdAsync(vs.id);
       const latest = execs.length > 0 ? execs[execs.length - 1] : null;
       const output = latest ? (JSON.parse(latest.outputJson) as Record<string, unknown>) : {};
       completedContexts.push({
@@ -1035,9 +1050,9 @@ export class TaskCoordinator {
     let resolvedArgs: Record<string, unknown>;
     try {
       resolvedArgs = VariableResolver.resolve(rawArgs, completedContexts, nextStep.stepOrder);
-      this.taskRepo.updateStepArguments(nextStep.id, resolvedArgs);
+      await this.taskRepo.updateStepArgumentsAsync(nextStep.id, resolvedArgs);
     } catch (err) {
-      return this.taskRepo.updateTaskStatus(
+      return await this.taskRepo.updateTaskStatusAsync(
         task.id,
         'PLANNING',
         'FAILED',
@@ -1051,7 +1066,7 @@ export class TaskCoordinator {
     const policy = this.policyEngine.evaluate(nextStep.toolName, resolvedArgs, riskTier);
 
     if (policy.approvalRequired) {
-      this.approvalBroker.requestApproval({
+      await this.approvalBroker.requestApprovalAsync({
         taskId: task.id,
         stepId: nextStep.id,
         riskTier,
@@ -1060,30 +1075,36 @@ export class TaskCoordinator {
         parameterDiff: policy.sanitizedArguments
       });
 
-      return this.taskRepo.updateTaskStatus(task.id, 'PLANNING', 'AWAITING_APPROVAL');
+      return await this.taskRepo.updateTaskStatusAsync(task.id, 'PLANNING', 'AWAITING_APPROVAL');
     }
 
-    return this.taskRepo.updateTaskStatus(task.id, 'PLANNING', 'EXECUTING');
+    return await this.taskRepo.updateTaskStatusAsync(task.id, 'PLANNING', 'EXECUTING');
   }
 
   private async handleAwaitingApproval(task: Task): Promise<Task> {
-    const approvals = this.taskRepo.getApprovalRequestsByTaskId(task.id);
-    const activeApproval = approvals.find((a) => a.decision === 'APPROVED' && this.approvalBroker.isApproved(a.approvalToken));
+    const approvals = await this.taskRepo.getApprovalRequestsByTaskIdAsync(task.id);
+    let activeApproval: ApprovalRequest | undefined;
+    for (const a of approvals) {
+      if (a.decision === 'APPROVED' && (await this.approvalBroker.isApprovedAsync(a.approvalToken))) {
+        activeApproval = a;
+        break;
+      }
+    }
 
     if (activeApproval) {
-      return this.taskRepo.updateTaskStatus(task.id, 'AWAITING_APPROVAL', 'EXECUTING');
+      return await this.taskRepo.updateTaskStatusAsync(task.id, 'AWAITING_APPROVAL', 'EXECUTING');
     }
 
     const rejected = approvals.find((a) => a.decision === 'REJECTED');
     if (rejected) {
-      return this.taskRepo.updateTaskStatus(task.id, 'AWAITING_APPROVAL', 'CANCELLED', 'Task rejected by user.');
+      return await this.taskRepo.updateTaskStatusAsync(task.id, 'AWAITING_APPROVAL', 'CANCELLED', 'Task rejected by user.');
     }
 
     return task;
   }
 
   private async handleExecuting(task: Task): Promise<Task> {
-    const steps = this.taskRepo.getStepsByTaskId(task.id);
+    const steps = await this.taskRepo.getStepsByTaskIdAsync(task.id);
 
     // If task is delegated to an agent with no plan steps, execute agent directly
     if (steps.length === 0) {
@@ -1098,17 +1119,17 @@ export class TaskCoordinator {
           taskId: task.id,
           parameters: (taskMeta.parameters as Record<string, unknown>) ?? {}
         });
-        return this.taskRepo.getTaskById(task.id)!;
+        return (await this.taskRepo.getTaskByIdAsync(task.id))!;
       }
     }
 
     const activeStep = steps.find((s) => s.status === 'PENDING' || s.status === 'EXECUTING');
 
     if (!activeStep) {
-      return this.taskRepo.updateTaskStatus(task.id, 'EXECUTING', 'COMPLETED');
+      return await this.taskRepo.updateTaskStatusAsync(task.id, 'EXECUTING', 'COMPLETED');
     }
 
-    this.taskRepo.updateStepStatus(activeStep.id, 'EXECUTING');
+    await this.taskRepo.updateStepStatusAsync(activeStep.id, 'EXECUTING');
 
     const toolArgs = JSON.parse(activeStep.toolArgumentsJson) as Record<string, unknown>;
     const context = {
@@ -1118,7 +1139,7 @@ export class TaskCoordinator {
     };
 
     try {
-      const approvals = this.taskRepo.getApprovalRequestsByTaskId(task.id);
+      const approvals = await this.taskRepo.getApprovalRequestsByTaskIdAsync(task.id);
       const stepApproval = approvals.find((a) => a.stepId === activeStep.id && a.decision === 'APPROVED');
 
       const execResult = await this.toolRegistry.execute(
@@ -1130,7 +1151,7 @@ export class TaskCoordinator {
         stepApproval?.approvalToken
       );
 
-      this.taskRepo.recordToolExecution({
+      await this.taskRepo.recordToolExecutionAsync({
         stepId: activeStep.id,
         toolName: activeStep.toolName,
         input: toolArgs,
@@ -1151,10 +1172,10 @@ export class TaskCoordinator {
         }
       });
 
-      return this.taskRepo.updateTaskStatus(task.id, 'EXECUTING', 'VERIFYING');
+      return await this.taskRepo.updateTaskStatusAsync(task.id, 'EXECUTING', 'VERIFYING');
     } catch (err) {
-      this.taskRepo.updateStepStatus(activeStep.id, 'FAILED');
-      return this.taskRepo.updateTaskStatus(
+      await this.taskRepo.updateStepStatusAsync(activeStep.id, 'FAILED');
+      return await this.taskRepo.updateTaskStatusAsync(
         task.id,
         'EXECUTING',
         'RECOVERING',
@@ -1164,18 +1185,18 @@ export class TaskCoordinator {
   }
 
   private async handleVerifying(task: Task): Promise<Task> {
-    const steps = this.taskRepo.getStepsByTaskId(task.id);
+    const steps = await this.taskRepo.getStepsByTaskIdAsync(task.id);
     const activeStep = steps.find((s) => s.status === 'EXECUTING');
 
     if (!activeStep) {
-      return this.taskRepo.updateTaskStatus(task.id, 'VERIFYING', 'COMPLETED');
+      return await this.taskRepo.updateTaskStatusAsync(task.id, 'VERIFYING', 'COMPLETED');
     }
 
-    const execs = this.taskRepo.getToolExecutionsByStepId(activeStep.id);
+    const execs = await this.taskRepo.getToolExecutionsByStepIdAsync(activeStep.id);
     const latestExec = execs.length > 0 ? execs[execs.length - 1]! : null;
 
     if (!latestExec) {
-      return this.taskRepo.updateTaskStatus(
+      return await this.taskRepo.updateTaskStatusAsync(
         task.id,
         'VERIFYING',
         'RECOVERING',
@@ -1183,14 +1204,14 @@ export class TaskCoordinator {
       );
     }
 
-    const verification = this.verifier.verify(activeStep, latestExec, {
+    const verification = await this.verifier.verifyAsync(activeStep, latestExec, {
       checkType: 'EXIT_CODE_ZERO',
       target: 'process',
       expectedValue: '0'
     });
 
     if (verification.passed) {
-      this.taskRepo.updateStepStatus(activeStep.id, 'VERIFIED');
+      await this.taskRepo.updateStepStatusAsync(activeStep.id, 'VERIFIED');
       this.auditRepo.appendEvent({
         taskId: task.id,
         eventType: 'EVIDENCE_VERIFIED',
@@ -1204,14 +1225,14 @@ export class TaskCoordinator {
       // Check if more pending steps remain
       const remaining = steps.filter((s) => s.id !== activeStep.id && s.status === 'PENDING');
       if (remaining.length > 0) {
-        this.taskRepo.updateCurrentStepIndex(task.id, activeStep.stepOrder);
-        return this.taskRepo.updateTaskStatus(task.id, 'VERIFYING', 'PLANNING');
+        await this.taskRepo.updateCurrentStepIndexAsync(task.id, activeStep.stepOrder);
+        return await this.taskRepo.updateTaskStatusAsync(task.id, 'VERIFYING', 'PLANNING');
       }
 
       // All plan steps completed and verified
-      return this.taskRepo.updateTaskStatus(task.id, 'VERIFYING', 'COMPLETED');
+      return await this.taskRepo.updateTaskStatusAsync(task.id, 'VERIFYING', 'COMPLETED');
     } else {
-      return this.taskRepo.updateTaskStatus(
+      return await this.taskRepo.updateTaskStatusAsync(
         task.id,
         'VERIFYING',
         'RECOVERING',
@@ -1221,18 +1242,18 @@ export class TaskCoordinator {
   }
 
   private async handleRecovering(task: Task): Promise<Task> {
-    const steps = this.taskRepo.getStepsByTaskId(task.id);
+    const steps = await this.taskRepo.getStepsByTaskIdAsync(task.id);
     const failedStep = steps.find((s) => s.status === 'FAILED');
 
     if (!failedStep) {
-      return this.taskRepo.updateTaskStatus(task.id, 'RECOVERING', 'FAILED', 'No recoverable step identified.');
+      return await this.taskRepo.updateTaskStatusAsync(task.id, 'RECOVERING', 'FAILED', 'No recoverable step identified.');
     }
 
     // Circuit breaker: task-wide total retries ceiling
     const totalRetries = steps.reduce((sum, s) => sum + s.retryCount, 0);
     if (totalRetries >= this.maxTotalRetries) {
       await this.handleTaskFailureCleanup(task);
-      return this.taskRepo.updateTaskStatus(
+      return await this.taskRepo.updateTaskStatusAsync(
         task.id,
         'RECOVERING',
         'FAILED',
@@ -1248,7 +1269,7 @@ export class TaskCoordinator {
       }
 
       const nextRetry = failedStep.retryCount + 1;
-      this.taskRepo.updateStepStatus(failedStep.id, 'PENDING', nextRetry);
+      await this.taskRepo.updateStepStatusAsync(failedStep.id, 'PENDING', nextRetry);
 
       this.auditRepo.appendEvent({
         taskId: task.id,
@@ -1262,7 +1283,7 @@ export class TaskCoordinator {
         }
       });
 
-      return this.taskRepo.updateTaskStatus(task.id, 'RECOVERING', 'EXECUTING');
+      return await this.taskRepo.updateTaskStatusAsync(task.id, 'RECOVERING', 'EXECUTING');
     }
 
     // 2. Step retries exhausted: attempt Dynamic Replanning if enabled
@@ -1299,7 +1320,7 @@ Please generate an alternative plan to complete the goal without repeating the f
           // Verify new steps do not breach maxPlanSteps
           if (steps.length + replanResult.steps.length > this.maxPlanSteps) {
             await this.handleTaskFailureCleanup(task);
-            return this.taskRepo.updateTaskStatus(
+            return await this.taskRepo.updateTaskStatusAsync(
               task.id,
               'RECOVERING',
               'FAILED',
@@ -1308,20 +1329,19 @@ Please generate an alternative plan to complete the goal without repeating the f
           }
 
           // Mark failed step as SKIPPED
-          this.taskRepo.updateStepStatus(failedStep.id, 'SKIPPED');
+          await this.taskRepo.updateStepStatusAsync(failedStep.id, 'SKIPPED');
 
           // Append new recovery steps starting after highest existing step order
           const maxOrder = Math.max(...steps.map((s) => s.stepOrder));
-          for (let i = 0; i < replanResult.steps.length; i++) {
-            const stepProposal = replanResult.steps[i]!;
-            this.taskRepo.createStep({
+          await this.taskRepo.createStepsBatchAsync(
+            replanResult.steps.map((stepProposal, i) => ({
               taskId: task.id,
               stepOrder: maxOrder + i + 1,
               description: stepProposal.description,
               toolName: stepProposal.toolName,
               toolArguments: stepProposal.arguments
-            });
-          }
+            }))
+          );
 
           this.auditRepo.appendEvent({
             taskId: task.id,
@@ -1334,7 +1354,7 @@ Please generate an alternative plan to complete the goal without repeating the f
             }
           });
 
-          return this.taskRepo.updateTaskStatus(task.id, 'RECOVERING', 'PLANNING');
+          return await this.taskRepo.updateTaskStatusAsync(task.id, 'RECOVERING', 'PLANNING');
         }
       } catch (replanErr) {
         // Fall through to failure
@@ -1344,7 +1364,7 @@ Please generate an alternative plan to complete the goal without repeating the f
     // 3. Recovery budget exhausted: execute rollback/compensation if enabled and fail task
     await this.handleTaskFailureCleanup(task);
 
-    return this.taskRepo.updateTaskStatus(
+    return await this.taskRepo.updateTaskStatusAsync(
       task.id,
       'RECOVERING',
       'FAILED',

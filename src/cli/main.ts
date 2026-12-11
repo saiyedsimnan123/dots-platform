@@ -617,16 +617,16 @@ async function executeLocalCommand(
       const agentId = getStringFlag(flags, 'agent');
       const limit = getIntFlag(flags, 'limit');
       const offset = getIntFlag(flags, 'offset');
-      const result = runtime.listTasksWithTotal(caller, { status, agentId, limit, offset });
+      const result = await runtime.listTasksWithTotalAsync(caller, { status, agentId, limit, offset });
       return { tasks: result.tasks, total: result.total };
     }
     if (sub === 'get') {
       const id = requireArg(positionals[2], 'taskId');
-      return runtime.getTaskDetails(caller, id);
+      return await runtime.getTaskDetailsAsync(caller, id);
     }
     if (sub === 'status') {
       const id = requireArg(positionals[2], 'taskId');
-      const details = runtime.getTaskDetails(caller, id);
+      const details = await runtime.getTaskDetailsAsync(caller, id);
       return {
         taskId: details.task.id,
         status: details.task.status,
@@ -638,7 +638,7 @@ async function executeLocalCommand(
     }
     if (sub === 'result') {
       const id = requireArg(positionals[2], 'taskId');
-      const result = runtime.getTaskResult(caller, id);
+      const result = await runtime.getTaskResultAsync(caller, id);
       return { result };
     }
     if (sub === 'run') {
@@ -649,7 +649,7 @@ async function executeLocalCommand(
     if (sub === 'cancel') {
       const id = requireArg(positionals[2], 'taskId');
       const reason = getStringFlag(flags, 'reason');
-      return { task: runtime.cancelTask(caller, id, reason) };
+      return { task: await runtime.cancelTaskAsync(caller, id, reason) };
     }
     throw new ValidationError(`Unknown task subcommand '${sub}'.`);
   }
@@ -681,24 +681,24 @@ async function executeLocalCommand(
   if (cmd === 'status') {
     const taskId = positionals[1];
     if (taskId) {
-      return runtime.getTaskDetails(caller, taskId);
+      return await runtime.getTaskDetailsAsync(caller, taskId);
     }
     const status = getStringFlag(flags, 'status') as TaskStatus | undefined;
     const limit = getIntFlag(flags, 'limit');
-    const tasks = runtime.listTasks(caller, { status, limit });
+    const tasks = await runtime.listTasksAsync(caller, { status, limit });
     return { tasks };
   }
 
   if (cmd === 'cancel') {
     const taskId = requireArg(positionals[1], 'taskId');
     const reason = getStringFlag(flags, 'reason');
-    return { task: runtime.cancelTask(caller, taskId, reason) };
+    return { task: await runtime.cancelTaskAsync(caller, taskId, reason) };
   }
 
   if (cmd === 'approvals') {
     const decision = getStringFlag(flags, 'decision') as ApprovalDecision | undefined;
     const limit = getIntFlag(flags, 'limit');
-    return { approvals: runtime.listApprovals(caller, { decision, limit }) };
+    return { approvals: await runtime.listApprovalsAsync(caller, { decision, limit }) };
   }
 
   if (cmd === 'approve') {
@@ -867,7 +867,7 @@ async function executeLocalCommand(
     }
     if (sub === 'cancel') {
       const id = requireArg(positionals[2], 'scheduleId');
-      return { schedule: runtime.cancelSchedule(caller, id) };
+      return { schedule: await runtime.cancelScheduleAsync(caller, id) };
     }
     if (sub === 'update') {
       const id = requireArg(positionals[2], 'scheduleId');
@@ -881,7 +881,7 @@ async function executeLocalCommand(
     const sub = requireArg(positionals[1], 'background subcommand');
     if (sub === 'create') {
       const input = parseBackgroundCreateFlags(flags);
-      return { job: runtime.submitBackgroundJob(caller, input) };
+      return { job: await runtime.submitBackgroundJobAsync(caller, input) };
     }
     if (sub === 'list') {
       const status = getStringFlag(flags, 'status') as BackgroundJobStatus | undefined;
@@ -892,7 +892,7 @@ async function executeLocalCommand(
       const limit = getIntFlag(flags, 'limit');
       const offset = getIntFlag(flags, 'offset');
       return {
-        jobs: runtime.listBackgroundJobs(caller, {
+        jobs: await runtime.listBackgroundJobsAsync(caller, {
           status,
           jobKind,
           scheduleId,
@@ -905,45 +905,45 @@ async function executeLocalCommand(
     }
     if (sub === 'get') {
       const id = requireArg(positionals[2], 'jobId');
-      return { job: runtime.getBackgroundJob(caller, id) };
+      return { job: await runtime.getBackgroundJobAsync(caller, id) };
     }
     if (sub === 'history') {
       const id = requireArg(positionals[2], 'jobId');
       const limit = getIntFlag(flags, 'limit') ?? 50;
       const offset = getIntFlag(flags, 'offset') ?? 0;
-      return { executions: runtime.listBackgroundJobExecutions(caller, id, limit, offset) };
+      return { executions: await runtime.listBackgroundJobExecutionsAsync(caller, id, limit, offset) };
     }
     if (sub === 'pause') {
       const id = requireArg(positionals[2], 'jobId');
       const reason = getStringFlag(flags, 'reason');
-      return { job: runtime.pauseBackgroundJob(caller, id, reason) };
+      return { job: await runtime.pauseBackgroundJobAsync(caller, id, reason) };
     }
     if (sub === 'resume') {
       const id = requireArg(positionals[2], 'jobId');
-      return { job: runtime.resumeBackgroundJob(caller, id) };
+      return { job: await runtime.resumeBackgroundJobAsync(caller, id) };
     }
     if (sub === 'cancel') {
       const id = requireArg(positionals[2], 'jobId');
       const reason = getStringFlag(flags, 'reason');
-      return { job: runtime.cancelBackgroundJob(caller, id, reason) };
+      return { job: await runtime.cancelBackgroundJobAsync(caller, id, reason) };
     }
     if (sub === 'approve') {
       const id = requireArg(positionals[2], 'jobId');
       const reject = getBoolFlag(flags, 'reject');
       const decision: 'APPROVED' | 'REJECTED' = reject ? 'REJECTED' : 'APPROVED';
       const principalId = caller.principalId ?? caller.actor;
-      return { job: runtime.approveBackgroundJob(caller, principalId, id, decision) };
+      return { job: await runtime.approveBackgroundJobAsync(caller, principalId, id, decision) };
     }
     if (sub === 'reports') {
       const jobId = getStringFlag(flags, 'job-id');
       const scheduleId = getStringFlag(flags, 'schedule-id');
       const limit = getIntFlag(flags, 'limit');
       const offset = getIntFlag(flags, 'offset');
-      return { reports: runtime.listMaintenanceReports(caller, { jobId, scheduleId, limit, offset }) };
+      return { reports: await runtime.listMaintenanceReportsAsync(caller, { jobId, scheduleId, limit, offset }) };
     }
     if (sub === 'report') {
       const id = requireArg(positionals[2], 'reportId');
-      return { report: runtime.getMaintenanceReport(caller, id) };
+      return { report: await runtime.getMaintenanceReportAsync(caller, id) };
     }
     if (sub === 'leases') {
       const status = getStringFlag(flags, 'status') as WorkerLeaseStatus | undefined;
@@ -992,7 +992,7 @@ async function executeLocalCommand(
       const maxFindingsPerScan = getIntFlag(flags, 'max-findings');
       const maxProposalsPerScan = getIntFlag(flags, 'max-proposals');
       const proposeRemediations = flags.has('propose') ? true : true;
-      return runtime.runProactiveMemoryMonitor(caller, {
+      return await runtime.runProactiveMemoryMonitorAsync(caller, {
         ...(staleAfterDays !== undefined ? { staleAfterDays } : {}),
         ...(maxFindingsPerScan !== undefined ? { maxFindingsPerScan } : {}),
         ...(maxProposalsPerScan !== undefined ? { maxProposalsPerScan } : {}),
@@ -1023,7 +1023,7 @@ async function executeLocalCommand(
       const reason = getStringFlag(flags, 'reason');
       const enqueueExecution = !getBoolFlag(flags, 'no-enqueue');
       const principalId = caller.principalId ?? caller.actor;
-      return runtime.approveRemediationProposal(caller, principalId, id, decision, {
+      return await runtime.approveRemediationProposalAsync(caller, principalId, id, decision, {
         reason,
         enqueueExecution
       });
@@ -1035,7 +1035,7 @@ async function executeLocalCommand(
       const reason = getStringFlag(flags, 'reason');
       const enqueueExecution = !getBoolFlag(flags, 'no-enqueue');
       const principalId = caller.principalId ?? caller.actor;
-      return runtime.approveRemediationBatch(caller, principalId, {
+      return await runtime.approveRemediationBatchAsync(caller, principalId, {
         proposalIds,
         decision,
         reason,
@@ -1045,7 +1045,7 @@ async function executeLocalCommand(
     if (sub === 'cancel') {
       const id = requireArg(positionals[2], 'proposalId');
       const reason = getStringFlag(flags, 'reason');
-      return { proposal: runtime.cancelRemediationProposal(caller, id, reason) };
+      return { proposal: await runtime.cancelRemediationProposalAsync(caller, id, reason) };
     }
     if (sub === 'policy') {
       const action = requireArg(positionals[2], 'policy subcommand (get|set|history)');

@@ -58,7 +58,7 @@ export class CompensationManager {
    * Executed in reverse execution order.
    */
   public async compensate(taskId: string): Promise<CompensationResult> {
-    const steps = this.taskRepo.getStepsByTaskId(taskId);
+    const steps = await this.taskRepo.getStepsByTaskIdAsync(taskId);
     const actions: CompensationAction[] = [];
 
     try {
@@ -67,7 +67,7 @@ export class CompensationManager {
       const writeExecutions: { step: TaskStep; exec: ToolExecution }[] = [];
 
       for (const step of sortedSteps) {
-        const executions = this.taskRepo.getToolExecutionsByStepId(step.id);
+        const executions = await this.taskRepo.getToolExecutionsByStepIdAsync(step.id);
         const sortedExecs = [...executions].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
         for (const exec of sortedExecs) {
           if (exec.toolName === 'file_write') {

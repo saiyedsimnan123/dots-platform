@@ -259,8 +259,8 @@ export class MemoryService {
       );
     }
 
-    // TaskRepository must also share the same DatabaseManager if provided.
-    if (options.taskRepo && options.taskRepo.db !== options.memoryRepo.db) {
+    // TaskRepository must also share the same DatabaseManager if using SQLite.
+    if (options.taskRepo && !options.taskRepo.isPostgres && options.taskRepo.db !== options.memoryRepo.db) {
       throw new ValidationError(
         'MemoryRepository and TaskRepository must share the exact same DatabaseManager instance.'
       );
@@ -1892,32 +1892,68 @@ export class MemoryService {
       throw new ValidationError('TaskRepository is required for authoritative task lookup and injection provenance.');
     }
 
-    // 1. Authoritative task lookup and scope validation
     const task = this.taskRepo.getTaskById(input.taskId);
+    const taskScope = this.assertLoadedTaskScopeMatch(caller, input.taskId, task);
+    return this.persistValidatedInjection(caller, input, taskScope);
+  }
+
+  public async recordTaskInjectionAsync(
+    caller: CallerContext,
+    input: RecordMemoryInjectionInput
+  ): Promise<MemoryTaskInjection> {
+    this.validateCaller(caller, 'WRITE');
+    if (!input || typeof input !== 'object') {
+      throw new ValidationError('RecordMemoryInjectionInput must be provided.');
+    }
+    if (!input.taskId || typeof input.taskId !== 'string' || input.taskId.trim() === '') {
+      throw new ValidationError('Task ID must be a non-empty string.');
+    }
+    if (!this.taskRepo) {
+      throw new ValidationError('TaskRepository is required for authoritative task lookup and injection provenance.');
+    }
+
+    const task = await this.taskRepo.getTaskByIdAsync(input.taskId);
+    const taskScope = this.assertLoadedTaskScopeMatch(caller, input.taskId, task);
+    return this.persistValidatedInjection(caller, input, taskScope);
+  }
+
+  private assertLoadedTaskScopeMatch(
+    caller: CallerContext,
+    taskId: string,
+    task: Task | null,
+    logDenial: boolean = true
+  ): ScopeIdentifier {
     if (!task) {
-      throw new TaskNotFoundError(input.taskId);
+      throw new TaskNotFoundError(taskId);
     }
     const taskScope = this.extractAuthoritativeTaskScope(task);
-
-    // Verify task scope matches caller scope
     if (
       taskScope.scopeType !== caller.scope.scopeType ||
       taskScope.scopeId !== caller.scope.scopeId
     ) {
-      this.audit(caller, 'MEMORY_ACCESS_DENIED', {
-        reason: 'TASK_CALLER_SCOPE_MISMATCH',
-        taskId: input.taskId,
-        callerScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`,
-        taskScope: `${taskScope.scopeType}:${taskScope.scopeId}`
-      }, false);
+      if (logDenial) {
+        this.audit(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'TASK_CALLER_SCOPE_MISMATCH',
+          taskId,
+          callerScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`,
+          taskScope: `${taskScope.scopeType}:${taskScope.scopeId}`
+        }, false);
+      }
       throw new MemoryScopeViolationError(
         `${caller.scope.scopeType}:${caller.scope.scopeId}`,
         `${taskScope.scopeType}:${taskScope.scopeId}`,
         undefined,
-        { taskId: input.taskId }
+        { taskId }
       );
     }
+    return taskScope;
+  }
 
+  private persistValidatedInjection(
+    caller: CallerContext,
+    input: RecordMemoryInjectionInput,
+    taskScope: ScopeIdentifier
+  ): MemoryTaskInjection {
     // 2. Validate memory existence, scope, and ACTIVE status
     if (input.memoryId) {
       let memory: Memory | null = null;
@@ -2004,6 +2040,44 @@ export class MemoryService {
       const results: MemoryTaskInjection[] = [];
       for (const input of inputs) {
         results.push(this.recordTaskInjection(caller, input));
+      }
+      return results;
+    });
+  }
+
+  public async recordTaskInjectionsBatchAsync(
+    caller: CallerContext,
+    inputs: readonly RecordMemoryInjectionInput[]
+  ): Promise<MemoryTaskInjection[]> {
+    this.validateCaller(caller, 'WRITE');
+    if (!Array.isArray(inputs)) {
+      throw new ValidationError('Inputs must be an array of RecordMemoryInjectionInput.');
+    }
+    if (inputs.length === 0) {
+      return [];
+    }
+    if (!this.taskRepo) {
+      throw new ValidationError('TaskRepository is required for authoritative task lookup and injection provenance.');
+    }
+
+    const scopeCache = new Map<string, ScopeIdentifier>();
+    for (const input of inputs) {
+      if (!input || typeof input !== 'object') {
+        throw new ValidationError('RecordMemoryInjectionInput must be provided.');
+      }
+      if (!input.taskId || typeof input.taskId !== 'string' || input.taskId.trim() === '') {
+        throw new ValidationError('Task ID must be a non-empty string.');
+      }
+      if (!scopeCache.has(input.taskId)) {
+        const task = await this.taskRepo.getTaskByIdAsync(input.taskId);
+        scopeCache.set(input.taskId, this.assertLoadedTaskScopeMatch(caller, input.taskId, task));
+      }
+    }
+
+    return this.memoryRepo.transaction(() => {
+      const results: MemoryTaskInjection[] = [];
+      for (const input of inputs) {
+        results.push(this.persistValidatedInjection(caller, input, scopeCache.get(input.taskId)!));
       }
       return results;
     });
@@ -2182,21 +2256,60 @@ export class MemoryService {
     caller: CallerContext,
     options: BuildTaskMemoryContextOptions
   ): Promise<BuiltMemoryContext> {
-    if (this.embeddingProvider && this.embeddingRepo) {
-      this.validateCaller(caller, 'READ');
-      this.assertCallerScopeMatch(caller, (options as any).scopeType, (options as any).scopeId, 'buildTaskMemoryContext');
-      const candidates = this.getEligibleCandidateMemories(caller, options.category);
-      let builder = this.contextBuilder;
-      if (options.maxBudgetChars !== undefined || options.relevanceThreshold !== undefined) {
-        builder = new MemoryContextBuilder({
-          maxBudgetChars: options.maxBudgetChars,
-          relevanceThreshold: options.relevanceThreshold,
-          matcher: this.relevanceMatcher
-        });
+    this.validateCaller(caller, 'READ');
+    if (!options || typeof options !== 'object') {
+      throw new ValidationError('BuildTaskMemoryContextOptions must be provided.');
+    }
+    if (typeof options.query !== 'string') {
+      throw new ValidationError('Query must be a string.');
+    }
+    this.assertCallerScopeMatch(caller, (options as any).scopeType, (options as any).scopeId, 'buildTaskMemoryContext');
+
+    if (options.taskId) {
+      if (!this.taskRepo) {
+        throw new ValidationError('TaskRepository is required for authoritative task lookup.');
       }
+      const task = await this.taskRepo.getTaskByIdAsync(options.taskId);
+      this.assertLoadedTaskScopeMatch(caller, options.taskId, task);
+    }
+
+    const candidates = this.getEligibleCandidateMemories(caller, options.category);
+    let builder = this.contextBuilder;
+    if (options.maxBudgetChars !== undefined || options.relevanceThreshold !== undefined) {
+      builder = new MemoryContextBuilder({
+        maxBudgetChars: options.maxBudgetChars,
+        relevanceThreshold: options.relevanceThreshold,
+        matcher: this.relevanceMatcher
+      });
+    }
+
+    if (this.embeddingProvider && this.embeddingRepo) {
       return this.executeHybridBuildContext(caller, options, candidates, builder);
     }
-    return Promise.resolve(this.buildTaskMemoryContext(caller, options));
+
+    const syncContext = builder.buildContext(options.query, candidates);
+    if (options.recordInjections && options.taskId && syncContext.included.length > 0) {
+      await this.recordTaskInjectionsBatchAsync(
+        caller,
+        syncContext.included.map((inc) => ({
+          taskId: options.taskId!,
+          memoryId: inc.id,
+          charCount: syncContext.totalChars,
+          estimatedTokens: syncContext.estimatedTokens
+        }))
+      );
+    }
+    if (syncContext.included.length > 0) {
+      this.audit(caller, 'MEMORY_RETRIEVED', {
+        memoryIds: syncContext.included.map((m) => m.id),
+        count: syncContext.included.length,
+        inheritedCount: syncContext.included.filter((m) => m.isInherited).length,
+        scopeType: caller.scope.scopeType,
+        scopeId: caller.scope.scopeId,
+        taskId: options.taskId
+      }, false);
+    }
+    return syncContext;
   }
 
   private async executeHybridBuildContext(
@@ -2272,18 +2385,17 @@ export class MemoryService {
 
     const context = builder.buildContext(options.query, candidates, hybridRanked);
 
-    if (options.recordInjections && options.taskId) {
+    if (options.recordInjections && options.taskId && context.included.length > 0) {
       const taskId = options.taskId;
-      this.memoryRepo.transaction(() => {
-        for (const inc of context.included) {
-          this.recordTaskInjection(caller, {
-            taskId,
-            memoryId: inc.id,
-            charCount: context.totalChars,
-            estimatedTokens: context.estimatedTokens
-          });
-        }
-      });
+      await this.recordTaskInjectionsBatchAsync(
+        caller,
+        context.included.map((inc) => ({
+          taskId,
+          memoryId: inc.id,
+          charCount: context.totalChars,
+          estimatedTokens: context.estimatedTokens
+        }))
+      );
     }
 
     if (context.included.length > 0) {
@@ -4227,7 +4339,7 @@ export class MemoryService {
       );
     }
 
-    if (this.taskRepo && verified.taskId) {
+    if (this.taskRepo && verified.taskId && !this.taskRepo.isPostgres) {
       const task = this.taskRepo.getTaskById(verified.taskId);
       if (!task) {
         throw new TaskNotFoundError(verified.taskId);

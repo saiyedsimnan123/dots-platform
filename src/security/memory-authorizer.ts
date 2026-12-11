@@ -209,6 +209,41 @@ export class MemoryAuthorizer {
    * Fails closed if the identity provider is missing or if credentials are invalid.
    */
   public authorizeUser(input: AuthorizeUserInput): CallerContext {
+    const { principal, scope } = this.resolveUserPrincipalAndScope(input);
+
+    // If a taskId is associated, verify the task exists and scope matches
+    if (input.taskId && this.#taskRepo) {
+      const task = this.#taskRepo.getTaskById(input.taskId);
+      if (!task) {
+        throw new TaskNotFoundError(input.taskId);
+      }
+      this.assertUserTaskScope(task, scope);
+    }
+
+    return this.buildUserCallerContext(principal, scope, input.taskId);
+  }
+
+  public async authorizeUserAsync(input: AuthorizeUserInput): Promise<CallerContext> {
+    if (!this.#taskRepo?.isPostgres) {
+      return this.authorizeUser(input);
+    }
+    const { principal, scope } = this.resolveUserPrincipalAndScope(input);
+
+    if (input.taskId && this.#taskRepo) {
+      const task = await this.#taskRepo.getTaskByIdAsync(input.taskId);
+      if (!task) {
+        throw new TaskNotFoundError(input.taskId);
+      }
+      this.assertUserTaskScope(task, scope);
+    }
+
+    return this.buildUserCallerContext(principal, scope, input.taskId);
+  }
+
+  private resolveUserPrincipalAndScope(input: AuthorizeUserInput): {
+    readonly principal: AuthenticatedPrincipal;
+    readonly scope: ScopeIdentifier;
+  } {
     if (!input || typeof input !== 'object') {
       throw new ValidationError('AuthorizeUserInput must be an object.');
     }
@@ -278,31 +313,30 @@ export class MemoryAuthorizer {
       }
     }
 
-    // If a taskId is associated, verify the task exists and scope matches
-    if (input.taskId && this.#taskRepo) {
-      const task = this.#taskRepo.getTaskById(input.taskId);
-      if (!task) {
-        throw new TaskNotFoundError(input.taskId);
-      }
-      const taskScope = this.verifyTaskScope(task);
-      if (
-        taskScope.scopeType !== scope.scopeType ||
-        taskScope.scopeId !== scope.scopeId
-      ) {
-        throw new SecurityViolationError(
-          `User scope '${scope.scopeType}:${scope.scopeId}' does not match task scope '${taskScope.scopeType}:${taskScope.scopeId}'.`,
-          'TASK_CALLER_SCOPE_MISMATCH'
-        );
-      }
+    return { principal, scope };
+  }
+
+  private assertUserTaskScope(task: Task, scope: ScopeIdentifier): void {
+    const taskScope = this.verifyTaskScope(task);
+    if (taskScope.scopeType !== scope.scopeType || taskScope.scopeId !== scope.scopeId) {
+      throw new SecurityViolationError(
+        `User scope '${scope.scopeType}:${scope.scopeId}' does not match task scope '${taskScope.scopeType}:${taskScope.scopeId}'.`,
+        'TASK_CALLER_SCOPE_MISMATCH'
+      );
     }
+  }
 
+  private buildUserCallerContext(
+    principal: AuthenticatedPrincipal,
+    scope: ScopeIdentifier,
+    taskId?: string
+  ): CallerContext {
     const permissions = ROLE_PERMISSIONS_USER[principal.role];
-
     return this.#sealContext({
       actor: 'USER',
       scope,
       permissions,
-      taskId: input.taskId,
+      taskId,
       principalId: principal.principalId,
       permittedScopes: principal.permittedScopes
     });
@@ -317,6 +351,31 @@ export class MemoryAuthorizer {
    * 3. Permissions are permanently locked to READ and WRITE by policy (never APPROVE or DELETE).
    */
   public authorizeAgent(input: AuthorizeAgentInput): CallerContext {
+    const { taskId, agentId, taskRepo } = this.validateAuthorizeAgentInput(input);
+    const task = taskRepo.getTaskById(taskId);
+    if (!task) {
+      throw new TaskNotFoundError(taskId);
+    }
+    return this.buildAgentCallerContext(task, taskId, agentId);
+  }
+
+  public async authorizeAgentAsync(input: AuthorizeAgentInput): Promise<CallerContext> {
+    if (!this.#taskRepo?.isPostgres) {
+      return this.authorizeAgent(input);
+    }
+    const { taskId, agentId, taskRepo } = this.validateAuthorizeAgentInput(input);
+    const task = await taskRepo.getTaskByIdAsync(taskId);
+    if (!task) {
+      throw new TaskNotFoundError(taskId);
+    }
+    return this.buildAgentCallerContext(task, taskId, agentId);
+  }
+
+  private validateAuthorizeAgentInput(input: AuthorizeAgentInput): {
+    readonly taskId: string;
+    readonly agentId?: string;
+    readonly taskRepo: TaskRepository;
+  } {
     if (!input || typeof input !== 'object') {
       throw new ValidationError('AuthorizeAgentInput must be an object.');
     }
@@ -335,11 +394,18 @@ export class MemoryAuthorizer {
       agentId = input.agentId.trim();
     }
 
-    const task = this.#taskRepo.getTaskById(input.taskId);
-    if (!task) {
-      throw new TaskNotFoundError(input.taskId);
-    }
+    return {
+      taskId: input.taskId,
+      agentId,
+      taskRepo: this.#taskRepo
+    };
+  }
 
+  private buildAgentCallerContext(
+    task: Task,
+    taskId: string,
+    agentId?: string
+  ): CallerContext {
     // Authoritative scope derived strictly from verified host attestation
     const scope = this.verifyTaskScope(task);
 
@@ -373,7 +439,7 @@ export class MemoryAuthorizer {
       actor: 'AGENT',
       scope,
       permissions: AGENT_PERMISSIONS,
-      taskId: input.taskId,
+      taskId,
       principalId,
       agentId,
       permittedScopes

@@ -1563,6 +1563,16 @@ export class DatabaseManager {
     return this.transactionDepth;
   }
 
+  /**
+   * Enables or disables SQLite foreign_keys enforcement on this connection.
+   * Used exclusively in Stage-1 hybrid PostgreSQL mode after SQLite migrations complete
+   * because tasks/steps live in PostgreSQL while legacy SQLite tables retain FK clauses.
+   */
+  public setForeignKeysEnabled(enabled: boolean): void {
+    this.assertOpen();
+    this.db.exec(`PRAGMA foreign_keys = ${enabled ? 'ON' : 'OFF'};`);
+  }
+
   private assertOpen(): void {
     if (this.isPoisoned) {
       throw new DatabaseError('Cannot execute operation: database connection is poisoned due to a fatal transaction failure.');

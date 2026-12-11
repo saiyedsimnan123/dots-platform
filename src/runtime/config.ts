@@ -26,6 +26,7 @@ export type ConfiguredProviderMode = 'mock' | 'gemini';
 export type ConfiguredWebSearchProviderMode = 'duckduckgo' | 'searxng' | 'mock' | 'none';
 export type ConfiguredEmbeddingProviderMode = 'none' | 'local' | 'mock';
 export type ConfiguredLeaseBackendMode = 'sqlite' | 'postgres';
+export type ConfiguredStorageBackendMode = 'sqlite' | 'postgres';
 
 export interface DotsRuntimeConfig {
   readonly dbPath: string;
@@ -72,6 +73,12 @@ export interface DotsRuntimeConfig {
   readonly sseMaxClientBufferBytes: number;
   readonly leaseBackend: ConfiguredLeaseBackendMode;
   readonly postgresLeaseUrl?: string;
+  readonly storageBackend: ConfiguredStorageBackendMode;
+  readonly postgresUrl?: string;
+  readonly postgresPoolMax: number;
+  readonly postgresIdleTimeoutMs: number;
+  readonly postgresConnectionTimeoutMs: number;
+  readonly postgresSsl: boolean;
 }
 
 export interface LoadRuntimeConfigOverrides {
@@ -119,6 +126,12 @@ export interface LoadRuntimeConfigOverrides {
   readonly sseMaxClientBufferBytes?: number;
   readonly leaseBackend?: ConfiguredLeaseBackendMode;
   readonly postgresLeaseUrl?: string;
+  readonly storageBackend?: ConfiguredStorageBackendMode;
+  readonly postgresUrl?: string;
+  readonly postgresPoolMax?: number;
+  readonly postgresIdleTimeoutMs?: number;
+  readonly postgresConnectionTimeoutMs?: number;
+  readonly postgresSsl?: boolean;
   readonly requireTokens?: boolean;
   readonly env?: Record<string, string | undefined>;
 }
@@ -455,16 +468,46 @@ export function loadRuntimeConfig(overrides: LoadRuntimeConfigOverrides = {}): D
     enableEvidenceVerification = parseBoolean(env.DOTS_ENABLE_EVIDENCE_VERIFICATION, false);
   }
 
-  const leaseBackendRaw = (
-    overrides.leaseBackend ??
-    env.DOTS_LEASE_BACKEND?.trim() ??
+  const storageBackendRaw = (
+    overrides.storageBackend ??
+    env.DOTS_STORAGE_BACKEND?.trim() ??
     'sqlite'
   ).toLowerCase();
-  if (leaseBackendRaw !== 'sqlite' && leaseBackendRaw !== 'postgres') {
-    throw new ValidationError(`Invalid leaseBackend '${leaseBackendRaw}'. Must be 'sqlite' or 'postgres'.`);
+  if (storageBackendRaw !== 'sqlite' && storageBackendRaw !== 'postgres') {
+    throw new ValidationError(`Invalid storageBackend '${storageBackendRaw}'. Must be 'sqlite' or 'postgres'.`);
   }
+
+  const explicitLeaseBackend =
+    overrides.leaseBackend ??
+    (env.DOTS_LEASE_BACKEND?.trim() ? env.DOTS_LEASE_BACKEND.trim().toLowerCase() : undefined);
+  if (explicitLeaseBackend !== undefined && explicitLeaseBackend !== 'sqlite' && explicitLeaseBackend !== 'postgres') {
+    throw new ValidationError(`Invalid leaseBackend '${explicitLeaseBackend}'. Must be 'sqlite' or 'postgres'.`);
+  }
+  if (storageBackendRaw === 'postgres' && explicitLeaseBackend === 'sqlite') {
+    throw new ValidationError(
+      "Incompatible backend configuration: storageBackend='postgres' cannot be combined with leaseBackend='sqlite'."
+    );
+  }
+  const leaseBackendRaw = explicitLeaseBackend ?? (storageBackendRaw === 'postgres' ? 'postgres' : 'sqlite');
+
+  const postgresUrl =
+    overrides.postgresUrl ??
+    (env.DOTS_POSTGRES_URL?.trim() ||
+      (storageBackendRaw === 'postgres' ? env.DATABASE_URL?.trim() : undefined) ||
+      undefined);
   const postgresLeaseUrl =
-    overrides.postgresLeaseUrl ?? (env.DOTS_POSTGRES_LEASE_URL?.trim() || env.DATABASE_URL?.trim() || undefined);
+    overrides.postgresLeaseUrl ??
+    (env.DOTS_POSTGRES_LEASE_URL?.trim() || env.DATABASE_URL?.trim() || postgresUrl || undefined);
+
+  const postgresPoolMax =
+    overrides.postgresPoolMax ?? parsePositiveInt(env.DOTS_POSTGRES_POOL_MAX, 10, 'DOTS_POSTGRES_POOL_MAX');
+  const postgresIdleTimeoutMs =
+    overrides.postgresIdleTimeoutMs ??
+    parsePositiveInt(env.DOTS_POSTGRES_IDLE_TIMEOUT_MS, 30_000, 'DOTS_POSTGRES_IDLE_TIMEOUT_MS');
+  const postgresConnectionTimeoutMs =
+    overrides.postgresConnectionTimeoutMs ??
+    parsePositiveInt(env.DOTS_POSTGRES_CONNECTION_TIMEOUT_MS, 10_000, 'DOTS_POSTGRES_CONNECTION_TIMEOUT_MS');
+  const postgresSsl = overrides.postgresSsl ?? parseBoolean(env.DOTS_POSTGRES_SSL, false);
 
   return {
     dbPath,
@@ -527,6 +570,12 @@ export function loadRuntimeConfig(overrides: LoadRuntimeConfigOverrides = {}): D
       overrides.sseMaxClientBufferBytes ??
       parsePositiveInt(env.DOTS_SSE_MAX_BUFFER_BYTES, 524_288, 'DOTS_SSE_MAX_BUFFER_BYTES'),
     leaseBackend: leaseBackendRaw as ConfiguredLeaseBackendMode,
-    postgresLeaseUrl
+    postgresLeaseUrl,
+    storageBackend: storageBackendRaw as ConfiguredStorageBackendMode,
+    postgresUrl,
+    postgresPoolMax,
+    postgresIdleTimeoutMs,
+    postgresConnectionTimeoutMs,
+    postgresSsl
   };
 }

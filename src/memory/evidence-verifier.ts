@@ -850,7 +850,7 @@ export class EvidenceVerificationEngine {
     if (options.auditRepo && options.auditRepo.db !== options.memoryRepo.db) {
       throw new ValidationError('AuditRepository and MemoryRepository must share the same DatabaseManager.');
     }
-    if (options.taskRepo && options.taskRepo.db !== options.memoryRepo.db) {
+    if (options.taskRepo && !options.taskRepo.isPostgres && options.taskRepo.db !== options.memoryRepo.db) {
       throw new ValidationError('TaskRepository and MemoryRepository must share the same DatabaseManager.');
     }
 
@@ -1323,6 +1323,11 @@ export class EvidenceVerificationEngine {
     }
 
     if (this.taskRepo && verified.taskId) {
+      if (this.taskRepo.isPostgres) {
+        throw new ValidationError(
+          'EvidenceVerificationEngine.authorizeCaller() cannot perform synchronous task lookup when TaskRepository uses PostgreSQL.'
+        );
+      }
       const task = this.taskRepo.getTaskById(verified.taskId);
       if (!task) {
         throw new TaskNotFoundError(verified.taskId);

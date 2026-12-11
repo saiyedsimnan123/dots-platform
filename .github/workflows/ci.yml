@@ -29,7 +29,7 @@ jobs:
         run: npm test
 
   postgres-integration:
-    name: PostgreSQL 17 Distributed Lease Integration Tests
+    name: PostgreSQL 17 Multi-Host & Lease Integration Tests
     runs-on: ubuntu-latest
     services:
       postgres:

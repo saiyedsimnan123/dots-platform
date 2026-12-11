@@ -12,6 +12,9 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseManager } from './db.ts';
 import { SqliteLeaseAdapter, WorkerLeaseRepository } from './worker-lease-repository.ts';
 import type { DistributedLeaseAdapter } from './lease-adapter.ts';
+import { PostgresLeaseAdapter } from './postgres-lease-adapter.ts';
+import type { PostgresDatabaseManager, StorageBackendMode } from './postgres-database.ts';
+import { PostgresBackgroundJobStore } from './postgres-job-store.ts';
 import type {
   BackgroundJob,
   BackgroundJobApprovalStatus,
@@ -165,25 +168,76 @@ export interface TryClaimJobOptions {
 }
 
 export class BackgroundJobRepository {
-  public readonly db: DatabaseManager;
-  public readonly leaseRepo: WorkerLeaseRepository;
+  public readonly backend: StorageBackendMode;
+  public readonly isPostgres: boolean;
+  private readonly sqliteDb: DatabaseManager | null;
+  private readonly sqliteLeaseRepo: WorkerLeaseRepository | null;
+  private readonly pgStore: PostgresBackgroundJobStore | null;
   public readonly leaseAdapter: DistributedLeaseAdapter;
 
   constructor(
-    db: DatabaseManager,
-    leaseRepo?: WorkerLeaseRepository,
-    leaseAdapter?: DistributedLeaseAdapter
+    db: DatabaseManager | null,
+    leaseRepo?: WorkerLeaseRepository | null,
+    leaseAdapter?: DistributedLeaseAdapter,
+    postgresDb?: PostgresDatabaseManager
   ) {
-    this.db = db;
-    this.leaseRepo = leaseRepo ?? new WorkerLeaseRepository(db);
-    this.leaseAdapter = leaseAdapter ?? new SqliteLeaseAdapter(this.leaseRepo);
+    if (postgresDb && db) {
+      throw new ValidationError(
+        'BackgroundJobRepository must be initialized with either SQLite DatabaseManager OR PostgresDatabaseManager, not both.'
+      );
+    }
+    if (!postgresDb && !db) {
+      throw new ValidationError(
+        'BackgroundJobRepository requires either SQLite DatabaseManager or PostgresDatabaseManager.'
+      );
+    }
+    if (postgresDb) {
+      this.backend = 'postgres';
+      this.isPostgres = true;
+      this.sqliteDb = null;
+      this.sqliteLeaseRepo = null;
+      this.leaseAdapter = leaseAdapter ?? new PostgresLeaseAdapter(postgresDb);
+      this.pgStore = new PostgresBackgroundJobStore(postgresDb, this.leaseAdapter);
+    } else {
+      this.backend = 'sqlite';
+      this.isPostgres = false;
+      this.sqliteDb = db;
+      this.sqliteLeaseRepo = leaseRepo ?? new WorkerLeaseRepository(db!);
+      this.leaseAdapter = leaseAdapter ?? new SqliteLeaseAdapter(this.sqliteLeaseRepo);
+      this.pgStore = null;
+    }
+  }
+
+  public get db(): DatabaseManager {
+    if (!this.sqliteDb) {
+      throw new ValidationError("BackgroundJobRepository.db is unavailable when backend='postgres'.");
+    }
+    return this.sqliteDb;
+  }
+
+  public get leaseRepo(): WorkerLeaseRepository {
+    if (!this.sqliteLeaseRepo) {
+      throw new ValidationError("BackgroundJobRepository.leaseRepo is unavailable when backend='postgres'.");
+    }
+    return this.sqliteLeaseRepo;
+  }
+
+  private requireSqlite(methodName: string, asyncReplacement?: string): DatabaseManager {
+    if (!this.sqliteDb) {
+      const replacement = asyncReplacement ?? `${methodName}Async()`;
+      throw new ValidationError(
+        `Synchronous BackgroundJobRepository.${methodName}() is unavailable when backend='postgres'; use ${replacement}.`
+      );
+    }
+    return this.sqliteDb;
   }
 
   public createJob(params: PersistBackgroundJobParams): BackgroundJob {
+    const db = this.requireSqlite('createJob');
     const id = params.id ?? randomUUID();
     const now = params.createdAt ?? new Date().toISOString();
 
-    this.db.prepare(`
+    db.prepare(`
       INSERT INTO background_jobs (
         id, name, job_kind, goal, status, priority,
         schedule_id, occurrence_id, task_id,
@@ -231,9 +285,48 @@ export class BackgroundJobRepository {
     return this.getJobById(id)!;
   }
 
+  public async createJobAsync(params: PersistBackgroundJobParams): Promise<BackgroundJob> {
+    if (this.pgStore) {
+      return await this.pgStore.createJob(params);
+    }
+    return this.createJob(params);
+  }
+
+  public async createJobIdempotentAsync(params: PersistBackgroundJobParams): Promise<{
+    readonly job: BackgroundJob;
+    readonly deduplicated: boolean;
+  }> {
+    if (this.pgStore) {
+      const res = await this.pgStore.createJobIdempotent(params);
+      return { job: res.job, deduplicated: !res.created };
+    }
+    if (!params.idempotencyKey) {
+      return { job: this.createJob(params), deduplicated: false };
+    }
+    return this.db.transaction(() => {
+      const existing = this.getActiveOrCompletedJobByIdempotencyKey(
+        params.scopeType,
+        params.scopeId,
+        params.idempotencyKey!
+      );
+      if (existing) {
+        return { job: existing, deduplicated: true };
+      }
+      return { job: this.createJob(params), deduplicated: false };
+    });
+  }
+
   public getJobById(id: string): BackgroundJob | null {
-    const row = this.db.prepare('SELECT * FROM background_jobs WHERE id = ?').get(id) as unknown as BackgroundJobDbRow | undefined;
+    const db = this.requireSqlite('getJobById');
+    const row = db.prepare('SELECT * FROM background_jobs WHERE id = ?').get(id) as unknown as BackgroundJobDbRow | undefined;
     return row ? this.mapJobRow(row) : null;
+  }
+
+  public async getJobByIdAsync(id: string): Promise<BackgroundJob | null> {
+    if (this.pgStore) {
+      return await this.pgStore.getJobById(id);
+    }
+    return this.getJobById(id);
   }
 
   public getActiveOrCompletedJobByIdempotencyKey(
@@ -241,7 +334,8 @@ export class BackgroundJobRepository {
     scopeId: string,
     idempotencyKey: string
   ): BackgroundJob | null {
-    const row = this.db.prepare(`
+    const db = this.requireSqlite('getActiveOrCompletedJobByIdempotencyKey');
+    const row = db.prepare(`
       SELECT * FROM background_jobs
       WHERE scope_type = ?
         AND scope_id = ?
@@ -252,7 +346,19 @@ export class BackgroundJobRepository {
     return row ? this.mapJobRow(row) : null;
   }
 
+  public async getActiveOrCompletedJobByIdempotencyKeyAsync(
+    scopeType: MemoryScopeType,
+    scopeId: string,
+    idempotencyKey: string
+  ): Promise<BackgroundJob | null> {
+    if (this.pgStore) {
+      return await this.pgStore.getActiveOrCompletedJobByIdempotencyKey(scopeType, scopeId, idempotencyKey);
+    }
+    return this.getActiveOrCompletedJobByIdempotencyKey(scopeType, scopeId, idempotencyKey);
+  }
+
   public listJobs(filter: ListBackgroundJobsFilter = {}): BackgroundJob[] {
+    const db = this.requireSqlite('listJobs');
     const limit = filter.limit ?? 50;
     const offset = filter.offset ?? 0;
     const clauses: string[] = [];
@@ -291,15 +397,23 @@ export class BackgroundJobRepository {
     const sql = `SELECT * FROM background_jobs ${where} ORDER BY priority DESC, created_at DESC LIMIT ? OFFSET ?`;
     args.push(limit, offset);
 
-    const rows = this.db.prepare(sql).all(...args) as unknown as BackgroundJobDbRow[];
+    const rows = db.prepare(sql).all(...args) as unknown as BackgroundJobDbRow[];
     return rows.map((r) => this.mapJobRow(r));
+  }
+
+  public async listJobsAsync(filter: ListBackgroundJobsFilter = {}): Promise<BackgroundJob[]> {
+    if (this.pgStore) {
+      return await this.pgStore.listJobs(filter);
+    }
+    return this.listJobs(filter);
   }
 
   /**
    * Transitions due PENDING jobs whose scheduled_for <= nowIso into SCHEDULED.
    */
   public promoteDuePendingJobs(nowIso: string): BackgroundJob[] {
-    return this.db.transaction(() => {
+    const db = this.requireSqlite('promoteDuePendingJobs');
+    return db.transaction(() => {
       const rows = this.db.prepare(`
         SELECT * FROM background_jobs
         WHERE status = 'PENDING'
@@ -323,11 +437,19 @@ export class BackgroundJobRepository {
     });
   }
 
+  public async promoteDuePendingJobsAsync(nowIso: string): Promise<BackgroundJob[]> {
+    if (this.pgStore) {
+      return await this.pgStore.promoteDuePendingJobs(nowIso);
+    }
+    return this.promoteDuePendingJobs(nowIso);
+  }
+
   /**
    * Reclaims expired RUNNING job leases across all processes without touching unexpired live leases.
    */
   public reclaimExpiredJobLeases(nowIso: string = new Date().toISOString()): BackgroundJob[] {
-    return this.db.transaction(() => {
+    const db = this.requireSqlite('reclaimExpiredJobLeases', 'reclaimExpiredJobLeasesWithAdapter()');
+    return db.transaction(() => {
       this.leaseRepo.reclaimExpiredLeases(nowIso, 'BACKGROUND_JOB');
       return this.recoverExpiredRunningJobsSync(nowIso);
     });
@@ -336,6 +458,9 @@ export class BackgroundJobRepository {
   public async reclaimExpiredJobLeasesWithAdapter(
     nowIso: string = new Date().toISOString()
   ): Promise<BackgroundJob[]> {
+    if (this.pgStore) {
+      return await this.pgStore.reclaimExpiredJobLeases(nowIso);
+    }
     if (this.leaseAdapter.isLocalSqlite) {
       return this.reclaimExpiredJobLeases(nowIso);
     }
@@ -425,9 +550,10 @@ export class BackgroundJobRepository {
     nowIso: string,
     options: TryClaimJobOptions = {}
   ): ClaimedBackgroundJob | null {
+    const db = this.requireSqlite('tryClaimNextJob', 'tryClaimNextJobWithAdapter()');
     const leaseDurationMs = Math.max(50, options.leaseDurationMs ?? 30_000);
 
-    return this.db.transaction(() => {
+    return db.transaction(() => {
       // 1. Reclaim any expired leases first so crashed workers never hold permanent locks
       this.reclaimExpiredJobLeases(nowIso);
 
@@ -548,7 +674,8 @@ export class BackgroundJobRepository {
     leaseDurationMs: number,
     nowIso: string = new Date().toISOString()
   ): { readonly renewed: boolean; readonly reason?: string; readonly expiresAt?: string } {
-    return this.db.transaction(() => {
+    const db = this.requireSqlite('renewJobLease', 'renewJobLeaseWithAdapter()');
+    return db.transaction(() => {
       const res = this.leaseRepo.renewLease({
         resourceType: 'BACKGROUND_JOB',
         resourceId: jobId,
@@ -622,6 +749,9 @@ export class BackgroundJobRepository {
     nowIso: string,
     options: TryClaimJobOptions = {}
   ): Promise<ClaimedBackgroundJob | null> {
+    if (this.pgStore) {
+      return await this.pgStore.tryClaimNextJob(workerId, nowIso, options);
+    }
     if (this.leaseAdapter.isLocalSqlite) {
       return this.tryClaimNextJob(workerId, nowIso, options);
     }
@@ -761,6 +891,9 @@ export class BackgroundJobRepository {
     leaseDurationMs: number,
     nowIso: string = new Date().toISOString()
   ): Promise<{ readonly renewed: boolean; readonly reason?: string; readonly expiresAt?: string }> {
+    if (this.pgStore) {
+      return await this.pgStore.renewJobLease(jobId, lease, leaseDurationMs, nowIso);
+    }
     if (this.leaseAdapter.isLocalSqlite) {
       return this.renewJobLease(jobId, lease, leaseDurationMs, nowIso);
     }
@@ -847,6 +980,9 @@ export class BackgroundJobRepository {
     nowIso: string,
     lease?: JobLeaseCredentials
   ): Promise<BackgroundJob> {
+    if (this.pgStore) {
+      return await this.pgStore.completeJobSuccess(jobId, executionId, resultJson, nowIso, lease);
+    }
     if (this.leaseAdapter.isLocalSqlite) {
       return this.completeJobSuccess(jobId, executionId, resultJson, nowIso, lease);
     }
@@ -909,6 +1045,9 @@ export class BackgroundJobRepository {
       readonly lease?: JobLeaseCredentials;
     }
   ): Promise<BackgroundJob> {
+    if (this.pgStore) {
+      return await this.pgStore.scheduleJobRetry(jobId, executionId, params);
+    }
     if (this.leaseAdapter.isLocalSqlite) {
       return this.scheduleJobRetry(jobId, executionId, params);
     }
@@ -977,6 +1116,9 @@ export class BackgroundJobRepository {
       readonly lease?: JobLeaseCredentials;
     }
   ): Promise<BackgroundJob> {
+    if (this.pgStore) {
+      return await this.pgStore.failJobPermanently(jobId, executionId, params);
+    }
     if (this.leaseAdapter.isLocalSqlite) {
       return this.failJobPermanently(jobId, executionId, params);
     }
@@ -1052,6 +1194,9 @@ export class BackgroundJobRepository {
     nowIso: string = new Date().toISOString(),
     lease?: JobLeaseCredentials
   ): Promise<BackgroundJob> {
+    if (this.pgStore) {
+      return await this.pgStore.pauseJob(jobId, reason, executionId, executionStatus, nowIso, lease);
+    }
     if (this.leaseAdapter.isLocalSqlite) {
       return this.pauseJob(jobId, reason, executionId, executionStatus, nowIso, lease);
     }
@@ -1104,13 +1249,27 @@ export class BackgroundJobRepository {
   }
 
   public updateJobTaskLink(jobId: string, taskId: string, executionId?: string, updatedAt?: string): void {
+    const db = this.requireSqlite('updateJobTaskLink');
     const now = updatedAt ?? new Date().toISOString();
-    this.db.transaction(() => {
-      this.db.prepare('UPDATE background_jobs SET task_id = ?, updated_at = ? WHERE id = ?').run(taskId, now, jobId);
+    db.transaction(() => {
+      db.prepare('UPDATE background_jobs SET task_id = ?, updated_at = ? WHERE id = ?').run(taskId, now, jobId);
       if (executionId) {
-        this.db.prepare('UPDATE background_job_executions SET task_id = ? WHERE id = ?').run(taskId, executionId);
+        db.prepare('UPDATE background_job_executions SET task_id = ? WHERE id = ?').run(taskId, executionId);
       }
     });
+  }
+
+  public async updateJobTaskLinkAsync(
+    jobId: string,
+    taskId: string,
+    executionId?: string,
+    updatedAt?: string
+  ): Promise<void> {
+    if (this.pgStore) {
+      await this.pgStore.updateJobTaskLink(jobId, taskId, executionId, updatedAt);
+      return;
+    }
+    this.updateJobTaskLink(jobId, taskId, executionId, updatedAt);
   }
 
   public completeJobSuccess(
@@ -1120,7 +1279,8 @@ export class BackgroundJobRepository {
     nowIso: string,
     lease?: JobLeaseCredentials
   ): BackgroundJob {
-    return this.db.transaction(() => {
+    const db = this.requireSqlite('completeJobSuccess', 'completeJobSuccessWithAdapter()');
+    return db.transaction(() => {
       const job = this.getJobById(jobId);
       if (!job) {
         throw new BackgroundJobNotFoundError(jobId);
@@ -1174,7 +1334,8 @@ export class BackgroundJobRepository {
       readonly lease?: JobLeaseCredentials;
     }
   ): BackgroundJob {
-    return this.db.transaction(() => {
+    const db = this.requireSqlite('scheduleJobRetry', 'scheduleJobRetryWithAdapter()');
+    return db.transaction(() => {
       const job = this.getJobById(jobId);
       if (!job) {
         throw new BackgroundJobNotFoundError(jobId);
@@ -1234,7 +1395,8 @@ export class BackgroundJobRepository {
       readonly lease?: JobLeaseCredentials;
     }
   ): BackgroundJob {
-    return this.db.transaction(() => {
+    const db = this.requireSqlite('failJobPermanently', 'failJobPermanentlyWithAdapter()');
+    return db.transaction(() => {
       const job = this.getJobById(jobId);
       if (!job) {
         throw new BackgroundJobNotFoundError(jobId);
@@ -1300,7 +1462,8 @@ export class BackgroundJobRepository {
     nowIso: string = new Date().toISOString(),
     lease?: JobLeaseCredentials
   ): BackgroundJob {
-    return this.db.transaction(() => {
+    const db = this.requireSqlite('pauseJob', 'pauseJobWithAdapter()');
+    return db.transaction(() => {
       const job = this.getJobById(jobId);
       if (!job) {
         throw new BackgroundJobNotFoundError(jobId);
@@ -1340,7 +1503,8 @@ export class BackgroundJobRepository {
   }
 
   public resumeJob(jobId: string, targetStatus: 'SCHEDULED' | 'PENDING' = 'SCHEDULED', nextAttemptAt?: string, nowIso: string = new Date().toISOString()): BackgroundJob {
-    return this.db.transaction(() => {
+    const db = this.requireSqlite('resumeJob');
+    return db.transaction(() => {
       const job = this.getJobById(jobId);
       if (!job) {
         throw new BackgroundJobNotFoundError(jobId);
@@ -1368,13 +1532,26 @@ export class BackgroundJobRepository {
     });
   }
 
+  public async resumeJobAsync(
+    jobId: string,
+    targetStatus: 'SCHEDULED' | 'PENDING' = 'SCHEDULED',
+    nextAttemptAt?: string,
+    nowIso: string = new Date().toISOString()
+  ): Promise<BackgroundJob> {
+    if (this.pgStore) {
+      return await this.pgStore.resumeJob(jobId, targetStatus, nextAttemptAt, nowIso);
+    }
+    return this.resumeJob(jobId, targetStatus, nextAttemptAt, nowIso);
+  }
+
   public recordApprovalDecision(
     jobId: string,
     decision: 'APPROVED' | 'REJECTED',
     decidedBy: string,
     nowIso: string = new Date().toISOString()
   ): BackgroundJob {
-    return this.db.transaction(() => {
+    const db = this.requireSqlite('recordApprovalDecision');
+    return db.transaction(() => {
       const job = this.getJobById(jobId);
       if (!job) {
         throw new BackgroundJobNotFoundError(jobId);
@@ -1426,8 +1603,21 @@ export class BackgroundJobRepository {
     });
   }
 
+  public async recordApprovalDecisionAsync(
+    jobId: string,
+    decision: 'APPROVED' | 'REJECTED',
+    decidedBy: string,
+    nowIso: string = new Date().toISOString()
+  ): Promise<BackgroundJob> {
+    if (this.pgStore) {
+      return await this.pgStore.recordApprovalDecision(jobId, decision, decidedBy, nowIso);
+    }
+    return this.recordApprovalDecision(jobId, decision, decidedBy, nowIso);
+  }
+
   public cancelJob(jobId: string, reason: string = 'Cancelled by caller', nowIso: string = new Date().toISOString()): BackgroundJob {
-    return this.db.transaction(() => {
+    const db = this.requireSqlite('cancelJob');
+    return db.transaction(() => {
       const job = this.getJobById(jobId);
       if (!job) {
         throw new BackgroundJobNotFoundError(jobId);
@@ -1474,8 +1664,33 @@ export class BackgroundJobRepository {
     });
   }
 
+  public async cancelJobAsync(
+    jobId: string,
+    reason: string = 'Cancelled by caller',
+    nowIso: string = new Date().toISOString()
+  ): Promise<BackgroundJob> {
+    if (this.pgStore) {
+      return await this.pgStore.cancelJob(jobId, reason, nowIso);
+    }
+    if (!this.leaseAdapter.isLocalSqlite) {
+      const existing = this.getJobById(jobId);
+      if (existing?.leaseToken) {
+        await this.leaseAdapter.releaseLease({
+          resourceType: 'BACKGROUND_JOB',
+          resourceId: jobId,
+          workerId: existing.workerId ?? '',
+          leaseToken: existing.leaseToken,
+          fencingToken: existing.fencingToken ?? 0,
+          nowIso
+        });
+      }
+    }
+    return this.cancelJob(jobId, reason, nowIso);
+  }
+
   public listRunningJobs(): BackgroundJob[] {
-    const rows = this.db.prepare(`
+    const db = this.requireSqlite('listRunningJobs');
+    const rows = db.prepare(`
       SELECT * FROM background_jobs
       WHERE status = 'RUNNING'
       ORDER BY started_at ASC, created_at ASC
@@ -1483,8 +1698,16 @@ export class BackgroundJobRepository {
     return rows.map((r) => this.mapJobRow(r));
   }
 
+  public async listRunningJobsAsync(): Promise<BackgroundJob[]> {
+    if (this.pgStore) {
+      return await this.pgStore.listRunningJobs();
+    }
+    return this.listRunningJobs();
+  }
+
   public getLatestRunningExecution(jobId: string): BackgroundJobExecution | null {
-    const row = this.db.prepare(`
+    const db = this.requireSqlite('getLatestRunningExecution');
+    const row = db.prepare(`
       SELECT * FROM background_job_executions
       WHERE job_id = ? AND status = 'RUNNING'
       ORDER BY attempt_number DESC
@@ -1493,19 +1716,46 @@ export class BackgroundJobRepository {
     return row ? this.mapExecutionRow(row) : null;
   }
 
+  public async getLatestRunningExecutionAsync(jobId: string): Promise<BackgroundJobExecution | null> {
+    if (this.pgStore) {
+      return await this.pgStore.getLatestRunningExecution(jobId);
+    }
+    return this.getLatestRunningExecution(jobId);
+  }
+
   public getExecutionById(id: string): BackgroundJobExecution | null {
-    const row = this.db.prepare('SELECT * FROM background_job_executions WHERE id = ?').get(id) as unknown as BackgroundJobExecutionDbRow | undefined;
+    const db = this.requireSqlite('getExecutionById');
+    const row = db.prepare('SELECT * FROM background_job_executions WHERE id = ?').get(id) as unknown as BackgroundJobExecutionDbRow | undefined;
     return row ? this.mapExecutionRow(row) : null;
   }
 
+  public async getExecutionByIdAsync(id: string): Promise<BackgroundJobExecution | null> {
+    if (this.pgStore) {
+      return await this.pgStore.getExecutionById(id);
+    }
+    return this.getExecutionById(id);
+  }
+
   public listExecutionsByJobId(jobId: string, limit: number = 50, offset: number = 0): BackgroundJobExecution[] {
-    const rows = this.db.prepare(`
+    const db = this.requireSqlite('listExecutionsByJobId');
+    const rows = db.prepare(`
       SELECT * FROM background_job_executions
       WHERE job_id = ?
       ORDER BY attempt_number ASC
       LIMIT ? OFFSET ?
     `).all(jobId, limit, offset) as unknown as BackgroundJobExecutionDbRow[];
     return rows.map((r) => this.mapExecutionRow(r));
+  }
+
+  public async listExecutionsByJobIdAsync(
+    jobId: string,
+    limit: number = 50,
+    offset: number = 0
+  ): Promise<BackgroundJobExecution[]> {
+    if (this.pgStore) {
+      return await this.pgStore.listExecutionsByJobId(jobId, limit, offset);
+    }
+    return this.listExecutionsByJobId(jobId, limit, offset);
   }
 
   // --- Maintenance Reports ---
@@ -1524,10 +1774,11 @@ export class BackgroundJobRepository {
     readonly recommendations: readonly string[];
     readonly createdAt?: string;
   }): MemoryMaintenanceReport {
+    const db = this.requireSqlite('saveMaintenanceReport');
     const id = params.id ?? randomUUID();
     const createdAt = params.createdAt ?? new Date().toISOString();
 
-    this.db.prepare(`
+    db.prepare(`
       INSERT INTO memory_maintenance_reports (
         id, job_id, schedule_id, scope_type, scope_id, requested_by,
         operations_json, status, summary_json, findings_json, recommendations_json, created_at
@@ -1550,12 +1801,41 @@ export class BackgroundJobRepository {
     return this.getMaintenanceReportById(id)!;
   }
 
+  public async saveMaintenanceReportAsync(params: {
+    readonly id?: string;
+    readonly jobId?: string | null;
+    readonly scheduleId?: string | null;
+    readonly scopeType: MemoryScopeType;
+    readonly scopeId: string;
+    readonly requestedBy: string;
+    readonly operations: readonly MemoryMaintenanceOperation[];
+    readonly status: 'COMPLETED' | 'PARTIAL' | 'AWAITING_APPROVAL' | 'FAILED';
+    readonly summary: MemoryMaintenanceReportSummary;
+    readonly findings: readonly MemoryMaintenanceFinding[];
+    readonly recommendations: readonly string[];
+    readonly createdAt?: string;
+  }): Promise<MemoryMaintenanceReport> {
+    if (this.pgStore) {
+      return await this.pgStore.saveMaintenanceReport(params);
+    }
+    return this.saveMaintenanceReport(params);
+  }
+
   public getMaintenanceReportById(id: string): MemoryMaintenanceReport | null {
-    const row = this.db.prepare('SELECT * FROM memory_maintenance_reports WHERE id = ?').get(id) as unknown as MemoryMaintenanceReportDbRow | undefined;
+    const db = this.requireSqlite('getMaintenanceReportById');
+    const row = db.prepare('SELECT * FROM memory_maintenance_reports WHERE id = ?').get(id) as unknown as MemoryMaintenanceReportDbRow | undefined;
     return row ? this.mapReportRow(row) : null;
   }
 
+  public async getMaintenanceReportByIdAsync(id: string): Promise<MemoryMaintenanceReport | null> {
+    if (this.pgStore) {
+      return await this.pgStore.getMaintenanceReportById(id);
+    }
+    return this.getMaintenanceReportById(id);
+  }
+
   public listMaintenanceReports(filter: ListMaintenanceReportsFilter = {}): MemoryMaintenanceReport[] {
+    const db = this.requireSqlite('listMaintenanceReports');
     const limit = filter.limit ?? 50;
     const offset = filter.offset ?? 0;
     const clauses: string[] = [];
@@ -1579,10 +1859,19 @@ export class BackgroundJobRepository {
     }
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const rows = this.db.prepare(
+    const rows = db.prepare(
       `SELECT * FROM memory_maintenance_reports ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`
     ).all(...args, limit, offset) as unknown as MemoryMaintenanceReportDbRow[];
     return rows.map((r) => this.mapReportRow(r));
+  }
+
+  public async listMaintenanceReportsAsync(
+    filter: ListMaintenanceReportsFilter = {}
+  ): Promise<MemoryMaintenanceReport[]> {
+    if (this.pgStore) {
+      return await this.pgStore.listMaintenanceReports(filter);
+    }
+    return this.listMaintenanceReports(filter);
   }
 
   private mapJobRow(row: BackgroundJobDbRow): BackgroundJob {
