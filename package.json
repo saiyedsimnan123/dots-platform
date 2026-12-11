@@ -8,11 +8,14 @@
   },
   "scripts": {
     "dots": "node src/cli/main.ts",
-    "test": "node --test \"tests/**/*.test.ts\"",
+    "test": "node --test \"tests/unit/**/*.test.ts\" \"tests/integration/**/*.test.ts\" \"tests/e2e/**/*.test.ts\"",
+    "test:postgres": "node --test \"tests/postgres/**/*.test.ts\"",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
     "@types/node": "^26.6.5",
+    "@types/pg": "^8.23.1",
+    "pg": "^8.23.1",
     "typescript": "^7.0.2"
   },
   "optionalDependencies": {

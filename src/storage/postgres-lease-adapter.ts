@@ -109,6 +109,7 @@ export function createNodePgExecutor(pool: PostgresPoolLike): PostgresQueryExecu
       pool.query<R>(sql, params),
     withTransaction: async <T>(fn: (tx: PostgresQueryClient) => Promise<T>): Promise<T> => {
       const client = await pool.connect();
+      let dirty = false;
       try {
         await client.query('BEGIN');
         const result = await fn(client);
@@ -118,17 +119,29 @@ export function createNodePgExecutor(pool: PostgresPoolLike): PostgresQueryExecu
         try {
           await client.query('ROLLBACK');
         } catch {
-          // ignore rollback error after primary failure
+          // If ROLLBACK fails, destroy client so broken transaction socket is not reused by pg.Pool
+          dirty = true;
         }
         throw err;
       } finally {
-        client.release();
+        client.release(dirty ? true : undefined);
       }
     },
     close: async () => {
       await pool.end?.();
     }
   };
+}
+
+function normalizeUtcIso(raw: string | undefined, fieldName: string): string {
+  if (raw === undefined) {
+    return new Date().toISOString();
+  }
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new ValidationError(`${fieldName} must be a valid timestamp.`);
+  }
+  return parsed.toISOString();
 }
 
 function toIsoUtc(val: string | Date): string {
@@ -163,7 +176,13 @@ export class PostgresLeaseAdapter implements DistributedLeaseAdapter {
   }
 
   public async initialize(): Promise<void> {
-    await this.executor.query(POSTGRES_LEASE_MIGRATION_SQL);
+    await this.executor.withTransaction(async (tx) => {
+      await tx.query(
+        `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`,
+        ['dots_pg_migration', '001_worker_leases']
+      );
+      await tx.query(POSTGRES_LEASE_MIGRATION_SQL);
+    });
   }
 
   public async close(): Promise<void> {
@@ -180,12 +199,32 @@ export class PostgresLeaseAdapter implements DistributedLeaseAdapter {
     if (!Number.isInteger(input.leaseDurationMs) || input.leaseDurationMs < 50) {
       throw new ValidationError('leaseDurationMs must be an integer >= 50.');
     }
+    if (
+      input.maxConcurrentForType !== undefined &&
+      (!Number.isInteger(input.maxConcurrentForType) || input.maxConcurrentForType < 0)
+    ) {
+      throw new ValidationError('maxConcurrentForType must be a non-negative integer.');
+    }
 
-    const nowIso = input.nowIso ?? new Date().toISOString();
-    const expiresAt = new Date(new Date(nowIso).getTime() + input.leaseDurationMs).toISOString();
+    const nowIso = normalizeUtcIso(input.nowIso, 'nowIso');
+    const nowMs = new Date(nowIso).getTime();
+    const expiresAt = new Date(nowMs + input.leaseDurationMs).toISOString();
 
     try {
       return await this.executor.withTransaction(async (tx) => {
+        // Strict lock hierarchy prevents deadlocks:
+        // 1) type-level cap lock (if bounded), then 2) 64-bit resource advisory lock, then 3) row locks.
+        if (input.maxConcurrentForType !== undefined) {
+          await tx.query(
+            `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`,
+            ['dots_lease_cap', input.resourceType]
+          );
+        }
+        await tx.query(
+          `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`,
+          [`dots_lease_res:${input.resourceType}`, input.resourceId]
+        );
+
         const existingRes = await tx.query<PgLeaseRow>(
           `SELECT * FROM worker_leases
            WHERE resource_type = $1 AND resource_id = $2 AND status = 'ACTIVE'
@@ -197,8 +236,8 @@ export class PostgresLeaseAdapter implements DistributedLeaseAdapter {
 
         let reclaimedExpired = false;
         if (existingActive) {
-          const existingExpiresAt = toIsoUtc(existingActive.expires_at);
-          if (existingExpiresAt > nowIso) {
+          const existingExpiresMs = new Date(toIsoUtc(existingActive.expires_at)).getTime();
+          if (existingExpiresMs > nowMs) {
             return {
               acquired: false,
               reason: 'ALREADY_LEASED',
@@ -213,10 +252,6 @@ export class PostgresLeaseAdapter implements DistributedLeaseAdapter {
         }
 
         if (input.maxConcurrentForType !== undefined) {
-          await tx.query(
-            `SELECT pg_advisory_xact_lock(hashtext($1))`,
-            [`worker_lease_cap:${input.resourceType}`]
-          );
           const cntRes = await tx.query<{ cnt: string | number }>(
             `SELECT COUNT(*)::int AS cnt FROM worker_leases
              WHERE status = 'ACTIVE' AND expires_at > $1::timestamptz AND resource_type = $2`,
@@ -285,7 +320,8 @@ export class PostgresLeaseAdapter implements DistributedLeaseAdapter {
   }
 
   public async renewLease(input: RenewLeaseInput): Promise<RenewLeaseResult> {
-    const nowIso = input.nowIso ?? new Date().toISOString();
+    const nowIso = normalizeUtcIso(input.nowIso, 'nowIso');
+    const nowMs = new Date(nowIso).getTime();
     return this.executor.withTransaction(async (tx) => {
       const res = await tx.query<PgLeaseRow>(
         `SELECT * FROM worker_leases
@@ -301,7 +337,7 @@ export class PostgresLeaseAdapter implements DistributedLeaseAdapter {
       if (row.status === 'RELEASED') {
         return { renewed: false, reason: 'RELEASED' };
       }
-      if (row.status === 'EXPIRED' || toIsoUtc(row.expires_at) <= nowIso) {
+      if (row.status === 'EXPIRED' || new Date(toIsoUtc(row.expires_at)).getTime() <= nowMs) {
         if (row.status === 'ACTIVE') {
           await tx.query(`UPDATE worker_leases SET status = 'EXPIRED' WHERE id = $1`, [row.id]);
         }
@@ -312,7 +348,7 @@ export class PostgresLeaseAdapter implements DistributedLeaseAdapter {
       }
 
       const durationMs = input.leaseDurationMs ?? Number(row.lease_duration_ms);
-      const newExpiresAt = new Date(new Date(nowIso).getTime() + durationMs).toISOString();
+      const newExpiresAt = new Date(nowMs + durationMs).toISOString();
       const updated = await tx.query<PgLeaseRow>(
         `UPDATE worker_leases
          SET renewed_at = $1::timestamptz, expires_at = $2::timestamptz
@@ -328,7 +364,8 @@ export class PostgresLeaseAdapter implements DistributedLeaseAdapter {
   }
 
   public async assertValidLease(input: LeaseAssertionInput): Promise<WorkerLease> {
-    const nowIso = input.nowIso ?? new Date().toISOString();
+    const nowIso = normalizeUtcIso(input.nowIso, 'nowIso');
+    const nowMs = new Date(nowIso).getTime();
     return this.executor.withTransaction(async (tx) => {
       const res = await tx.query<PgLeaseRow>(
         `SELECT * FROM worker_leases
@@ -352,7 +389,7 @@ export class PostgresLeaseAdapter implements DistributedLeaseAdapter {
         );
       }
       const expiresAtIso = toIsoUtc(row.expires_at);
-      if (expiresAtIso <= nowIso) {
+      if (new Date(expiresAtIso).getTime() <= nowMs) {
         await tx.query(
           `UPDATE worker_leases SET status = 'EXPIRED' WHERE id = $1 AND status = 'ACTIVE'`,
           [row.id]
