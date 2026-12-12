@@ -837,33 +837,33 @@ async function executeLocalCommand(
     const sub = requireArg(positionals[1], 'schedule subcommand');
     if (sub === 'create') {
       const input = parseScheduleCreateFlags(flags);
-      return { schedule: runtime.createSchedule(caller, input) };
+      return { schedule: await runtime.createScheduleAsync(caller, input) };
     }
     if (sub === 'list') {
       const status = getStringFlag(flags, 'status') as ScheduleStatus | undefined;
       const jobKind = getStringFlag(flags, 'job-kind') as BackgroundJobKind | undefined;
       const limit = getIntFlag(flags, 'limit');
       const offset = getIntFlag(flags, 'offset');
-      return { schedules: runtime.listSchedules(caller, { status, jobKind, limit, offset }) };
+      return { schedules: await runtime.listSchedulesAsync(caller, { status, jobKind, limit, offset }) };
     }
     if (sub === 'get') {
       const id = requireArg(positionals[2], 'scheduleId');
-      return { schedule: runtime.getSchedule(caller, id) };
+      return { schedule: await runtime.getScheduleAsync(caller, id) };
     }
     if (sub === 'occurrences') {
       const id = requireArg(positionals[2], 'scheduleId');
       const limit = getIntFlag(flags, 'limit') ?? 50;
       const offset = getIntFlag(flags, 'offset') ?? 0;
-      return { occurrences: runtime.listScheduleOccurrences(caller, id, limit, offset) };
+      return { occurrences: await runtime.listScheduleOccurrencesAsync(caller, id, limit, offset) };
     }
     if (sub === 'pause' || sub === 'deactivate') {
       const id = requireArg(positionals[2], 'scheduleId');
       const reason = getStringFlag(flags, 'reason');
-      return { schedule: runtime.pauseSchedule(caller, id, reason) };
+      return { schedule: await runtime.pauseScheduleAsync(caller, id, reason) };
     }
     if (sub === 'resume' || sub === 'activate') {
       const id = requireArg(positionals[2], 'scheduleId');
-      return { schedule: runtime.resumeSchedule(caller, id) };
+      return { schedule: await runtime.resumeScheduleAsync(caller, id) };
     }
     if (sub === 'cancel') {
       const id = requireArg(positionals[2], 'scheduleId');
@@ -872,7 +872,7 @@ async function executeLocalCommand(
     if (sub === 'update') {
       const id = requireArg(positionals[2], 'scheduleId');
       const updates = parseScheduleUpdateFlags(flags);
-      return { schedule: runtime.updateSchedule(caller, id, updates) };
+      return { schedule: await runtime.updateScheduleAsync(caller, id, updates) };
     }
     throw new ValidationError(`Unknown schedule subcommand '${sub}'.`);
   }
@@ -953,7 +953,7 @@ async function executeLocalCommand(
       const limit = getIntFlag(flags, 'limit');
       const offset = getIntFlag(flags, 'offset');
       return {
-        leases: runtime.listWorkerLeases(caller, { status, resourceType, resourceId, workerId, limit, offset })
+        leases: await runtime.listWorkerLeasesAsync(caller, { status, resourceType, resourceId, workerId, limit, offset })
       };
     }
     throw new ValidationError(`Unknown background subcommand '${sub}'.`);
@@ -969,7 +969,7 @@ async function executeLocalCommand(
       const limit = getIntFlag(flags, 'limit');
       const offset = getIntFlag(flags, 'offset');
       return {
-        remediations: runtime.listRemediations(caller, {
+        remediations: await runtime.listRemediationsAsync(caller, {
           status,
           findingType,
           actionType,
@@ -981,11 +981,11 @@ async function executeLocalCommand(
     }
     if (sub === 'get') {
       const id = requireArg(positionals[2], 'proposalId');
-      return runtime.getRemediationProposal(caller, id);
+      return await runtime.getRemediationProposalAsync(caller, id);
     }
     if (sub === 'history') {
       const id = requireArg(positionals[2], 'proposalId');
-      return { history: runtime.listRemediationHistory(caller, id) };
+      return { history: await runtime.listRemediationHistoryAsync(caller, id) };
     }
     if (sub === 'scan') {
       const staleAfterDays = getIntFlag(flags, 'stale-days');
@@ -1006,16 +1006,16 @@ async function executeLocalCommand(
       const trigger = triggerRaw === 'MANUAL' || triggerRaw === 'SCHEDULED' ? triggerRaw : undefined;
       const limit = getIntFlag(flags, 'limit');
       const offset = getIntFlag(flags, 'offset');
-      return { scans: runtime.listProactiveScanRuns(caller, { scheduleId, status, trigger, limit, offset }) };
+      return { scans: await runtime.listProactiveScanRunsAsync(caller, { scheduleId, status, trigger, limit, offset }) };
     }
     if (sub === 'scan-get') {
       const id = requireArg(positionals[2], 'scanId');
-      return { scan: runtime.getProactiveScanRun(caller, id) };
+      return { scan: await runtime.getProactiveScanRunAsync(caller, id) };
     }
     if (sub === 'pending') {
       const limit = getIntFlag(flags, 'limit');
       const offset = getIntFlag(flags, 'offset');
-      return { remediations: runtime.listPendingRemediations(caller, limit, offset) };
+      return { remediations: await runtime.listPendingRemediationsAsync(caller, limit, offset) };
     }
     if (sub === 'approve') {
       const id = requireArg(positionals[2], 'proposalId');
@@ -1050,12 +1050,12 @@ async function executeLocalCommand(
     if (sub === 'policy') {
       const action = requireArg(positionals[2], 'policy subcommand (get|set|history)');
       if (action === 'get') {
-        return { policy: runtime.getRemediationPolicy(caller) };
+        return { policy: await runtime.getRemediationPolicyAsync(caller) };
       }
       if (action === 'history') {
         const limit = getIntFlag(flags, 'limit');
         const offset = getIntFlag(flags, 'offset');
-        return { events: runtime.listRemediationPolicyHistory(caller, limit, offset) };
+        return { events: await runtime.listRemediationPolicyHistoryAsync(caller, limit, offset) };
       }
       if (action === 'set') {
         const rolesRaw = getStringFlag(flags, 'approver-roles');
@@ -1069,7 +1069,7 @@ async function executeLocalCommand(
         const maxBatch = getIntFlag(flags, 'max-batch');
         const reason = getStringFlag(flags, 'reason');
         const principalId = caller.principalId ?? caller.actor;
-        return runtime.updateRemediationPolicy(caller, principalId, {
+        return await runtime.updateRemediationPolicyAsync(caller, principalId, {
           ...(expirationMs !== undefined ? { approvalExpirationMs: expirationMs } : {}),
           ...(authorizedApproverRoles ? { authorizedApproverRoles } : {}),
           ...(maxPending !== undefined ? { maxPendingProposals: maxPending } : {}),
@@ -1084,16 +1084,16 @@ async function executeLocalCommand(
       throw new ValidationError(`Unknown remediation policy subcommand '${action}'.`);
     }
     if (sub === 'maintenance-run') {
-      return { run: runtime.runRemediationMaintenance(caller) };
+      return { run: await runtime.runRemediationMaintenanceAsync(caller) };
     }
     if (sub === 'maintenance-list') {
       const scheduleId = getStringFlag(flags, 'schedule-id');
       const limit = getIntFlag(flags, 'limit');
       const offset = getIntFlag(flags, 'offset');
-      return { runs: runtime.listRemediationMaintenanceRuns(caller, { scheduleId, limit, offset }) };
+      return { runs: await runtime.listRemediationMaintenanceRunsAsync(caller, { scheduleId, limit, offset }) };
     }
     if (sub === 'metrics') {
-      return { metrics: runtime.getRemediationMetrics(caller) };
+      return { metrics: await runtime.getRemediationMetricsAsync(caller) };
     }
     throw new ValidationError(`Unknown remediation subcommand '${sub}'.`);
   }
@@ -1103,7 +1103,7 @@ async function executeLocalCommand(
     if (sub === 'create') {
       const title = getStringFlag(flags, 'title');
       const agentId = getStringFlag(flags, 'agent');
-      const conversation = runtime.createConversation(caller, {
+      const conversation = await runtime.createConversationAsync(caller, {
         title,
         agentId
       });
@@ -1114,7 +1114,7 @@ async function executeLocalCommand(
       const agentId = getStringFlag(flags, 'agent');
       const limit = getIntFlag(flags, 'limit');
       const offset = getIntFlag(flags, 'offset');
-      const result = runtime.listConversations(caller, { status, agentId, limit, offset });
+      const result = await runtime.listConversationsAsync(caller, { status, agentId, limit, offset });
       return {
         conversations: result.conversations.map(toPublicConversationView),
         total: result.total
@@ -1124,8 +1124,8 @@ async function executeLocalCommand(
       const id = requireArg(positionals[2], 'conversationId');
       const limit = getIntFlag(flags, 'limit');
       const offset = getIntFlag(flags, 'offset');
-      const conversation = runtime.getConversation(caller, id);
-      const messagesResult = runtime.getConversationMessages(caller, id, { limit, offset });
+      const conversation = await runtime.getConversationAsync(caller, id);
+      const messagesResult = await runtime.getConversationMessagesAsync(caller, id, { limit, offset });
       return {
         conversation: toPublicConversationView(conversation),
         messages: messagesResult.messages.map(toPublicMessageView),
@@ -1151,7 +1151,7 @@ async function executeLocalCommand(
       const id = requireArg(positionals[2], 'conversationId');
       const title = getStringFlag(flags, 'title');
       const agentId = getStringFlag(flags, 'agent');
-      const conversation = runtime.updateConversation(caller, id, {
+      const conversation = await runtime.updateConversationAsync(caller, id, {
         title,
         ...(flags.has('agent') ? { agentId: agentId ?? null } : {})
       });
@@ -1159,17 +1159,17 @@ async function executeLocalCommand(
     }
     if (sub === 'archive') {
       const id = requireArg(positionals[2], 'conversationId');
-      const conversation = runtime.archiveConversation(caller, id);
+      const conversation = await runtime.archiveConversationAsync(caller, id);
       return { conversation: toPublicConversationView(conversation) };
     }
     if (sub === 'delete') {
       const id = requireArg(positionals[2], 'conversationId');
       const hard = flags.get('hard') === true;
       if (hard) {
-        const deleted = runtime.deleteConversation(caller, id);
+        const deleted = await runtime.deleteConversationAsync(caller, id);
         return { deleted };
       }
-      const conversation = runtime.archiveConversation(caller, id);
+      const conversation = await runtime.archiveConversationAsync(caller, id);
       return { conversation: toPublicConversationView(conversation) };
     }
     if (sub === 'messages') {
@@ -1177,7 +1177,7 @@ async function executeLocalCommand(
       const limit = getIntFlag(flags, 'limit');
       const offset = getIntFlag(flags, 'offset');
       const order = (getStringFlag(flags, 'order')?.toUpperCase() as 'ASC' | 'DESC') || 'ASC';
-      const result = runtime.getConversationMessages(caller, id, { limit, offset, order });
+      const result = await runtime.getConversationMessagesAsync(caller, id, { limit, offset, order });
       return {
         messages: result.messages.map(toPublicMessageView),
         total: result.total

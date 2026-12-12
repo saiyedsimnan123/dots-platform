@@ -10,6 +10,8 @@
 
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { DatabaseManager } from './db.ts';
+import type { PostgresDatabaseManager, StorageBackendMode } from './postgres-database.ts';
+import { PostgresRemediationStore } from './postgres-remediation-store.ts';
 import type {
   ListProactiveScanRunsFilter,
   ListRemediationMaintenanceRunsFilter,
@@ -224,7 +226,7 @@ export function computeProposalDigest(input: {
   return sha256Hex(canonicalJsonStringify(input) ?? '{}');
 }
 
-function signGrantHmac(
+export function signGrantHmac(
   secret: Buffer,
   grant: {
     readonly approvalId: string;
@@ -244,6 +246,89 @@ function signGrantHmac(
   }
 ): string {
   return createHmac('sha256', secret).update(canonicalJsonStringify(grant) ?? '{}', 'utf8').digest('hex');
+}
+
+export function verifyApprovalBindingCore(input: {
+  readonly signingSecret: Buffer;
+  readonly proposal: RemediationProposal;
+  readonly approval: RemediationApprovalRecord;
+  readonly recomputedDigest: string;
+  readonly nowIso: string;
+}): void {
+  const { signingSecret, proposal, approval, recomputedDigest, nowIso } = input;
+  if (approval.decision !== 'APPROVED') {
+    throw new SecurityViolationError(
+      `Remediation approval '${approval.id}' has decision '${approval.decision}', not 'APPROVED'.`,
+      'APPROVAL_NOT_GRANTED',
+      { proposalId: proposal.id, approvalId: approval.id }
+    );
+  }
+  if (approval.consumedAt !== null) {
+    throw new SecurityViolationError(
+      `Remediation approval '${approval.id}' has already been consumed at ${approval.consumedAt}.`,
+      'APPROVAL_ALREADY_CONSUMED',
+      { proposalId: proposal.id, approvalId: approval.id, consumedAt: approval.consumedAt }
+    );
+  }
+  if (approval.expiredAt !== null) {
+    throw new RemediationConflictError(
+      `Remediation approval '${approval.id}' was marked expired at ${approval.expiredAt}.`,
+      proposal.id,
+      { approvalId: approval.id, expiredAt: approval.expiredAt }
+    );
+  }
+  if (approval.expiresAt <= nowIso || proposal.expiresAt <= nowIso) {
+    throw new RemediationConflictError(
+      `Remediation approval '${approval.id}' has expired.`,
+      proposal.id,
+      { approvalExpiresAt: approval.expiresAt, proposalExpiresAt: proposal.expiresAt }
+    );
+  }
+
+  if (
+    recomputedDigest !== proposal.proposalDigest ||
+    approval.boundProposalDigest !== proposal.proposalDigest ||
+    approval.boundActionType !== proposal.actionType ||
+    approval.boundTargetMemoryId !== proposal.targetMemoryId ||
+    approval.boundTargetVersion !== proposal.targetVersion ||
+    approval.boundTargetContentHash !== proposal.targetContentHash ||
+    approval.boundEvidenceSnapshotHash !== proposal.evidenceSnapshotHash ||
+    approval.scopeType !== proposal.scopeType ||
+    approval.scopeId !== proposal.scopeId
+  ) {
+    throw new SecurityViolationError(
+      `Remediation approval '${approval.id}' binding does not match current proposal or target state.`,
+      'APPROVAL_BINDING_MISMATCH',
+      { proposalId: proposal.id, approvalId: approval.id }
+    );
+  }
+
+  const expectedSig = signGrantHmac(signingSecret, {
+    approvalId: approval.id,
+    proposalId: approval.proposalId,
+    scopeType: approval.scopeType,
+    scopeId: approval.scopeId,
+    decision: approval.decision,
+    decidedBy: approval.decidedBy,
+    decidedAt: approval.decidedAt,
+    expiresAt: approval.expiresAt,
+    boundProposalDigest: approval.boundProposalDigest,
+    boundActionType: approval.boundActionType,
+    boundTargetMemoryId: approval.boundTargetMemoryId,
+    boundTargetVersion: approval.boundTargetVersion,
+    boundTargetContentHash: approval.boundTargetContentHash,
+    boundEvidenceSnapshotHash: approval.boundEvidenceSnapshotHash
+  });
+
+  const sigBuf = Buffer.from(approval.approvalSignature, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) {
+    throw new SecurityViolationError(
+      `Remediation approval '${approval.id}' failed cryptographic signature verification.`,
+      'APPROVAL_TAMPERED',
+      { proposalId: proposal.id, approvalId: approval.id }
+    );
+  }
 }
 
 export interface PersistRemediationProposalParams {
@@ -278,19 +363,75 @@ export interface PersistRemediationProposalParams {
 }
 
 export class RemediationRepository {
-  public readonly db: DatabaseManager;
+  public readonly backend: StorageBackendMode;
+  public readonly isPostgres: boolean;
+  public readonly pgDb: PostgresDatabaseManager | null;
+  private readonly sqliteDb: DatabaseManager | null;
+  private readonly pgStore: PostgresRemediationStore | null;
   readonly #signingSecret: Buffer;
 
-  constructor(db: DatabaseManager, signingSecret?: Buffer | string) {
-    this.db = db;
+  constructor(
+    db: DatabaseManager | null,
+    signingSecret?: Buffer | string,
+    postgresDb?: PostgresDatabaseManager
+  ) {
+    if (postgresDb && db) {
+      throw new ValidationError(
+        'RemediationRepository must be initialized with either SQLite DatabaseManager OR PostgresDatabaseManager, not both.'
+      );
+    }
+    if (!postgresDb && !db) {
+      throw new ValidationError(
+        'RemediationRepository requires either SQLite DatabaseManager or PostgresDatabaseManager.'
+      );
+    }
+
     this.#signingSecret = signingSecret
       ? (typeof signingSecret === 'string' ? Buffer.from(signingSecret, 'utf8') : signingSecret)
       : randomBytes(32);
+
+    if (postgresDb) {
+      this.backend = 'postgres';
+      this.isPostgres = true;
+      this.pgDb = postgresDb;
+      this.sqliteDb = null;
+      this.pgStore = new PostgresRemediationStore(postgresDb, this.#signingSecret);
+    } else {
+      this.backend = 'sqlite';
+      this.isPostgres = false;
+      this.pgDb = null;
+      this.sqliteDb = db;
+      this.pgStore = null;
+    }
+  }
+
+  public get db(): DatabaseManager {
+    if (!this.sqliteDb) {
+      throw new ValidationError("RemediationRepository.db is unavailable when backend='postgres'.");
+    }
+    return this.sqliteDb;
+  }
+
+  private requireSqlite(methodName: string): DatabaseManager {
+    if (!this.sqliteDb) {
+      throw new ValidationError(
+        `Synchronous RemediationRepository.${methodName}() is unavailable when backend='postgres'; use ${methodName}Async().`
+      );
+    }
+    return this.sqliteDb;
+  }
+
+  public async transactionAsync<T>(callback: () => Promise<T>): Promise<T> {
+    if (this.pgStore) {
+      return this.pgStore.transaction(callback);
+    }
+    return this.requireSqlite('transactionAsync').transactionAsync(callback);
   }
 
   public createProposal(
     params: PersistRemediationProposalParams
   ): { readonly proposal: RemediationProposal; readonly deduplicated: boolean } {
+    this.requireSqlite('createProposal');
     const nowIso = params.nowIso ?? new Date().toISOString();
 
     return this.db.transaction(() => {
@@ -709,80 +850,26 @@ export class RemediationRepository {
     approval: RemediationApprovalRecord,
     nowIso: string = new Date().toISOString()
   ): void {
-    if (approval.decision !== 'APPROVED') {
-      throw new SecurityViolationError(
-        `Remediation approval '${approval.id}' has decision '${approval.decision}', not 'APPROVED'.`,
-        'APPROVAL_NOT_GRANTED',
-        { proposalId: proposal.id, approvalId: approval.id }
-      );
-    }
-    if (approval.consumedAt !== null) {
-      throw new SecurityViolationError(
-        `Remediation approval '${approval.id}' has already been consumed at ${approval.consumedAt}.`,
-        'APPROVAL_ALREADY_CONSUMED',
-        { proposalId: proposal.id, approvalId: approval.id, consumedAt: approval.consumedAt }
-      );
-    }
-    if (approval.expiredAt !== null) {
-      throw new RemediationConflictError(
-        `Remediation approval '${approval.id}' was marked expired at ${approval.expiredAt}.`,
-        proposal.id,
-        { approvalId: approval.id, expiredAt: approval.expiredAt }
-      );
-    }
-    if (approval.expiresAt <= nowIso || proposal.expiresAt <= nowIso) {
-      throw new RemediationConflictError(
-        `Remediation approval '${approval.id}' has expired.`,
-        proposal.id,
-        { approvalExpiresAt: approval.expiresAt, proposalExpiresAt: proposal.expiresAt }
-      );
-    }
-
     const recomputedDigest = this.recomputeDigestForProposal(proposal);
-    if (
-      recomputedDigest !== proposal.proposalDigest ||
-      approval.boundProposalDigest !== proposal.proposalDigest ||
-      approval.boundActionType !== proposal.actionType ||
-      approval.boundTargetMemoryId !== proposal.targetMemoryId ||
-      approval.boundTargetVersion !== proposal.targetVersion ||
-      approval.boundTargetContentHash !== proposal.targetContentHash ||
-      approval.boundEvidenceSnapshotHash !== proposal.evidenceSnapshotHash ||
-      approval.scopeType !== proposal.scopeType ||
-      approval.scopeId !== proposal.scopeId
-    ) {
-      throw new SecurityViolationError(
-        `Remediation approval '${approval.id}' binding does not match current proposal or target state.`,
-        'APPROVAL_BINDING_MISMATCH',
-        { proposalId: proposal.id, approvalId: approval.id }
-      );
-    }
-
-    const expectedSig = signGrantHmac(this.#signingSecret, {
-      approvalId: approval.id,
-      proposalId: approval.proposalId,
-      scopeType: approval.scopeType,
-      scopeId: approval.scopeId,
-      decision: approval.decision,
-      decidedBy: approval.decidedBy,
-      decidedAt: approval.decidedAt,
-      expiresAt: approval.expiresAt,
-      boundProposalDigest: approval.boundProposalDigest,
-      boundActionType: approval.boundActionType,
-      boundTargetMemoryId: approval.boundTargetMemoryId,
-      boundTargetVersion: approval.boundTargetVersion,
-      boundTargetContentHash: approval.boundTargetContentHash,
-      boundEvidenceSnapshotHash: approval.boundEvidenceSnapshotHash
+    verifyApprovalBindingCore({
+      signingSecret: this.#signingSecret,
+      proposal,
+      approval,
+      recomputedDigest,
+      nowIso
     });
+  }
 
-    const sigBuf = Buffer.from(approval.approvalSignature, 'utf8');
-    const expBuf = Buffer.from(expectedSig, 'utf8');
-    if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) {
-      throw new SecurityViolationError(
-        `Remediation approval '${approval.id}' failed cryptographic signature verification.`,
-        'APPROVAL_TAMPERED',
-        { proposalId: proposal.id, approvalId: approval.id }
-      );
+  public async assertValidApprovalBindingAsync(
+    proposal: RemediationProposal,
+    approval: RemediationApprovalRecord,
+    nowIso: string = new Date().toISOString()
+  ): Promise<void> {
+    if (this.pgStore) {
+      this.pgStore.assertValidApprovalBinding(proposal, approval, nowIso);
+      return;
     }
+    this.assertValidApprovalBinding(proposal, approval, nowIso);
   }
 
   public completeExecution(params: {
@@ -1843,5 +1930,251 @@ export class RemediationRepository {
       details: JSON.parse(row.details_json) as Record<string, unknown>,
       createdAt: row.created_at
     };
+  }
+
+  public async createProposalAsync(
+    params: PersistRemediationProposalParams
+  ): Promise<{ readonly proposal: RemediationProposal; readonly deduplicated: boolean }> {
+    if (this.pgStore) {
+      return this.pgStore.createProposal(params);
+    }
+    return this.createProposal(params);
+  }
+
+  public async getProposalByIdAsync(id: string): Promise<RemediationProposal | null> {
+    if (this.pgStore) {
+      return this.pgStore.getProposalById(id);
+    }
+    return this.getProposalById(id);
+  }
+
+  public async listProposalsAsync(filter: ListRemediationsFilter = {}): Promise<RemediationProposal[]> {
+    if (this.pgStore) {
+      return this.pgStore.listProposals(filter);
+    }
+    return this.listProposals(filter);
+  }
+
+  public async getApprovalByProposalIdAsync(proposalId: string): Promise<RemediationApprovalRecord | null> {
+    if (this.pgStore) {
+      return this.pgStore.getApprovalByProposalId(proposalId);
+    }
+    return this.getApprovalByProposalId(proposalId);
+  }
+
+  public async listHistoryEventsAsync(proposalId: string): Promise<RemediationHistoryEvent[]> {
+    if (this.pgStore) {
+      return this.pgStore.listHistoryEvents(proposalId);
+    }
+    return this.listHistoryEvents(proposalId);
+  }
+
+  public async recordApprovalDecisionAsync(
+    params: Parameters<RemediationRepository['recordApprovalDecision']>[0]
+  ): Promise<{ readonly proposal: RemediationProposal; readonly approval: RemediationApprovalRecord }> {
+    if (this.pgStore) {
+      return this.pgStore.recordApprovalDecision(params);
+    }
+    return this.recordApprovalDecision(params);
+  }
+
+  public async linkBackgroundJobAsync(
+    proposalId: string,
+    backgroundJobId: string,
+    nowIso: string = new Date().toISOString()
+  ): Promise<void> {
+    if (this.pgStore) {
+      return this.pgStore.linkBackgroundJob(proposalId, backgroundJobId, nowIso);
+    }
+    this.linkBackgroundJob(proposalId, backgroundJobId, nowIso);
+  }
+
+  public async verifyAndBeginExecutionAsync(
+    proposalId: string,
+    actor: string,
+    nowIso: string = new Date().toISOString()
+  ): Promise<{ readonly proposal: RemediationProposal; readonly approval: RemediationApprovalRecord }> {
+    if (this.pgStore) {
+      return this.pgStore.verifyAndBeginExecution(proposalId, actor, nowIso);
+    }
+    return this.verifyAndBeginExecution(proposalId, actor, nowIso);
+  }
+
+  public async completeExecutionAsync(
+    params: Parameters<RemediationRepository['completeExecution']>[0]
+  ): Promise<RemediationProposal> {
+    if (this.pgStore) {
+      return this.pgStore.completeExecution(params);
+    }
+    return this.completeExecution(params);
+  }
+
+  public async scheduleRetryExecutionAsync(
+    params: Parameters<RemediationRepository['scheduleRetryExecution']>[0]
+  ): Promise<RemediationProposal> {
+    if (this.pgStore) {
+      return this.pgStore.scheduleRetryExecution(params);
+    }
+    return this.scheduleRetryExecution(params);
+  }
+
+  public async failExecutionAsync(
+    params: Parameters<RemediationRepository['failExecution']>[0]
+  ): Promise<RemediationProposal> {
+    if (this.pgStore) {
+      return this.pgStore.failExecution(params);
+    }
+    return this.failExecution(params);
+  }
+
+  public async cancelProposalAsync(
+    proposalId: string,
+    actor: string,
+    reason: string = 'Cancelled by caller',
+    nowIso: string = new Date().toISOString()
+  ): Promise<RemediationProposal> {
+    if (this.pgStore) {
+      return this.pgStore.cancelProposal(proposalId, actor, reason, nowIso);
+    }
+    return this.cancelProposal(proposalId, actor, reason, nowIso);
+  }
+
+  public async expireStaleProposalsAsync(
+    nowIso: string = new Date().toISOString(),
+    scope?: { readonly scopeType: MemoryScopeType; readonly scopeId: string }
+  ): Promise<RemediationProposal[]> {
+    if (this.pgStore) {
+      return this.pgStore.expireStaleProposals(nowIso, scope);
+    }
+    return this.expireStaleProposals(nowIso, scope);
+  }
+
+  public async expireStaleProposalsAndApprovalsAsync(
+    nowIso: string = new Date().toISOString(),
+    scope?: { readonly scopeType: MemoryScopeType; readonly scopeId: string }
+  ): Promise<{ readonly expiredProposals: RemediationProposal[]; readonly expiredApprovalsCount: number }> {
+    if (this.pgStore) {
+      return this.pgStore.expireStaleProposalsAndApprovals(nowIso, scope);
+    }
+    return this.expireStaleProposalsAndApprovals(nowIso, scope);
+  }
+
+  public async recoverAbandonedExecutionsAsync(
+    params: Parameters<RemediationRepository['recoverAbandonedExecutions']>[0]
+  ): Promise<RemediationProposal[]> {
+    if (this.pgStore) {
+      return this.pgStore.recoverAbandonedExecutions(params);
+    }
+    return this.recoverAbandonedExecutions(params);
+  }
+
+  public async countActivePendingProposalsAsync(scopeType: MemoryScopeType, scopeId: string): Promise<number> {
+    if (this.pgStore) {
+      return this.pgStore.countActivePendingProposals(scopeType, scopeId);
+    }
+    return this.countActivePendingProposals(scopeType, scopeId);
+  }
+
+  public async createScanRunAsync(
+    params: Parameters<RemediationRepository['createScanRun']>[0]
+  ): Promise<ProactiveScanRun> {
+    if (this.pgStore) {
+      return this.pgStore.createScanRun(params);
+    }
+    return this.createScanRun(params);
+  }
+
+  public async finalizeScanRunAsync(
+    params: Parameters<RemediationRepository['finalizeScanRun']>[0]
+  ): Promise<ProactiveScanRun> {
+    if (this.pgStore) {
+      return this.pgStore.finalizeScanRun(params);
+    }
+    return this.finalizeScanRun(params);
+  }
+
+  public async getScanRunByIdAsync(id: string): Promise<ProactiveScanRun | null> {
+    if (this.pgStore) {
+      return this.pgStore.getScanRunById(id);
+    }
+    return this.getScanRunById(id);
+  }
+
+  public async listScanRunsAsync(filter: ListProactiveScanRunsFilter = {}): Promise<ProactiveScanRun[]> {
+    if (this.pgStore) {
+      return this.pgStore.listScanRuns(filter);
+    }
+    return this.listScanRuns(filter);
+  }
+
+  public async getApprovalPolicyAsync(
+    scopeType: MemoryScopeType,
+    scopeId: string
+  ): Promise<RemediationApprovalPolicy> {
+    if (this.pgStore) {
+      return this.pgStore.getApprovalPolicy(scopeType, scopeId);
+    }
+    return this.getApprovalPolicy(scopeType, scopeId);
+  }
+
+  public async upsertApprovalPolicyAsync(
+    params: Parameters<RemediationRepository['upsertApprovalPolicy']>[0]
+  ): Promise<{ readonly policy: RemediationApprovalPolicy; readonly event: RemediationPolicyEvent }> {
+    if (this.pgStore) {
+      return this.pgStore.upsertApprovalPolicy(params);
+    }
+    return this.upsertApprovalPolicy(params);
+  }
+
+  public async listApprovalPolicyHistoryAsync(
+    scopeType: MemoryScopeType,
+    scopeId: string,
+    limit: number = 50,
+    offset: number = 0
+  ): Promise<RemediationPolicyEvent[]> {
+    if (this.pgStore) {
+      return this.pgStore.listApprovalPolicyHistory(scopeType, scopeId, limit, offset);
+    }
+    return this.listApprovalPolicyHistory(scopeType, scopeId, limit, offset);
+  }
+
+  public async createMaintenanceRunAsync(
+    params: Parameters<RemediationRepository['createMaintenanceRun']>[0]
+  ): Promise<RemediationMaintenanceRun> {
+    if (this.pgStore) {
+      return this.pgStore.createMaintenanceRun(params);
+    }
+    return this.createMaintenanceRun(params);
+  }
+
+  public async listMaintenanceRunsAsync(
+    filter: ListRemediationMaintenanceRunsFilter = {}
+  ): Promise<RemediationMaintenanceRun[]> {
+    if (this.pgStore) {
+      return this.pgStore.listMaintenanceRuns(filter);
+    }
+    return this.listMaintenanceRuns(filter);
+  }
+
+  public async getMetricsAsync(
+    scopeType: MemoryScopeType,
+    scopeId: string
+  ): Promise<RemediationMetricsSummary> {
+    if (this.pgStore) {
+      return this.pgStore.getMetrics(scopeType, scopeId);
+    }
+    return this.getMetrics(scopeType, scopeId);
+  }
+
+  public async transitionStatusAsync(
+    proposalId: string,
+    expectedFrom: RemediationStatus,
+    toStatus: RemediationStatus,
+    opts: Parameters<RemediationRepository['transitionStatus']>[3]
+  ): Promise<RemediationProposal> {
+    if (this.pgStore) {
+      return this.pgStore.transitionStatus(proposalId, expectedFrom, toStatus, opts);
+    }
+    return this.transitionStatus(proposalId, expectedFrom, toStatus, opts);
   }
 }

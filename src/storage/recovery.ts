@@ -10,6 +10,7 @@
  * RECOVERING or FAILED within bounded limits.
  */
 
+import { ValidationError } from '../domain/errors.ts';
 import { TaskRepository } from './task-repository.ts';
 import { AuditRepository } from './audit-repository.ts';
 import type { TaskStatus } from '../domain/types.ts';
@@ -31,6 +32,11 @@ export class CrashRecoveryEngine {
   private readonly auditRepo: AuditRepository;
 
   constructor(taskRepo: TaskRepository, auditRepo: AuditRepository) {
+    if (taskRepo.isPostgres !== auditRepo.isPostgres) {
+      throw new ValidationError(
+        'TaskRepository and AuditRepository must use the same storage backend in CrashRecoveryEngine.'
+      );
+    }
     this.taskRepo = taskRepo;
     this.auditRepo = auditRepo;
   }
@@ -142,7 +148,7 @@ export class CrashRecoveryEngine {
           plan.errorSummary
         );
 
-        this.auditRepo.appendEvent({
+        await this.auditRepo.appendEventAsync({
           taskId: task.id,
           eventType: 'CRASH_INTERRUPTION_DETECTED',
           actor: 'SYSTEM',

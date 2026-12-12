@@ -1,8 +1,8 @@
 /**
  * Next-Generation Dots AI Platform - Token & Cost Budget Tracker
- * 
+ *
  * Architectural Mandate:
- * Enforces per-task financial and token usage limits.
+ * Enforces per-task financial and token usage limits across SQLite, PostgreSQL, or in-memory mode.
  * Protects against runaway hallucination loops, unconstrained API calls,
  * and unexpected billings by aborting tasks before budget ceilings are violated.
  */
@@ -10,7 +10,9 @@
 import { randomUUID } from 'node:crypto';
 import type { ModelUsage } from './types.ts';
 import type { DatabaseManager } from '../storage/db.ts';
-import { DomainError } from '../domain/errors.ts';
+import type { PostgresDatabaseManager, StorageBackendMode } from '../storage/postgres-database.ts';
+import { PostgresBudgetStore } from '../storage/postgres-budget-store.ts';
+import { DomainError, ValidationError } from '../domain/errors.ts';
 
 export class BudgetExceededError extends DomainError {
   public readonly taskId: string;
@@ -30,7 +32,8 @@ export class BudgetExceededError extends DomainError {
 }
 
 export interface BudgetTrackerOptions {
-  readonly db?: DatabaseManager;
+  readonly db?: DatabaseManager | null;
+  readonly postgresDb?: PostgresDatabaseManager | null;
   readonly maxCostPerTaskUsd?: number;
   readonly maxTokensPerTask?: number;
 }
@@ -43,15 +46,49 @@ export interface TaskUsageSummary {
 }
 
 export class TokenBudgetTracker {
+  public readonly backend: StorageBackendMode;
+  public readonly isPostgres: boolean;
+  public readonly pgDb: PostgresDatabaseManager | null;
   private readonly db?: DatabaseManager;
+  private readonly pgStore: PostgresBudgetStore | null;
   private readonly maxCostPerTaskUsd: number;
   private readonly maxTokensPerTask: number;
   private readonly memoryTotals: Map<string, TaskUsageSummary> = new Map();
 
   constructor(options: BudgetTrackerOptions = {}) {
-    this.db = options.db;
+    if (options.postgresDb && options.db) {
+      throw new ValidationError(
+        'TokenBudgetTracker cannot be initialized with both SQLite DatabaseManager and PostgresDatabaseManager.'
+      );
+    }
+
     this.maxCostPerTaskUsd = options.maxCostPerTaskUsd ?? 1.0; // Default $1.00 per task
     this.maxTokensPerTask = options.maxTokensPerTask ?? 100_000;
+
+    if (options.postgresDb) {
+      this.backend = 'postgres';
+      this.isPostgres = true;
+      this.pgDb = options.postgresDb;
+      this.db = undefined;
+      this.pgStore = new PostgresBudgetStore(options.postgresDb, {
+        maxCostPerTaskUsd: this.maxCostPerTaskUsd,
+        maxTokensPerTask: this.maxTokensPerTask
+      });
+    } else {
+      this.backend = 'sqlite';
+      this.isPostgres = false;
+      this.pgDb = null;
+      this.db = options.db ?? undefined;
+      this.pgStore = null;
+    }
+  }
+
+  private assertNotPostgresSync(methodName: string): void {
+    if (this.isPostgres) {
+      throw new ValidationError(
+        `Synchronous TokenBudgetTracker.${methodName}() is unavailable when backend='postgres'; use ${methodName}Async().`
+      );
+    }
   }
 
   /**
@@ -64,6 +101,7 @@ export class TokenBudgetTracker {
     model: string,
     usage: ModelUsage
   ): TaskUsageSummary {
+    this.assertNotPostgresSync('recordUsage');
     const existing = this.getUsageForTask(taskId);
     const newPrompt = existing.promptTokens + usage.promptTokens;
     const newCompletion = existing.completionTokens + usage.completionTokens;
@@ -124,10 +162,23 @@ export class TokenBudgetTracker {
     return updated;
   }
 
+  public async recordUsageAsync(
+    taskId: string,
+    provider: string,
+    model: string,
+    usage: ModelUsage
+  ): Promise<TaskUsageSummary> {
+    if (this.pgStore) {
+      return this.pgStore.recordUsage(taskId, provider, model, usage);
+    }
+    return this.recordUsage(taskId, provider, model, usage);
+  }
+
   /**
    * Retrieves cumulative token usage and cost for a task.
    */
   public getUsageForTask(taskId: string): TaskUsageSummary {
+    this.assertNotPostgresSync('getUsageForTask');
     const memory = this.memoryTotals.get(taskId);
     if (memory) {
       return memory;
@@ -169,8 +220,15 @@ export class TokenBudgetTracker {
     };
   }
 
+  public async getUsageForTaskAsync(taskId: string): Promise<TaskUsageSummary> {
+    if (this.pgStore) {
+      return this.pgStore.getUsageForTask(taskId);
+    }
+    return this.getUsageForTask(taskId);
+  }
+
   /**
-   * Resets tracking state for a task.
+   * Resets tracking state for a task (SQLite / in-memory cache).
    */
   public resetTask(taskId: string): void {
     this.memoryTotals.delete(taskId);

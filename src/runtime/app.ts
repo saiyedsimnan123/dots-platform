@@ -362,8 +362,6 @@ export class DotsRuntime {
     this.eventBus = options.eventBus ?? new RuntimeEventBus();
 
     this.db = new DatabaseManager(this.config.dbPath);
-    this.auditRepo = new AuditRepository(this.db);
-    this.scheduleRepo = new ScheduleRepository(this.db);
     this.workerLeaseRepo = new WorkerLeaseRepository(this.db);
 
     if (this.config.storageBackend === 'postgres') {
@@ -380,12 +378,8 @@ export class DotsRuntime {
         connectionTimeoutMs: this.config.postgresConnectionTimeoutMs,
         ssl: this.config.postgresSsl
       });
-      // Phase 5E.1-5E.3 multi-host persistence stores tasks, background_jobs, event_journal,
-      // memories, embeddings, evidence, claims & conflicts in PostgreSQL.
-      // Disable cross-DB SQLite foreign_keys after migrations so legacy SQLite tables
-      // remain decoupled until Phase 5E.4+ completes migration of remaining repositories.
-      this.db.setForeignKeysEnabled(false);
       this.leaseAdapter = customLeaseAdapter ?? new PostgresLeaseAdapter(this.postgresDb);
+      this.auditRepo = new AuditRepository(null, this.postgresDb);
       this.eventJournalRepo = new EventJournalRepository(null, this.postgresDb);
       this.taskRepo = new TaskRepository(null, this.postgresDb);
       this.backgroundJobRepo = new BackgroundJobRepository(
@@ -394,11 +388,19 @@ export class DotsRuntime {
         this.leaseAdapter,
         this.postgresDb
       );
+      this.scheduleRepo = new ScheduleRepository(null, this.postgresDb);
       this.memoryRepo = new MemoryRepository(null, this.postgresDb);
       this.embeddingRepo = new MemoryEmbeddingRepository(null, this.postgresDb);
       this.embeddingJobRepo = new EmbeddingJobRepository(null, this.postgresDb);
+      this.remediationRepo = new RemediationRepository(null, this.config.hostSecret, this.postgresDb);
+      this.budgetTracker = new TokenBudgetTracker({
+        postgresDb: this.postgresDb,
+        maxCostPerTaskUsd: this.config.maxTaskBudgetUsd
+      });
+      this.conversationRepo = new ConversationRepository(null, this.postgresDb);
     } else {
       this.postgresDb = null;
+      this.auditRepo = new AuditRepository(this.db);
       this.eventJournalRepo = new EventJournalRepository(this.db);
       this.taskRepo = new TaskRepository(this.db);
       if (customLeaseAdapter) {
@@ -418,12 +420,18 @@ export class DotsRuntime {
         this.workerLeaseRepo,
         this.leaseAdapter
       );
+      this.scheduleRepo = new ScheduleRepository(this.db);
       this.memoryRepo = new MemoryRepository(this.db);
       this.embeddingRepo = new MemoryEmbeddingRepository(this.db);
       this.embeddingJobRepo = new EmbeddingJobRepository(this.db);
+      this.remediationRepo = new RemediationRepository(this.db, this.config.hostSecret);
+      this.budgetTracker = new TokenBudgetTracker({
+        db: this.db,
+        maxCostPerTaskUsd: this.config.maxTaskBudgetUsd
+      });
+      this.conversationRepo = new ConversationRepository(this.db);
     }
     this.eventBus.attachJournal(this.eventJournalRepo, this.logger);
-    this.remediationRepo = new RemediationRepository(this.db, this.config.hostSecret);
 
     if (embeddingOverride && typeof embeddingOverride === 'object') {
       this.embeddingProvider = embeddingOverride;
@@ -499,10 +507,6 @@ export class DotsRuntime {
     });
     this.approvalBroker = new ApprovalBroker(this.taskRepo, this.auditRepo);
     this.verifier = new VerificationEngine();
-    this.budgetTracker = new TokenBudgetTracker({
-      db: this.db,
-      maxCostPerTaskUsd: this.config.maxTaskBudgetUsd
-    });
 
     this.modelProvider =
       options.modelProvider ??
@@ -740,7 +744,6 @@ export class DotsRuntime {
       maxConcurrentSchedules: this.config.schedulerMaxConcurrent
     });
 
-    this.conversationRepo = new ConversationRepository(this.db);
     this.conversationService = new ConversationService({
       conversationRepo: this.conversationRepo,
       modelProvider: this.modelProvider,
@@ -1450,12 +1453,24 @@ export class DotsRuntime {
     return this.scheduler.createSchedule(caller, input);
   }
 
+  public async createScheduleAsync(caller: CallerContext, input: CreateScheduleInput): Promise<Schedule> {
+    return await this.scheduler.createScheduleAsync(caller, input);
+  }
+
   public listSchedules(caller: CallerContext, filter: ListSchedulesFilter = {}): Schedule[] {
     return this.scheduler.listSchedules(caller, filter);
   }
 
+  public async listSchedulesAsync(caller: CallerContext, filter: ListSchedulesFilter = {}): Promise<Schedule[]> {
+    return await this.scheduler.listSchedulesAsync(caller, filter);
+  }
+
   public getSchedule(caller: CallerContext, scheduleId: string): Schedule {
     return this.scheduler.getSchedule(caller, scheduleId);
+  }
+
+  public async getScheduleAsync(caller: CallerContext, scheduleId: string): Promise<Schedule> {
+    return await this.scheduler.getScheduleAsync(caller, scheduleId);
   }
 
   public listScheduleOccurrences(
@@ -1467,20 +1482,45 @@ export class DotsRuntime {
     return this.scheduler.listOccurrences(caller, scheduleId, limit, offset);
   }
 
+  public async listScheduleOccurrencesAsync(
+    caller: CallerContext,
+    scheduleId: string,
+    limit: number = 50,
+    offset: number = 0
+  ): Promise<ScheduleOccurrence[]> {
+    return await this.scheduler.listOccurrencesAsync(caller, scheduleId, limit, offset);
+  }
+
   public pauseSchedule(caller: CallerContext, scheduleId: string, reason?: string): Schedule {
     return this.scheduler.pauseSchedule(caller, scheduleId, reason);
+  }
+
+  public async pauseScheduleAsync(caller: CallerContext, scheduleId: string, reason?: string): Promise<Schedule> {
+    return await this.scheduler.pauseScheduleAsync(caller, scheduleId, reason);
   }
 
   public resumeSchedule(caller: CallerContext, scheduleId: string): Schedule {
     return this.scheduler.resumeSchedule(caller, scheduleId);
   }
 
+  public async resumeScheduleAsync(caller: CallerContext, scheduleId: string): Promise<Schedule> {
+    return await this.scheduler.resumeScheduleAsync(caller, scheduleId);
+  }
+
   public activateSchedule(caller: CallerContext, scheduleId: string): Schedule {
     return this.scheduler.activateSchedule(caller, scheduleId);
   }
 
+  public async activateScheduleAsync(caller: CallerContext, scheduleId: string): Promise<Schedule> {
+    return await this.scheduler.activateScheduleAsync(caller, scheduleId);
+  }
+
   public deactivateSchedule(caller: CallerContext, scheduleId: string, reason?: string): Schedule {
     return this.scheduler.deactivateSchedule(caller, scheduleId, reason);
+  }
+
+  public async deactivateScheduleAsync(caller: CallerContext, scheduleId: string, reason?: string): Promise<Schedule> {
+    return await this.scheduler.deactivateScheduleAsync(caller, scheduleId, reason);
   }
 
   public cancelSchedule(caller: CallerContext, scheduleId: string): Schedule {
@@ -1498,6 +1538,15 @@ export class DotsRuntime {
     now?: Date
   ): Schedule {
     return this.scheduler.updateSchedule(caller, scheduleId, input, now);
+  }
+
+  public async updateScheduleAsync(
+    caller: CallerContext,
+    scheduleId: string,
+    input: UpdateScheduleInput,
+    now?: Date
+  ): Promise<Schedule> {
+    return await this.scheduler.updateScheduleAsync(caller, scheduleId, input, now);
   }
 
   public async triggerSchedulerTick(caller: CallerContext, now?: Date): Promise<void> {
@@ -1670,6 +1719,17 @@ export class DotsRuntime {
     return this.memoryRemediation.getProposal(caller, proposalId);
   }
 
+  public async getRemediationProposalAsync(
+    caller: CallerContext,
+    proposalId: string
+  ): Promise<{
+    readonly proposal: RemediationProposal;
+    readonly approval: RemediationApprovalRecord | null;
+    readonly history: readonly RemediationHistoryEvent[];
+  }> {
+    return await this.memoryRemediation.getProposalAsync(caller, proposalId);
+  }
+
   public listRemediations(
     caller: CallerContext,
     filter: Omit<ListRemediationsFilter, 'scopeType' | 'scopeId'> = {}
@@ -1677,8 +1737,19 @@ export class DotsRuntime {
     return this.memoryRemediation.listProposals(caller, filter);
   }
 
+  public async listRemediationsAsync(
+    caller: CallerContext,
+    filter: Omit<ListRemediationsFilter, 'scopeType' | 'scopeId'> = {}
+  ): Promise<RemediationProposal[]> {
+    return await this.memoryRemediation.listProposalsAsync(caller, filter);
+  }
+
   public listRemediationHistory(caller: CallerContext, proposalId: string): RemediationHistoryEvent[] {
     return this.memoryRemediation.listHistory(caller, proposalId);
+  }
+
+  public async listRemediationHistoryAsync(caller: CallerContext, proposalId: string): Promise<RemediationHistoryEvent[]> {
+    return await this.memoryRemediation.listHistoryAsync(caller, proposalId);
   }
 
   public approveRemediationProposal(
@@ -1749,6 +1820,14 @@ export class DotsRuntime {
     return this.memoryRemediation.listPendingApprovals(caller, limit, offset);
   }
 
+  public async listPendingRemediationsAsync(
+    caller: CallerContext,
+    limit?: number,
+    offset?: number
+  ): Promise<RemediationProposal[]> {
+    return await this.memoryRemediation.listPendingApprovalsAsync(caller, limit, offset);
+  }
+
   public listProactiveScanRuns(
     caller: CallerContext,
     filter: Omit<ListProactiveScanRunsFilter, 'scopeType' | 'scopeId'> = {}
@@ -1756,12 +1835,27 @@ export class DotsRuntime {
     return this.memoryRemediation.listScanRuns(caller, filter);
   }
 
+  public async listProactiveScanRunsAsync(
+    caller: CallerContext,
+    filter: Omit<ListProactiveScanRunsFilter, 'scopeType' | 'scopeId'> = {}
+  ): Promise<ProactiveScanRun[]> {
+    return await this.memoryRemediation.listScanRunsAsync(caller, filter);
+  }
+
   public getProactiveScanRun(caller: CallerContext, scanRunId: string): ProactiveScanRun {
     return this.memoryRemediation.getScanRun(caller, scanRunId);
   }
 
+  public async getProactiveScanRunAsync(caller: CallerContext, scanRunId: string): Promise<ProactiveScanRun> {
+    return await this.memoryRemediation.getScanRunAsync(caller, scanRunId);
+  }
+
   public getRemediationPolicy(caller: CallerContext): RemediationApprovalPolicy {
     return this.memoryRemediation.getApprovalPolicy(caller);
+  }
+
+  public async getRemediationPolicyAsync(caller: CallerContext): Promise<RemediationApprovalPolicy> {
+    return await this.memoryRemediation.getApprovalPolicyAsync(caller);
   }
 
   public updateRemediationPolicy(
@@ -1772,12 +1866,28 @@ export class DotsRuntime {
     return this.memoryRemediation.updateApprovalPolicy(caller, principal, updates);
   }
 
+  public async updateRemediationPolicyAsync(
+    caller: CallerContext,
+    principal: AuthenticatedPrincipal | string,
+    updates: UpdateRemediationPolicyInput
+  ): Promise<{ readonly policy: RemediationApprovalPolicy; readonly event: RemediationPolicyEvent }> {
+    return await this.memoryRemediation.updateApprovalPolicyAsync(caller, principal, updates);
+  }
+
   public listRemediationPolicyHistory(
     caller: CallerContext,
     limit?: number,
     offset?: number
   ): RemediationPolicyEvent[] {
     return this.memoryRemediation.listApprovalPolicyHistory(caller, limit, offset);
+  }
+
+  public async listRemediationPolicyHistoryAsync(
+    caller: CallerContext,
+    limit?: number,
+    offset?: number
+  ): Promise<RemediationPolicyEvent[]> {
+    return await this.memoryRemediation.listApprovalPolicyHistoryAsync(caller, limit, offset);
   }
 
   public runRemediationMaintenance(
@@ -1801,8 +1911,19 @@ export class DotsRuntime {
     return this.memoryRemediation.listMaintenanceRuns(caller, filter);
   }
 
+  public async listRemediationMaintenanceRunsAsync(
+    caller: CallerContext,
+    filter: Omit<ListRemediationMaintenanceRunsFilter, 'scopeType' | 'scopeId'> = {}
+  ): Promise<RemediationMaintenanceRun[]> {
+    return await this.memoryRemediation.listMaintenanceRunsAsync(caller, filter);
+  }
+
   public getRemediationMetrics(caller: CallerContext): RemediationMetricsSummary {
     return this.memoryRemediation.getMetrics(caller);
+  }
+
+  public async getRemediationMetricsAsync(caller: CallerContext): Promise<RemediationMetricsSummary> {
+    return await this.memoryRemediation.getMetricsAsync(caller);
   }
 
   // --- Conversations ---
@@ -1811,8 +1932,16 @@ export class DotsRuntime {
     return this.conversationService.createConversation(caller, input);
   }
 
+  public async createConversationAsync(caller: CallerContext, input: CreateConversationInput): Promise<Conversation> {
+    return await this.conversationService.createConversationAsync(caller, input);
+  }
+
   public getConversation(caller: CallerContext, conversationId: string): Conversation {
     return this.conversationService.getConversation(caller, conversationId);
+  }
+
+  public async getConversationAsync(caller: CallerContext, conversationId: string): Promise<Conversation> {
+    return await this.conversationService.getConversationAsync(caller, conversationId);
   }
 
   public listConversations(
@@ -1820,6 +1949,13 @@ export class DotsRuntime {
     filter: ListConversationsFilter = {}
   ): { conversations: Conversation[]; total: number } {
     return this.conversationService.listConversations(caller, filter);
+  }
+
+  public async listConversationsAsync(
+    caller: CallerContext,
+    filter: ListConversationsFilter = {}
+  ): Promise<{ conversations: Conversation[]; total: number }> {
+    return await this.conversationService.listConversationsAsync(caller, filter);
   }
 
   public updateConversation(
@@ -1830,12 +1966,28 @@ export class DotsRuntime {
     return this.conversationService.updateConversation(caller, conversationId, input);
   }
 
+  public async updateConversationAsync(
+    caller: CallerContext,
+    conversationId: string,
+    input: UpdateConversationInput
+  ): Promise<Conversation> {
+    return await this.conversationService.updateConversationAsync(caller, conversationId, input);
+  }
+
   public archiveConversation(caller: CallerContext, conversationId: string): Conversation {
     return this.conversationService.archiveConversation(caller, conversationId);
   }
 
+  public async archiveConversationAsync(caller: CallerContext, conversationId: string): Promise<Conversation> {
+    return await this.conversationService.archiveConversationAsync(caller, conversationId);
+  }
+
   public deleteConversation(caller: CallerContext, conversationId: string): boolean {
     return this.conversationService.deleteConversation(caller, conversationId);
+  }
+
+  public async deleteConversationAsync(caller: CallerContext, conversationId: string): Promise<boolean> {
+    return await this.conversationService.deleteConversationAsync(caller, conversationId);
   }
 
   public getConversationMessages(
@@ -1844,6 +1996,14 @@ export class DotsRuntime {
     filter: ListMessagesFilter = {}
   ): { messages: ConversationMessage[]; total: number } {
     return this.conversationService.getMessages(caller, conversationId, filter);
+  }
+
+  public async getConversationMessagesAsync(
+    caller: CallerContext,
+    conversationId: string,
+    filter: ListMessagesFilter = {}
+  ): Promise<{ messages: ConversationMessage[]; total: number }> {
+    return await this.conversationService.getMessagesAsync(caller, conversationId, filter);
   }
 
   public async sendConversationMessage(

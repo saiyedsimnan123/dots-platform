@@ -108,6 +108,10 @@ export function toUtcIso(val: string | Date): string {
   return d.toISOString();
 }
 
+export function toUtcIsoOrNull(val: string | Date | null | undefined): string | null {
+  return val === null || val === undefined ? null : toUtcIso(val);
+}
+
 export class PostgresDatabaseManager implements PostgresQueryExecutor {
   public readonly backend = 'postgres' as const;
   private readonly options: PostgresDatabaseOptions;

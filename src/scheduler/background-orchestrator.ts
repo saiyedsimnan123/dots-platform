@@ -212,6 +212,16 @@ export class BackgroundAgentOrchestrator {
   private systemTaskInitialized: boolean = false;
 
   constructor(options: BackgroundAgentOrchestratorOptions) {
+    if (options.backgroundJobRepo.isPostgres !== options.auditRepo.isPostgres) {
+      throw new ValidationError(
+        'BackgroundJobRepository and AuditRepository must use the same storage backend in BackgroundAgentOrchestrator.'
+      );
+    }
+    if (options.backgroundJobRepo.isPostgres !== options.taskRepo.isPostgres) {
+      throw new ValidationError(
+        'BackgroundJobRepository and TaskRepository must use the same storage backend in BackgroundAgentOrchestrator.'
+      );
+    }
     this.backgroundJobRepo = options.backgroundJobRepo;
     this.taskRepo = options.taskRepo;
     this.auditRepo = options.auditRepo;
@@ -344,8 +354,8 @@ export class BackgroundAgentOrchestrator {
     const prep = this.prepareJobSubmission(caller, input, options);
     const { job, deduplicated } = await this.backgroundJobRepo.createJobIdempotentAsync(prep.persistParams);
     if (!deduplicated) {
-      this.recordCreatedJobAudits(prep.verified, job, prep.requiresApproval);
-      this.emitJobUpdated(job);
+      await this.recordCreatedJobAuditsAsync(prep.verified, job, prep.requiresApproval);
+      await this.emitJobUpdatedAsync(job);
     }
     return job;
   }
@@ -493,6 +503,44 @@ export class BackgroundAgentOrchestrator {
 
     if (requiresApproval) {
       this.appendAudit(
+        'BACKGROUND_JOB_APPROVAL_REQUESTED',
+        'POLICY_ENGINE',
+        {
+          jobId: created.id,
+          jobKind: created.jobKind,
+          scopeType: created.scopeType,
+          scopeId: created.scopeId,
+          requestedBy: created.ownerPrincipalId
+        },
+        created.taskId ?? undefined
+      );
+    }
+  }
+
+  private async recordCreatedJobAuditsAsync(
+    verified: CallerContext,
+    created: BackgroundJob,
+    requiresApproval: boolean
+  ): Promise<void> {
+    await this.appendAuditAsync(
+      'BACKGROUND_JOB_CREATED',
+      verified.actor === 'SYSTEM' ? 'SYSTEM' : 'USER',
+      {
+        jobId: created.id,
+        jobKind: created.jobKind,
+        status: created.status,
+        priority: created.priority,
+        scopeType: created.scopeType,
+        scopeId: created.scopeId,
+        ownerPrincipalId: created.ownerPrincipalId,
+        requiresApproval: created.requiresApproval,
+        scheduledFor: created.scheduledFor
+      },
+      created.taskId ?? undefined
+    );
+
+    if (requiresApproval) {
+      await this.appendAuditAsync(
         'BACKGROUND_JOB_APPROVAL_REQUESTED',
         'POLICY_ENGINE',
         {
@@ -695,7 +743,7 @@ export class BackgroundAgentOrchestrator {
       return this.pauseJob(caller, jobId, reason);
     }
     const next = await this.backgroundJobRepo.pauseJobWithAdapter(jobId, reason, null, 'AWAITING_APPROVAL');
-    this.appendAudit(
+    await this.appendAuditAsync(
       'BACKGROUND_JOB_PAUSED',
       verified.actor === 'SYSTEM' ? 'SYSTEM' : 'USER',
       {
@@ -705,7 +753,7 @@ export class BackgroundAgentOrchestrator {
       },
       next.taskId ?? undefined
     );
-    this.emitJobUpdated(next);
+    await this.emitJobUpdatedAsync(next);
     return next;
   }
 
@@ -773,7 +821,7 @@ export class BackgroundAgentOrchestrator {
       isDue ? nowIso : existing.scheduledFor,
       nowIso
     );
-    this.appendAudit(
+    await this.appendAuditAsync(
       'BACKGROUND_JOB_RESUMED',
       verified.actor === 'SYSTEM' ? 'SYSTEM' : 'USER',
       {
@@ -783,7 +831,7 @@ export class BackgroundAgentOrchestrator {
       },
       next.taskId ?? undefined
     );
-    this.emitJobUpdated(next);
+    await this.emitJobUpdatedAsync(next);
     return next;
   }
 
@@ -837,7 +885,7 @@ export class BackgroundAgentOrchestrator {
         await this.taskRepo.updateTaskStatusAsync(task.id, task.status, 'CANCELLED', reason);
       }
     }
-    this.appendAudit(
+    await this.appendAuditAsync(
       'BACKGROUND_JOB_CANCELLED',
       verified.actor === 'SYSTEM' ? 'SYSTEM' : 'USER',
       {
@@ -847,7 +895,7 @@ export class BackgroundAgentOrchestrator {
       },
       next.taskId ?? undefined
     );
-    this.emitJobUpdated(next);
+    await this.emitJobUpdatedAsync(next);
     return next;
   }
 
@@ -910,7 +958,7 @@ export class BackgroundAgentOrchestrator {
       return this.approveJob(caller, principal, jobId, decision, now);
     }
     const next = await this.backgroundJobRepo.recordApprovalDecisionAsync(jobId, decision, decidedBy, nowIso);
-    this.appendAudit(
+    await this.appendAuditAsync(
       'BACKGROUND_JOB_APPROVAL_DECIDED',
       'USER',
       {
@@ -923,7 +971,7 @@ export class BackgroundAgentOrchestrator {
       },
       next.taskId ?? undefined
     );
-    this.emitJobUpdated(next);
+    await this.emitJobUpdatedAsync(next);
     return next;
   }
 
@@ -937,33 +985,33 @@ export class BackgroundAgentOrchestrator {
     const reclaimedFromExpiredLeases = await this.backgroundJobRepo.reclaimExpiredJobLeasesWithAdapter(nowIso);
     for (const job of reclaimedFromExpiredLeases) {
       if (job.status === 'RETRYING') {
-        this.appendAudit(
+        await this.appendAuditAsync(
           'WORKER_LEASE_EXPIRED',
           'SYSTEM',
           { jobId: job.id, attemptCount: job.attemptCount, outcome: 'RETRY_SCHEDULED', scopeType: job.scopeType, scopeId: job.scopeId },
           job.taskId ?? undefined
         );
-        this.appendAudit(
+        await this.appendAuditAsync(
           'BACKGROUND_JOB_RECOVERED',
           'SYSTEM',
           { jobId: job.id, attemptCount: job.attemptCount, outcome: 'RETRY_SCHEDULED', nextAttemptAt: job.nextAttemptAt },
           job.taskId ?? undefined
         );
       } else {
-        this.appendAudit(
+        await this.appendAuditAsync(
           'WORKER_LEASE_EXPIRED',
           'SYSTEM',
           { jobId: job.id, attemptCount: job.attemptCount, outcome: 'DEAD_LETTERED', scopeType: job.scopeType, scopeId: job.scopeId },
           job.taskId ?? undefined
         );
-        this.appendAudit(
+        await this.appendAuditAsync(
           'BACKGROUND_JOB_DEAD_LETTERED',
           'SYSTEM',
           { jobId: job.id, attemptCount: job.attemptCount, failureCategory: 'CRASH_INTERRUPTED' },
           job.taskId ?? undefined
         );
       }
-      this.emitJobUpdated(job);
+      await this.emitJobUpdatedAsync(job);
     }
 
     // 2. Also recover any legacy/leaseless RUNNING rows lacking a lease token
@@ -988,7 +1036,7 @@ export class BackgroundAgentOrchestrator {
           nowIso,
           executionStatus: 'FAILED'
         });
-        this.appendAudit(
+        await this.appendAuditAsync(
           'BACKGROUND_JOB_RECOVERED',
           'SYSTEM',
           {
@@ -999,7 +1047,7 @@ export class BackgroundAgentOrchestrator {
           },
           recovered.taskId ?? undefined
         );
-        this.emitJobUpdated(recovered);
+        await this.emitJobUpdatedAsync(recovered);
       } else {
         const failed = await this.backgroundJobRepo.failJobPermanentlyWithAdapter(job.id, execId, {
           failureCategory: 'CRASH_INTERRUPTED',
@@ -1007,7 +1055,7 @@ export class BackgroundAgentOrchestrator {
           deadLetter: true,
           nowIso
         });
-        this.appendAudit(
+        await this.appendAuditAsync(
           'BACKGROUND_JOB_DEAD_LETTERED',
           'SYSTEM',
           {
@@ -1017,7 +1065,7 @@ export class BackgroundAgentOrchestrator {
           },
           failed.taskId ?? undefined
         );
-        this.emitJobUpdated(failed);
+        await this.emitJobUpdatedAsync(failed);
       }
     }
   }
@@ -1049,13 +1097,13 @@ export class BackgroundAgentOrchestrator {
     // 1. Transition PENDING jobs whose scheduledFor <= now into SCHEDULED
     const promoted = await this.backgroundJobRepo.promoteDuePendingJobsAsync(nowIso);
     for (const job of promoted) {
-      this.appendAudit(
+      await this.appendAuditAsync(
         'BACKGROUND_JOB_SCHEDULED',
         'SYSTEM',
         { jobId: job.id, scheduledFor: job.scheduledFor, priority: job.priority },
         job.taskId ?? undefined
       );
-      this.emitJobUpdated(job);
+      await this.emitJobUpdatedAsync(job);
     }
 
     // 2. Claim up to maxConcurrentWorkers due jobs atomically with cross-process lease enforcement
@@ -1103,7 +1151,7 @@ export class BackgroundAgentOrchestrator {
       new Date(now.getTime() + Math.max(0, Date.now() - claimedWallMs)).toISOString();
     const startIso = simNowIso();
 
-    this.appendAudit(
+    await this.appendAuditAsync(
       'WORKER_LEASE_ACQUIRED',
       'SYSTEM',
       {
@@ -1115,7 +1163,7 @@ export class BackgroundAgentOrchestrator {
       },
       job.taskId ?? undefined
     );
-    this.appendAudit(
+    await this.appendAuditAsync(
       'BACKGROUND_JOB_STARTED',
       'SYSTEM',
       {
@@ -1128,7 +1176,7 @@ export class BackgroundAgentOrchestrator {
       },
       job.taskId ?? undefined
     );
-    this.emitJobUpdated(job);
+    await this.emitJobUpdatedAsync(job);
 
     // Ensure a host-attested task exists in the exact owner scope so agent execution cannot escalate privileges
     let taskId = job.taskId;
@@ -1223,7 +1271,7 @@ export class BackgroundAgentOrchestrator {
         leaseCreds
       );
 
-      this.appendAudit(
+      await this.appendAuditAsync(
         'WORKER_LEASE_RELEASED',
         'SYSTEM',
         {
@@ -1234,7 +1282,7 @@ export class BackgroundAgentOrchestrator {
         },
         taskId
       );
-      this.appendAudit(
+      await this.appendAuditAsync(
         'BACKGROUND_JOB_COMPLETED',
         'SYSTEM',
         {
@@ -1245,14 +1293,14 @@ export class BackgroundAgentOrchestrator {
         },
         taskId
       );
-      this.emitJobUpdated(completed);
+      await this.emitJobUpdatedAsync(completed);
     } catch (err) {
       const endIso = simNowIso();
       const classified = categorizeBackgroundFailure(err);
 
       // If this worker lost its lease or failed fencing, it MUST NOT commit retry/failure state over newer owners!
       if (classified.category === 'LEASE_LOST') {
-        this.appendAudit(
+        await this.appendAuditAsync(
           'WORKER_LEASE_FENCING_REJECTED',
           'SYSTEM',
           {
@@ -1301,7 +1349,7 @@ export class BackgroundAgentOrchestrator {
             nowIso: endIso,
             lease: leaseCreds
           });
-          this.appendAudit(
+          await this.appendAuditAsync(
             'BACKGROUND_JOB_RETRY_SCHEDULED',
             'SYSTEM',
             {
@@ -1314,7 +1362,7 @@ export class BackgroundAgentOrchestrator {
             },
             taskId
           );
-          this.emitJobUpdated(retrying);
+          await this.emitJobUpdatedAsync(retrying);
         } else {
           const failed = await this.backgroundJobRepo.failJobPermanentlyWithAdapter(job.id, execution.id, {
             failureCategory: classified.category,
@@ -1323,7 +1371,7 @@ export class BackgroundAgentOrchestrator {
             nowIso: endIso,
             lease: leaseCreds
           });
-          this.appendAudit(
+          await this.appendAuditAsync(
             'BACKGROUND_JOB_FAILED',
             'SYSTEM',
             {
@@ -1335,7 +1383,7 @@ export class BackgroundAgentOrchestrator {
             },
             taskId
           );
-          this.appendAudit(
+          await this.appendAuditAsync(
             'BACKGROUND_JOB_DEAD_LETTERED',
             'SYSTEM',
             {
@@ -1345,11 +1393,11 @@ export class BackgroundAgentOrchestrator {
             },
             taskId
           );
-          this.emitJobUpdated(failed);
+          await this.emitJobUpdatedAsync(failed);
         }
       } catch (commitErr) {
         if (commitErr instanceof LeaseFencingError) {
-          this.appendAudit(
+          await this.appendAuditAsync(
             'WORKER_LEASE_FENCING_REJECTED',
             'SYSTEM',
             {
@@ -1590,6 +1638,49 @@ export class BackgroundAgentOrchestrator {
       scheduleId: job.scheduleId ?? undefined,
       taskId: job.taskId ?? undefined,
       data: { job }
+    });
+  }
+
+  private async emitJobUpdatedAsync(job: BackgroundJob): Promise<void> {
+    await this.eventBus?.emitAsync({
+      type: 'background_job.updated',
+      scope: { scopeType: job.scopeType, scopeId: job.scopeId },
+      scheduleId: job.scheduleId ?? undefined,
+      taskId: job.taskId ?? undefined,
+      data: { job }
+    });
+  }
+
+  private async appendAuditAsync(
+    eventType:
+      | 'BACKGROUND_JOB_CREATED'
+      | 'BACKGROUND_JOB_SCHEDULED'
+      | 'BACKGROUND_JOB_STARTED'
+      | 'BACKGROUND_JOB_RETRY_SCHEDULED'
+      | 'BACKGROUND_JOB_PAUSED'
+      | 'BACKGROUND_JOB_RESUMED'
+      | 'BACKGROUND_JOB_CANCELLED'
+      | 'BACKGROUND_JOB_COMPLETED'
+      | 'BACKGROUND_JOB_FAILED'
+      | 'BACKGROUND_JOB_DEAD_LETTERED'
+      | 'BACKGROUND_JOB_APPROVAL_REQUESTED'
+      | 'BACKGROUND_JOB_APPROVAL_DECIDED'
+      | 'BACKGROUND_JOB_RECOVERED'
+      | 'WORKER_LEASE_ACQUIRED'
+      | 'WORKER_LEASE_RENEWED'
+      | 'WORKER_LEASE_EXPIRED'
+      | 'WORKER_LEASE_RELEASED'
+      | 'WORKER_LEASE_FENCING_REJECTED',
+    actor: 'USER' | 'SYSTEM' | 'POLICY_ENGINE',
+    details: Record<string, unknown>,
+    preferredTaskId?: string
+  ): Promise<void> {
+    const taskId = preferredTaskId ?? (await this.ensureSystemTaskAsync());
+    await this.auditRepo.appendEventAsync({
+      taskId,
+      eventType,
+      actor,
+      details
     });
   }
 

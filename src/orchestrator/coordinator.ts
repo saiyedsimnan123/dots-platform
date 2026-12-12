@@ -191,6 +191,16 @@ export class TaskCoordinator {
   public readonly enableEvidenceVerification: boolean;
 
   constructor(options: CoordinatorOptions) {
+    if (options.taskRepo.isPostgres !== options.auditRepo.isPostgres) {
+      throw new ValidationError(
+        'TaskRepository and AuditRepository must use the same storage backend.'
+      );
+    }
+    if (options.budgetTracker && options.budgetTracker.isPostgres !== options.taskRepo.isPostgres) {
+      throw new ValidationError(
+        'TaskRepository and TokenBudgetTracker must use the same storage backend.'
+      );
+    }
     if (options.memoryService && !options.taskRepo.isPostgres) {
       if (options.taskRepo.db !== options.auditRepo.db) {
         throw new ValidationError(
@@ -284,7 +294,7 @@ export class TaskCoordinator {
     const sanitizedMeta = sanitizeMetadata(metadata);
     const task = await this.taskRepo.createTaskAsync({ goal: goal.trim(), metadata: sanitizedMeta });
 
-    this.auditRepo.appendEvent({
+    await this.auditRepo.appendEventAsync({
       taskId: task.id,
       eventType: 'TASK_CREATED',
       actor: 'USER',
@@ -409,7 +419,7 @@ export class TaskCoordinator {
     });
 
     // 8. Log tamper-evident audit event without credentials
-    this.auditRepo.appendEvent({
+    await this.auditRepo.appendEventAsync({
       taskId: task.id,
       eventType: 'TASK_CREATED',
       actor: verifiedCaller.actor === 'SYSTEM' ? 'SYSTEM' : 'USER',
@@ -592,7 +602,7 @@ export class TaskCoordinator {
     // Advance task status from SUBMITTED -> PLANNING -> EXECUTING if needed
     if (task.status === 'SUBMITTED') {
       task = await this.taskRepo.updateTaskStatusAsync(task.id, 'SUBMITTED', 'PLANNING');
-      this.auditRepo.appendEvent({
+      await this.auditRepo.appendEventAsync({
         taskId: task.id,
         eventType: 'STATE_TRANSITION',
         actor: 'SYSTEM',
@@ -602,7 +612,7 @@ export class TaskCoordinator {
 
     if (task.status === 'PLANNING') {
       task = await this.taskRepo.updateTaskStatusAsync(task.id, 'PLANNING', 'EXECUTING');
-      this.auditRepo.appendEvent({
+      await this.auditRepo.appendEventAsync({
         taskId: task.id,
         eventType: 'STATE_TRANSITION',
         actor: 'SYSTEM',
@@ -666,7 +676,7 @@ export class TaskCoordinator {
       }
     }
 
-    this.auditRepo.appendEvent({
+    await this.auditRepo.appendEventAsync({
       taskId: task.id,
       eventType: 'AGENT_EXECUTION_STARTED',
       actor: 'AGENT',
@@ -728,7 +738,7 @@ export class TaskCoordinator {
 
       await this.taskRepo.updateTaskStatusAsync(task.id, 'EXECUTING', 'VERIFYING');
       await this.taskRepo.updateTaskStatusAsync(task.id, 'VERIFYING', 'COMPLETED');
-      this.auditRepo.appendEvent({
+      await this.auditRepo.appendEventAsync({
         taskId: task.id,
         eventType: 'AGENT_EXECUTION_COMPLETED',
         actor: 'AGENT',
@@ -755,7 +765,7 @@ export class TaskCoordinator {
               : {})
           });
           if (proposed.length > 0) {
-            this.auditRepo.appendEvent({
+            await this.auditRepo.appendEventAsync({
               taskId: task.id,
               eventType: 'KNOWLEDGE_PROPOSALS_GENERATED',
               actor: 'SYSTEM',
@@ -788,7 +798,7 @@ export class TaskCoordinator {
         'CANCELLED',
         output.error ?? 'Agent execution cancelled.'
       );
-      this.auditRepo.appendEvent({
+      await this.auditRepo.appendEventAsync({
         taskId: task.id,
         eventType: 'TASK_CANCELLED',
         actor: 'SYSTEM',
@@ -810,7 +820,7 @@ export class TaskCoordinator {
         'FAILED',
         output.error ?? 'Agent execution failed.'
       );
-      this.auditRepo.appendEvent({
+      await this.auditRepo.appendEventAsync({
         taskId: task.id,
         eventType: 'AGENT_EXECUTION_FAILED',
         actor: 'AGENT',
@@ -828,7 +838,7 @@ export class TaskCoordinator {
 
   private async handleSubmitted(task: Task): Promise<Task> {
     const updated = await this.taskRepo.updateTaskStatusAsync(task.id, 'SUBMITTED', 'PLANNING');
-    this.auditRepo.appendEvent({
+    await this.auditRepo.appendEventAsync({
       taskId: task.id,
       eventType: 'STATE_TRANSITION',
       actor: 'SYSTEM',
@@ -848,7 +858,7 @@ export class TaskCoordinator {
         if (!this.agentRegistry.has(agentId)) {
           const errorMsg = `Agent '${agentId}' was not found in registry.`;
           const failed = await this.taskRepo.updateTaskStatusAsync(task.id, 'PLANNING', 'FAILED', errorMsg);
-          this.auditRepo.appendEvent({
+          await this.auditRepo.appendEventAsync({
             taskId: task.id,
             eventType: 'AGENT_EXECUTION_FAILED',
             actor: 'SYSTEM',
@@ -861,7 +871,7 @@ export class TaskCoordinator {
         if (agent.capabilities.length === 0) {
           const errorMsg = `Agent '${agentId}' has no supported capabilities.`;
           const failed = await this.taskRepo.updateTaskStatusAsync(task.id, 'PLANNING', 'FAILED', errorMsg);
-          this.auditRepo.appendEvent({
+          await this.auditRepo.appendEventAsync({
             taskId: task.id,
             eventType: 'AGENT_EXECUTION_FAILED',
             actor: 'SYSTEM',
@@ -871,7 +881,7 @@ export class TaskCoordinator {
         }
 
         const updated = await this.taskRepo.updateTaskStatusAsync(task.id, 'PLANNING', 'EXECUTING');
-        this.auditRepo.appendEvent({
+        await this.auditRepo.appendEventAsync({
           taskId: task.id,
           eventType: 'STATE_TRANSITION',
           actor: 'SYSTEM',
@@ -926,7 +936,7 @@ export class TaskCoordinator {
         compiled
       );
 
-      this.budgetTracker.recordUsage(
+      await this.budgetTracker.recordUsageAsync(
         task.id,
         this.modelProvider.name,
         this.modelProvider.modelId,
@@ -971,21 +981,19 @@ export class TaskCoordinator {
         }
       }
 
-      const appendPlanAudit = () => {
-        this.auditRepo.appendEvent({
-          taskId: task.id,
-          eventType: 'PLAN_GENERATED',
-          actor: 'AGENT',
-          details: {
-            stepCount: planResult.steps.length,
-            steps: planResult.steps,
-            usage: planResult.usage,
-            injectedMemoriesCount: stagedInjections.length,
-            injectedMemoryIds: stagedInjections
-              .map((inj) => inj.memoryId)
-              .filter((id): id is string => id !== null && id !== undefined)
-          }
-        });
+      const planAuditPayload = {
+        taskId: task.id,
+        eventType: 'PLAN_GENERATED' as const,
+        actor: 'AGENT' as const,
+        details: {
+          stepCount: planResult.steps.length,
+          steps: planResult.steps,
+          usage: planResult.usage,
+          injectedMemoriesCount: stagedInjections.length,
+          injectedMemoryIds: stagedInjections
+            .map((inj) => inj.memoryId)
+            .filter((id): id is string => id !== null && id !== undefined)
+        }
       };
 
       if (this.taskRepo.isPostgres) {
@@ -1001,7 +1009,7 @@ export class TaskCoordinator {
         if (stagedInjections.length > 0 && this.memoryService && agentCaller) {
           await this.memoryService.recordTaskInjectionsBatchAsync(agentCaller, stagedInjections);
         }
-        appendPlanAudit();
+        await this.auditRepo.appendEventAsync(planAuditPayload);
       } else {
         // Persist plan steps, memory-injection provenance, and PLAN_GENERATED audit event atomically
         this.taskRepo.db.transaction(() => {
@@ -1017,7 +1025,7 @@ export class TaskCoordinator {
           if (stagedInjections.length > 0 && this.memoryService && agentCaller) {
             this.memoryService.recordTaskInjectionsBatch(agentCaller, stagedInjections);
           }
-          appendPlanAudit();
+          this.auditRepo.appendEvent(planAuditPayload);
         });
         steps = this.taskRepo.getStepsByTaskId(task.id);
       }
@@ -1160,7 +1168,7 @@ export class TaskCoordinator {
         durationMs: execResult.durationMs
       });
 
-      this.auditRepo.appendEvent({
+      await this.auditRepo.appendEventAsync({
         taskId: task.id,
         eventType: 'TOOL_EXECUTION_COMPLETED',
         actor: 'SYSTEM',
@@ -1212,7 +1220,7 @@ export class TaskCoordinator {
 
     if (verification.passed) {
       await this.taskRepo.updateStepStatusAsync(activeStep.id, 'VERIFIED');
-      this.auditRepo.appendEvent({
+      await this.auditRepo.appendEventAsync({
         taskId: task.id,
         eventType: 'EVIDENCE_VERIFIED',
         actor: 'SYSTEM',
@@ -1271,7 +1279,7 @@ export class TaskCoordinator {
       const nextRetry = failedStep.retryCount + 1;
       await this.taskRepo.updateStepStatusAsync(failedStep.id, 'PENDING', nextRetry);
 
-      this.auditRepo.appendEvent({
+      await this.auditRepo.appendEventAsync({
         taskId: task.id,
         eventType: 'RECOVERY_ATTEMPTED',
         actor: 'SYSTEM',
@@ -1289,7 +1297,7 @@ export class TaskCoordinator {
     // 2. Step retries exhausted: attempt Dynamic Replanning if enabled
     const taskMeta = task.metadataJson ? (JSON.parse(task.metadataJson) as Record<string, unknown>) : {};
     const dynamicReplanAllowed = Boolean(taskMeta.enableDynamicReplan ?? taskMeta.dynamicReplan ?? this.enableDynamicReplan);
-    const events = this.auditRepo.getEventsByTaskId(task.id);
+    const events = await this.auditRepo.getEventsByTaskIdAsync(task.id);
     const replansAttempted = events.filter((e) => e.eventType === 'DYNAMIC_REPLAN_ATTEMPTED').length;
 
     if (dynamicReplanAllowed && replansAttempted < this.maxReplans) {
@@ -1309,7 +1317,7 @@ Please generate an alternative plan to complete the goal without repeating the f
       try {
         const replanResult = await this.modelProvider.generatePlan(task.goal, availableTools, recoveryContext);
 
-        this.budgetTracker.recordUsage(
+        await this.budgetTracker.recordUsageAsync(
           task.id,
           this.modelProvider.name,
           this.modelProvider.modelId,
@@ -1343,7 +1351,7 @@ Please generate an alternative plan to complete the goal without repeating the f
             }))
           );
 
-          this.auditRepo.appendEvent({
+          await this.auditRepo.appendEventAsync({
             taskId: task.id,
             eventType: 'DYNAMIC_REPLAN_ATTEMPTED',
             actor: 'AGENT',
@@ -1395,7 +1403,7 @@ Please generate an alternative plan to complete the goal without repeating the f
         await this.compensationManager.compensate(task.id);
       } catch (err) {
         // Safe guard: compensation error must never hide the original workflow failure
-        this.auditRepo.appendEvent({
+        await this.auditRepo.appendEventAsync({
           taskId: task.id,
           eventType: 'COMPENSATION_EXECUTED',
           actor: 'SYSTEM',

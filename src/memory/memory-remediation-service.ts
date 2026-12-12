@@ -257,6 +257,26 @@ export class MemoryRemediationService {
   private systemTaskInitialized: boolean = false;
 
   constructor(options: MemoryRemediationServiceOptions) {
+    if (options.remediationRepo.isPostgres !== options.memoryRepo.isPostgres) {
+      throw new ValidationError(
+        'RemediationRepository and MemoryRepository must use the same storage backend.'
+      );
+    }
+    if (options.remediationRepo.isPostgres !== options.backgroundJobRepo.isPostgres) {
+      throw new ValidationError(
+        'RemediationRepository and BackgroundJobRepository must use the same storage backend.'
+      );
+    }
+    if (options.remediationRepo.isPostgres !== options.auditRepo.isPostgres) {
+      throw new ValidationError(
+        'RemediationRepository and AuditRepository must use the same storage backend.'
+      );
+    }
+    if (options.remediationRepo.isPostgres !== options.taskRepo.isPostgres) {
+      throw new ValidationError(
+        'RemediationRepository and TaskRepository must use the same storage backend.'
+      );
+    }
     this.memoryService = options.memoryService;
     this.memoryRepo = options.memoryRepo;
     this.evidenceVerifier = options.evidenceVerifier;
@@ -454,7 +474,7 @@ export class MemoryRemediationService {
   }> {
     const verified = this.verifyCaller(caller, 'READ');
     const scope: ScopeIdentifier = verified.scope;
-    const policy = this.remediationRepo.getApprovalPolicy(scope.scopeType, scope.scopeId);
+    const policy = await this.remediationRepo.getApprovalPolicyAsync(scope.scopeType, scope.scopeId);
 
     const maxItems = options.maxItems ?? 100;
     const staleAfterDays = options.staleAfterDays ?? 30;
@@ -485,7 +505,7 @@ export class MemoryRemediationService {
     }
 
     const trigger = options.trigger ?? (options.scheduleId ? 'SCHEDULED' : 'MANUAL');
-    const scanRun = this.remediationRepo.createScanRun({
+    const scanRun = await this.remediationRepo.createScanRunAsync({
       scheduleId: options.scheduleId ?? null,
       occurrenceId: options.occurrenceId ?? null,
       backgroundJobId: options.backgroundJobId ?? null,
@@ -498,7 +518,7 @@ export class MemoryRemediationService {
       startedAt: nowIso
     });
 
-    this.appendAudit(verified, 'PROACTIVE_SCAN_STARTED', {
+    await this.appendAuditAsync(verified, 'PROACTIVE_SCAN_STARTED', {
       scanRunId: scanRun.id,
       trigger,
       scheduleId: options.scheduleId ?? null,
@@ -920,7 +940,7 @@ export class MemoryRemediationService {
       };
 
       const finalizeWithReport = async (report: MemoryMaintenanceReport): Promise<ProactiveMonitorResult> => {
-        const finalizedRun = this.remediationRepo.finalizeScanRun({
+        const finalizedRun = await this.remediationRepo.finalizeScanRunAsync({
           scanRunId: scanRun.id,
           status: errors.length > 0 ? 'PARTIAL' : 'COMPLETED',
           scannedMemoriesCount: activeMemories.length,
@@ -936,7 +956,7 @@ export class MemoryRemediationService {
           durationMs: Math.max(0, Date.now() - startWallMs)
         });
 
-        this.appendAudit(verified, 'PROACTIVE_SCAN_COMPLETED', {
+        await this.appendAuditAsync(verified, 'PROACTIVE_SCAN_COMPLETED', {
           scanRunId: finalizedRun.id,
           scheduleId: options.scheduleId ?? null,
           status: finalizedRun.status,
@@ -987,7 +1007,7 @@ export class MemoryRemediationService {
       const isLeaseLoss = scanErr instanceof LeaseFencingError || (scanErr instanceof Error && scanErr.name === 'LeaseLostError');
 
       if (isLeaseLoss) {
-        this.appendAudit(verified, 'WORKER_LEASE_FENCING_REJECTED', {
+        await this.appendAuditAsync(verified, 'WORKER_LEASE_FENCING_REJECTED', {
           scanRunId: scanRun.id,
           scheduleId: options.scheduleId ?? null,
           workerId: options.workerId ?? null,
@@ -1008,7 +1028,7 @@ export class MemoryRemediationService {
           }
         });
       } else {
-        this.remediationRepo.finalizeScanRun({
+        await this.remediationRepo.finalizeScanRunAsync({
           scanRunId: scanRun.id,
           status: 'FAILED',
           scannedMemoriesCount: 0,
@@ -1023,7 +1043,7 @@ export class MemoryRemediationService {
           completedAt: completedIso,
           durationMs: Math.max(0, Date.now() - startWallMs)
         });
-        this.appendAudit(verified, 'PROACTIVE_SCAN_FAILED', {
+        await this.appendAuditAsync(verified, 'PROACTIVE_SCAN_FAILED', {
           scanRunId: scanRun.id,
           scheduleId: options.scheduleId ?? null,
           scopeType: scope.scopeType,
@@ -1664,6 +1684,7 @@ export class MemoryRemediationService {
     input: CreateRemediationProposalInput,
     now: Date = new Date()
   ): Promise<{ readonly proposal: RemediationProposal; readonly deduplicated: boolean }> {
+    await this.ensureAnchorTaskAsync();
     const verified = this.verifyCaller(caller, 'WRITE');
 
     if (!input || typeof input !== 'object') {
@@ -1854,7 +1875,7 @@ export class MemoryRemediationService {
     internalOpts: { readonly enforceMaxPendingLimit?: boolean } = {}
   ): Promise<{ readonly proposal: RemediationProposal; readonly deduplicated: boolean }> {
     const nowIso = now.toISOString();
-    const policy = this.remediationRepo.getApprovalPolicy(verifiedCaller.scope.scopeType, verifiedCaller.scope.scopeId);
+    const policy = await this.remediationRepo.getApprovalPolicyAsync(verifiedCaller.scope.scopeType, verifiedCaller.scope.scopeId);
     const expiresInMs = input.expiresInMs ?? policy.approvalExpirationMs;
     if (!Number.isInteger(expiresInMs) || expiresInMs < 100 || expiresInMs > 90 * 24 * 60 * 60_000) {
       throw new ValidationError('expiresInMs must be an integer between 100 and 7776000000.');
@@ -1869,7 +1890,7 @@ export class MemoryRemediationService {
     const expiresAt = new Date(now.getTime() + expiresInMs).toISOString();
     const contentHash = sha256Hex(memory.content);
 
-    const { proposal, deduplicated } = this.remediationRepo.createProposal({
+    const { proposal, deduplicated } = await this.remediationRepo.createProposalAsync({
       id: input.id,
       scopeType: verifiedCaller.scope.scopeType,
       scopeId: verifiedCaller.scope.scopeId,
@@ -1901,7 +1922,7 @@ export class MemoryRemediationService {
     });
 
     if (!deduplicated) {
-      this.appendAudit(verifiedCaller, 'MEMORY_REMEDIATION_DETECTED', {
+      await this.appendAuditAsync(verifiedCaller, 'MEMORY_REMEDIATION_DETECTED', {
         proposalId: proposal.id,
         findingType: proposal.findingType,
         targetMemoryId: proposal.targetMemoryId,
@@ -1909,7 +1930,7 @@ export class MemoryRemediationService {
         scopeType: proposal.scopeType,
         scopeId: proposal.scopeId
       });
-      this.appendAudit(verifiedCaller, 'MEMORY_REMEDIATION_PROPOSED', {
+      await this.appendAuditAsync(verifiedCaller, 'MEMORY_REMEDIATION_PROPOSED', {
         proposalId: proposal.id,
         actionType: proposal.actionType,
         targetMemoryId: proposal.targetMemoryId,
@@ -1948,7 +1969,7 @@ export class MemoryRemediationService {
           expiresAt: proposal.expiresAt
         }
       });
-      this.emitProposalUpdated(proposal);
+      await this.emitProposalUpdatedAsync(proposal);
     }
 
     return { proposal, deduplicated };
@@ -1975,12 +1996,51 @@ export class MemoryRemediationService {
     };
   }
 
+  public async getProposalAsync(
+    caller: CallerContext,
+    proposalId: string
+  ): Promise<{
+    readonly proposal: RemediationProposal;
+    readonly approval: RemediationApprovalRecord | null;
+    readonly history: readonly RemediationHistoryEvent[];
+  }> {
+    if (!this.remediationRepo.isPostgres) {
+      return this.getProposal(caller, proposalId);
+    }
+    const verified = this.verifyCaller(caller, 'READ');
+    const proposal = await this.remediationRepo.getProposalByIdAsync(proposalId);
+    if (!proposal) {
+      throw new RemediationNotFoundError(proposalId);
+    }
+    this.assertProposalScope(proposal, verified);
+    const [approval, history] = await Promise.all([
+      this.remediationRepo.getApprovalByProposalIdAsync(proposal.id),
+      this.remediationRepo.listHistoryEventsAsync(proposal.id)
+    ]);
+    return { proposal, approval, history };
+  }
+
   public listProposals(
     caller: CallerContext,
     filter: Omit<ListRemediationsFilter, 'scopeType' | 'scopeId'> = {}
   ): RemediationProposal[] {
     const verified = this.verifyCaller(caller, 'READ');
     return this.remediationRepo.listProposals({
+      ...filter,
+      scopeType: verified.scope.scopeType,
+      scopeId: verified.scope.scopeId
+    });
+  }
+
+  public async listProposalsAsync(
+    caller: CallerContext,
+    filter: Omit<ListRemediationsFilter, 'scopeType' | 'scopeId'> = {}
+  ): Promise<RemediationProposal[]> {
+    if (!this.remediationRepo.isPostgres) {
+      return this.listProposals(caller, filter);
+    }
+    const verified = this.verifyCaller(caller, 'READ');
+    return this.remediationRepo.listProposalsAsync({
       ...filter,
       scopeType: verified.scope.scopeType,
       scopeId: verified.scope.scopeId
@@ -1995,6 +2055,19 @@ export class MemoryRemediationService {
     }
     this.assertProposalScope(proposal, verified);
     return this.remediationRepo.listHistoryEvents(proposalId);
+  }
+
+  public async listHistoryAsync(caller: CallerContext, proposalId: string): Promise<RemediationHistoryEvent[]> {
+    if (!this.remediationRepo.isPostgres) {
+      return this.listHistory(caller, proposalId);
+    }
+    const verified = this.verifyCaller(caller, 'READ');
+    const proposal = await this.remediationRepo.getProposalByIdAsync(proposalId);
+    if (!proposal) {
+      throw new RemediationNotFoundError(proposalId);
+    }
+    this.assertProposalScope(proposal, verified);
+    return this.remediationRepo.listHistoryEventsAsync(proposalId);
   }
 
   /**
@@ -2153,23 +2226,128 @@ export class MemoryRemediationService {
     readonly job: BackgroundJob | null;
   }> {
     await this.ensureAnchorTaskAsync();
-    if (!this.backgroundJobRepo.isPostgres) {
+    if (!this.remediationRepo.isPostgres && !this.backgroundJobRepo.isPostgres) {
       return this.approveProposal(caller, principal, proposalId, decision, options);
     }
 
-    const res = this.approveProposal(caller, principal, proposalId, decision, {
-      ...options,
-      enqueueExecution: false
+    const verified = this.authorizer.verify(caller);
+    validateScope(verified.scope.scopeType, verified.scope.scopeId);
+
+    if (verified.actor !== 'USER') {
+      await this.appendAuditAsync(verified, 'MEMORY_ACCESS_DENIED', {
+        reason: 'NON_USER_REMEDIATION_APPROVAL_ATTEMPT',
+        proposalId,
+        actor: verified.actor
+      });
+      throw new SecurityViolationError(
+        `Only human USER callers may approve or reject remediation proposals (received actor='${verified.actor}').`,
+        'UNAUTHORIZED_APPROVAL',
+        { proposalId, actor: verified.actor }
+      );
+    }
+
+    const perms = verified.permissions instanceof Set
+      ? verified.permissions
+      : new Set(verified.permissions);
+    if (!perms.has('APPROVE')) {
+      await this.appendAuditAsync(verified, 'MEMORY_ACCESS_DENIED', {
+        reason: 'MISSING_APPROVE_PERMISSION',
+        proposalId
+      });
+      throw new SecurityViolationError(
+        `Caller '${verified.principalId ?? verified.actor}' lacks 'APPROVE' permission for remediation decision.`,
+        'PERMISSION_DENIED',
+        { proposalId }
+      );
+    }
+
+    if (decision !== 'APPROVED' && decision !== 'REJECTED') {
+      throw new ValidationError("Remediation decision must be 'APPROVED' or 'REJECTED'.");
+    }
+
+    const policy = await this.remediationRepo.getApprovalPolicyAsync(verified.scope.scopeType, verified.scope.scopeId);
+    const callerRole: RemediationApproverRole =
+      typeof principal === 'object' && principal !== null
+        ? (principal.role as RemediationApproverRole)
+        : perms.has('DELETE')
+          ? 'ADMIN'
+          : 'MEMBER';
+    if (!policy.authorizedApproverRoles.includes(callerRole)) {
+      await this.appendAuditAsync(verified, 'MEMORY_ACCESS_DENIED', {
+        reason: 'POLICY_APPROVER_ROLE_DENIED',
+        proposalId,
+        role: callerRole,
+        allowedRoles: policy.authorizedApproverRoles
+      });
+      throw new SecurityViolationError(
+        `Role '${callerRole}' is not authorized by scope approval policy to decide remediation proposals.`,
+        'PERMISSION_DENIED',
+        { proposalId, role: callerRole }
+      );
+    }
+    if (decision === 'APPROVED' && policy.requireReasonOnApprove && (!options.reason || options.reason.trim() === '')) {
+      throw new ValidationError('Scope approval policy requires a non-empty reason when approving.');
+    }
+    if (decision === 'REJECTED' && policy.requireReasonOnReject && (!options.reason || options.reason.trim() === '')) {
+      throw new ValidationError('Scope approval policy requires a non-empty reason when rejecting.');
+    }
+
+    const existing = await this.remediationRepo.getProposalByIdAsync(proposalId);
+    if (!existing) {
+      throw new RemediationNotFoundError(proposalId);
+    }
+    this.assertProposalScope(existing, verified);
+
+    const decidedBy = typeof principal === 'string' ? principal : principal.principalId;
+    const now = options.now ?? new Date();
+    const nowIso = now.toISOString();
+
+    const { proposal, approval } = await this.remediationRepo.recordApprovalDecisionAsync({
+      proposalId,
+      decision,
+      decidedBy,
+      reason: options.reason,
+      nowIso
     });
+
+    await this.appendAuditAsync(
+      verified,
+      decision === 'APPROVED' ? 'MEMORY_REMEDIATION_APPROVED' : 'MEMORY_REMEDIATION_REJECTED',
+      {
+        proposalId: proposal.id,
+        actionType: proposal.actionType,
+        targetMemoryId: proposal.targetMemoryId,
+        decision,
+        decidedBy,
+        boundProposalDigest: approval.boundProposalDigest,
+        scopeType: proposal.scopeType,
+        scopeId: proposal.scopeId
+      }
+    );
+
     let job: BackgroundJob | null = null;
     if (decision === 'APPROVED' && (options.enqueueExecution ?? true)) {
-      const verified = this.authorizer.verify(caller);
-      const now = options.now ?? new Date();
-      job = await this.enqueueExecutionJobInternalAsync(verified, res.proposal, now);
-      this.remediationRepo.linkBackgroundJob(res.proposal.id, job.id, now.toISOString());
+      job = await this.enqueueExecutionJobInternalAsync(verified, proposal, now);
+      await this.remediationRepo.linkBackgroundJobAsync(proposal.id, job.id, nowIso);
     }
-    const updatedProposal = this.remediationRepo.getProposalById(res.proposal.id)!;
-    return { proposal: updatedProposal, approval: res.approval, job };
+
+    const updatedProposal = (await this.remediationRepo.getProposalByIdAsync(proposal.id))!;
+    await this.eventBus?.emitAsync({
+      type: decision === 'APPROVED' ? 'remediation.approved' : 'remediation.rejected',
+      scope: { scopeType: updatedProposal.scopeType, scopeId: updatedProposal.scopeId },
+      scheduleId: updatedProposal.scheduleId ?? undefined,
+      data: {
+        proposalId: updatedProposal.id,
+        actionType: updatedProposal.actionType,
+        targetMemoryId: updatedProposal.targetMemoryId,
+        decision,
+        decidedBy,
+        status: updatedProposal.status,
+        reason: options.reason ?? null
+      }
+    });
+    await this.emitProposalUpdatedAsync(updatedProposal);
+    return { proposal: updatedProposal, approval, job };
   }
 
   /**
@@ -2261,7 +2439,7 @@ export class MemoryRemediationService {
     now: Date = new Date()
   ): Promise<BatchApproveRemediationResult> {
     await this.ensureAnchorTaskAsync();
-    if (!this.backgroundJobRepo.isPostgres) {
+    if (!this.remediationRepo.isPostgres && !this.backgroundJobRepo.isPostgres) {
       return this.approveProposalsBatch(caller, principal, input, now);
     }
 
@@ -2276,7 +2454,7 @@ export class MemoryRemediationService {
       throw new ValidationError('proposalIds must be a non-empty array of remediation proposal IDs.');
     }
 
-    const policy = this.remediationRepo.getApprovalPolicy(verified.scope.scopeType, verified.scope.scopeId);
+    const policy = await this.remediationRepo.getApprovalPolicyAsync(verified.scope.scopeType, verified.scope.scopeId);
     if (input.proposalIds.length > policy.maxBatchApproveSize) {
       throw new ValidationError(
         `Batch size (${input.proposalIds.length}) exceeds scope policy maxBatchApproveSize (${policy.maxBatchApproveSize}).`
@@ -2319,7 +2497,7 @@ export class MemoryRemediationService {
       }
     }
 
-    this.appendAudit(verified, 'REMEDIATION_BATCH_DECIDED', {
+    await this.appendAuditAsync(verified, 'REMEDIATION_BATCH_DECIDED', {
       decision: input.decision,
       totalRequested: uniqueIds.length,
       succeededCount,
@@ -2345,12 +2523,35 @@ export class MemoryRemediationService {
     return this.listProposals(caller, { status: 'AWAITING_APPROVAL', limit, offset });
   }
 
+  public async listPendingApprovalsAsync(
+    caller: CallerContext,
+    limit: number = 50,
+    offset: number = 0
+  ): Promise<RemediationProposal[]> {
+    return this.listProposalsAsync(caller, { status: 'AWAITING_APPROVAL', limit, offset });
+  }
+
   public listScanRuns(
     caller: CallerContext,
     filter: Omit<ListProactiveScanRunsFilter, 'scopeType' | 'scopeId'> = {}
   ): ProactiveScanRun[] {
     const verified = this.verifyCaller(caller, 'READ');
     return this.remediationRepo.listScanRuns({
+      ...filter,
+      scopeType: verified.scope.scopeType,
+      scopeId: verified.scope.scopeId
+    });
+  }
+
+  public async listScanRunsAsync(
+    caller: CallerContext,
+    filter: Omit<ListProactiveScanRunsFilter, 'scopeType' | 'scopeId'> = {}
+  ): Promise<ProactiveScanRun[]> {
+    if (!this.remediationRepo.isPostgres) {
+      return this.listScanRuns(caller, filter);
+    }
+    const verified = this.verifyCaller(caller, 'READ');
+    return this.remediationRepo.listScanRunsAsync({
       ...filter,
       scopeType: verified.scope.scopeType,
       scopeId: verified.scope.scopeId
@@ -2372,9 +2573,35 @@ export class MemoryRemediationService {
     return scanRun;
   }
 
+  public async getScanRunAsync(caller: CallerContext, scanRunId: string): Promise<ProactiveScanRun> {
+    if (!this.remediationRepo.isPostgres) {
+      return this.getScanRun(caller, scanRunId);
+    }
+    const verified = this.verifyCaller(caller, 'READ');
+    const scanRun = await this.remediationRepo.getScanRunByIdAsync(scanRunId);
+    if (!scanRun) {
+      throw new RemediationNotFoundError(scanRunId);
+    }
+    if (scanRun.scopeType !== verified.scope.scopeType || scanRun.scopeId !== verified.scope.scopeId) {
+      throw new SecurityViolationError(
+        `Scan run '${scanRunId}' belongs to scope '${scanRun.scopeType}:${scanRun.scopeId}', not caller scope '${verified.scope.scopeType}:${verified.scope.scopeId}'.`,
+        'MEMORY_SCOPE_VIOLATION'
+      );
+    }
+    return scanRun;
+  }
+
   public getApprovalPolicy(caller: CallerContext): RemediationApprovalPolicy {
     const verified = this.verifyCaller(caller, 'READ');
     return this.remediationRepo.getApprovalPolicy(verified.scope.scopeType, verified.scope.scopeId);
+  }
+
+  public async getApprovalPolicyAsync(caller: CallerContext): Promise<RemediationApprovalPolicy> {
+    if (!this.remediationRepo.isPostgres) {
+      return this.getApprovalPolicy(caller);
+    }
+    const verified = this.verifyCaller(caller, 'READ');
+    return this.remediationRepo.getApprovalPolicyAsync(verified.scope.scopeType, verified.scope.scopeId);
   }
 
   public listApprovalPolicyHistory(
@@ -2391,12 +2618,28 @@ export class MemoryRemediationService {
     );
   }
 
-  public updateApprovalPolicy(
+  public async listApprovalPolicyHistoryAsync(
+    caller: CallerContext,
+    limit: number = 50,
+    offset: number = 0
+  ): Promise<RemediationPolicyEvent[]> {
+    if (!this.remediationRepo.isPostgres) {
+      return this.listApprovalPolicyHistory(caller, limit, offset);
+    }
+    const verified = this.verifyCaller(caller, 'READ');
+    return this.remediationRepo.listApprovalPolicyHistoryAsync(
+      verified.scope.scopeType,
+      verified.scope.scopeId,
+      limit,
+      offset
+    );
+  }
+
+  private validateUpdatePolicyRequest(
     caller: CallerContext,
     principal: AuthenticatedPrincipal | string,
-    updates: UpdateRemediationPolicyInput,
-    now: Date = new Date()
-  ): { readonly policy: RemediationApprovalPolicy; readonly event: RemediationPolicyEvent } {
+    updates: UpdateRemediationPolicyInput
+  ): { readonly verified: CallerContext; readonly changedBy: string } {
     const verified = this.verifyCaller(caller, 'APPROVE');
     if (verified.actor !== 'USER') {
       throw new SecurityViolationError(
@@ -2457,6 +2700,16 @@ export class MemoryRemediationService {
     }
 
     const changedBy = typeof principal === 'string' ? principal : principal.principalId;
+    return { verified, changedBy };
+  }
+
+  public updateApprovalPolicy(
+    caller: CallerContext,
+    principal: AuthenticatedPrincipal | string,
+    updates: UpdateRemediationPolicyInput,
+    now: Date = new Date()
+  ): { readonly policy: RemediationApprovalPolicy; readonly event: RemediationPolicyEvent } {
+    const { verified, changedBy } = this.validateUpdatePolicyRequest(caller, principal, updates);
     const nowIso = now.toISOString();
     const res = this.remediationRepo.upsertApprovalPolicy({
       scopeType: verified.scope.scopeType,
@@ -2473,6 +2726,45 @@ export class MemoryRemediationService {
       reason: res.policy.reason
     });
     this.eventBus?.emit({
+      type: 'remediation.policy_updated',
+      scope: verified.scope,
+      data: {
+        policy: res.policy,
+        changedBy,
+        reason: res.policy.reason
+      }
+    });
+
+    return res;
+  }
+
+  public async updateApprovalPolicyAsync(
+    caller: CallerContext,
+    principal: AuthenticatedPrincipal | string,
+    updates: UpdateRemediationPolicyInput,
+    now: Date = new Date()
+  ): Promise<{ readonly policy: RemediationApprovalPolicy; readonly event: RemediationPolicyEvent }> {
+    if (!this.remediationRepo.isPostgres) {
+      return this.updateApprovalPolicy(caller, principal, updates, now);
+    }
+    await this.ensureAnchorTaskAsync();
+    const { verified, changedBy } = this.validateUpdatePolicyRequest(caller, principal, updates);
+    const nowIso = now.toISOString();
+    const res = await this.remediationRepo.upsertApprovalPolicyAsync({
+      scopeType: verified.scope.scopeType,
+      scopeId: verified.scope.scopeId,
+      updates,
+      changedBy,
+      nowIso
+    });
+
+    await this.appendAuditAsync(verified, 'REMEDIATION_POLICY_UPDATED', {
+      scopeType: res.policy.scopeType,
+      scopeId: res.policy.scopeId,
+      changedBy,
+      reason: res.policy.reason
+    });
+    await this.eventBus?.emitAsync({
       type: 'remediation.policy_updated',
       scope: verified.scope,
       data: {
@@ -2646,12 +2938,13 @@ export class MemoryRemediationService {
       readonly now?: Date;
     } = {}
   ): Promise<RemediationMaintenanceRun> {
-    if (this.leaseAdapter.isLocalSqlite) {
+    await this.ensureAnchorTaskAsync();
+    if (this.leaseAdapter.isLocalSqlite && !this.remediationRepo.isPostgres) {
       return this.runRemediationMaintenance(caller, options);
     }
     const verified = this.verifyCaller(caller, 'WRITE');
     const scope = verified.scope;
-    const policy = this.remediationRepo.getApprovalPolicy(scope.scopeType, scope.scopeId);
+    const policy = await this.remediationRepo.getApprovalPolicyAsync(scope.scopeType, scope.scopeId);
     const config = validateRemediationMaintenanceConfig(options.config);
     const now = options.now ?? new Date();
     const startWallMs = Date.now();
@@ -2717,7 +3010,7 @@ export class MemoryRemediationService {
 
       if (config.expireStaleProposals ?? true) {
         await assertMaintLease();
-        const expiredRes = this.runMaintenanceExpireProposalsStep(verified, scope, currentNowIso());
+        const expiredRes = await this.runMaintenanceExpireProposalsStepAsync(verified, scope, currentNowIso());
         expiredProposalsCount = expiredRes.expiredProposalsCount;
         expiredApprovalsCount = expiredRes.expiredApprovalsCount;
       }
@@ -2752,7 +3045,7 @@ export class MemoryRemediationService {
       }
 
       await assertMaintLease();
-      return this.recordCompletedMaintenanceRun(verified, scope, {
+      return await this.recordCompletedMaintenanceRunAsync(verified, scope, {
         scheduleId: options.scheduleId ?? null,
         backgroundJobId: options.backgroundJobId ?? null,
         workerId,
@@ -2799,6 +3092,39 @@ export class MemoryRemediationService {
       });
       for (const p of expiredProposals) {
         this.eventBus?.emit({
+          type: 'remediation.expired',
+          scope,
+          scheduleId: p.scheduleId ?? undefined,
+          data: {
+            proposalId: p.id,
+            targetMemoryId: p.targetMemoryId,
+            actionType: p.actionType,
+            expiresAt: p.expiresAt,
+            status: 'EXPIRED'
+          }
+        });
+      }
+    }
+    return { expiredProposalsCount: expiredProposals.length, expiredApprovalsCount };
+  }
+
+  private async runMaintenanceExpireProposalsStepAsync(
+    verified: CallerContext,
+    scope: ScopeIdentifier,
+    nowIso: string
+  ): Promise<{ readonly expiredProposalsCount: number; readonly expiredApprovalsCount: number }> {
+    const { expiredProposals, expiredApprovalsCount } =
+      await this.remediationRepo.expireStaleProposalsAndApprovalsAsync(nowIso, scope);
+    if (expiredProposals.length > 0) {
+      await this.appendAuditAsync(verified, 'REMEDIATION_PROPOSALS_EXPIRED', {
+        scopeType: scope.scopeType,
+        scopeId: scope.scopeId,
+        expiredProposalsCount: expiredProposals.length,
+        expiredApprovalsCount,
+        proposalIds: expiredProposals.map((p) => p.id)
+      });
+      for (const p of expiredProposals) {
+        await this.eventBus?.emitAsync({
           type: 'remediation.expired',
           scope,
           scheduleId: p.scheduleId ?? undefined,
@@ -2864,7 +3190,7 @@ export class MemoryRemediationService {
     const retriedJobsCount = scopedReclaimed.filter((j) => j.status === 'RETRYING').length;
     const abandonTimeoutMs = config.executionAbandonmentTimeoutMs ?? 60_000;
     const staleBeforeIso = new Date(now.getTime() - abandonTimeoutMs).toISOString();
-    const recovered = this.remediationRepo.recoverAbandonedExecutions({
+    const recovered = await this.remediationRepo.recoverAbandonedExecutionsAsync({
       scopeType: scope.scopeType,
       scopeId: scope.scopeId,
       staleBeforeIso,
@@ -2874,7 +3200,7 @@ export class MemoryRemediationService {
       if (rec.status === 'RETRYING') {
         try {
           const retryJob = await this.enqueueExecutionJobInternalAsync(verified, rec, now);
-          this.remediationRepo.linkBackgroundJob(rec.id, retryJob.id, nowIso);
+          await this.remediationRepo.linkBackgroundJobAsync(rec.id, retryJob.id, nowIso);
         } catch (enqErr) {
           errors.push(`enqueueRetry(${rec.id}): ${enqErr instanceof Error ? enqErr.message : String(enqErr)}`);
         }
@@ -2973,6 +3299,77 @@ export class MemoryRemediationService {
     return run;
   }
 
+  private async recordCompletedMaintenanceRunAsync(
+    verified: CallerContext,
+    scope: ScopeIdentifier,
+    params: {
+      readonly scheduleId: string | null;
+      readonly backgroundJobId: string | null;
+      readonly workerId: string;
+      readonly fencingToken: number;
+      readonly expiredProposalsCount: number;
+      readonly expiredApprovalsCount: number;
+      readonly abandonedExecutionsRecoveredCount: number;
+      readonly retriedJobsCount: number;
+      readonly permanentlyFailedJobsCount: number;
+      readonly cleanedLeasesCount: number;
+      readonly errors: string[];
+      readonly startedIso: string;
+      readonly completedIso: string;
+      readonly durationMs: number;
+    }
+  ): Promise<RemediationMaintenanceRun> {
+    const run = await this.remediationRepo.createMaintenanceRunAsync({
+      scheduleId: params.scheduleId,
+      backgroundJobId: params.backgroundJobId,
+      scopeType: scope.scopeType,
+      scopeId: scope.scopeId,
+      status: params.errors.length > 0 ? 'PARTIAL' : 'COMPLETED',
+      workerId: params.workerId,
+      fencingToken: params.fencingToken,
+      expiredProposalsCount: params.expiredProposalsCount,
+      expiredApprovalsCount: params.expiredApprovalsCount,
+      abandonedExecutionsRecoveredCount: params.abandonedExecutionsRecoveredCount,
+      retriedJobsCount: params.retriedJobsCount,
+      permanentlyFailedJobsCount: params.permanentlyFailedJobsCount,
+      cleanedLeasesCount: params.cleanedLeasesCount,
+      errors: params.errors,
+      startedAt: params.startedIso,
+      completedAt: params.completedIso,
+      durationMs: params.durationMs
+    });
+
+    await this.appendAuditAsync(verified, 'REMEDIATION_MAINTENANCE_COMPLETED', {
+      maintenanceRunId: run.id,
+      scopeType: scope.scopeType,
+      scopeId: scope.scopeId,
+      expiredProposalsCount: params.expiredProposalsCount,
+      expiredApprovalsCount: params.expiredApprovalsCount,
+      abandonedExecutionsRecoveredCount: params.abandonedExecutionsRecoveredCount,
+      retriedJobsCount: params.retriedJobsCount,
+      permanentlyFailedJobsCount: params.permanentlyFailedJobsCount,
+      cleanedLeasesCount: params.cleanedLeasesCount
+    });
+
+    await this.eventBus?.emitAsync({
+      type: 'remediation.maintenance_completed',
+      scope,
+      scheduleId: params.scheduleId ?? undefined,
+      data: {
+        maintenanceRunId: run.id,
+        expiredProposalsCount: params.expiredProposalsCount,
+        expiredApprovalsCount: params.expiredApprovalsCount,
+        abandonedExecutionsRecoveredCount: params.abandonedExecutionsRecoveredCount,
+        retriedJobsCount: params.retriedJobsCount,
+        permanentlyFailedJobsCount: params.permanentlyFailedJobsCount,
+        cleanedLeasesCount: params.cleanedLeasesCount,
+        durationMs: run.durationMs
+      }
+    });
+
+    return run;
+  }
+
   public listMaintenanceRuns(
     caller: CallerContext,
     filter: Omit<ListRemediationMaintenanceRunsFilter, 'scopeType' | 'scopeId'> = {}
@@ -2985,9 +3382,32 @@ export class MemoryRemediationService {
     });
   }
 
+  public async listMaintenanceRunsAsync(
+    caller: CallerContext,
+    filter: Omit<ListRemediationMaintenanceRunsFilter, 'scopeType' | 'scopeId'> = {}
+  ): Promise<RemediationMaintenanceRun[]> {
+    if (!this.remediationRepo.isPostgres) {
+      return this.listMaintenanceRuns(caller, filter);
+    }
+    const verified = this.verifyCaller(caller, 'READ');
+    return this.remediationRepo.listMaintenanceRunsAsync({
+      ...filter,
+      scopeType: verified.scope.scopeType,
+      scopeId: verified.scope.scopeId
+    });
+  }
+
   public getMetrics(caller: CallerContext): RemediationMetricsSummary {
     const verified = this.verifyCaller(caller, 'READ');
     return this.remediationRepo.getMetrics(verified.scope.scopeType, verified.scope.scopeId);
+  }
+
+  public async getMetricsAsync(caller: CallerContext): Promise<RemediationMetricsSummary> {
+    if (!this.remediationRepo.isPostgres) {
+      return this.getMetrics(caller);
+    }
+    const verified = this.verifyCaller(caller, 'READ');
+    return this.remediationRepo.getMetricsAsync(verified.scope.scopeType, verified.scope.scopeId);
   }
 
   public cancelProposal(
@@ -3038,12 +3458,12 @@ export class MemoryRemediationService {
     now: Date = new Date()
   ): Promise<RemediationProposal> {
     await this.ensureAnchorTaskAsync();
-    if (!this.backgroundJobRepo.isPostgres) {
+    if (!this.remediationRepo.isPostgres && !this.backgroundJobRepo.isPostgres) {
       return this.cancelProposal(caller, proposalId, reason, now);
     }
 
     const verified = this.verifyCaller(caller, 'WRITE');
-    const existing = this.remediationRepo.getProposalById(proposalId);
+    const existing = await this.remediationRepo.getProposalByIdAsync(proposalId);
     if (!existing) {
       throw new RemediationNotFoundError(proposalId);
     }
@@ -3051,7 +3471,7 @@ export class MemoryRemediationService {
     this.assertOwnershipOrAdmin(existing, verified, 'cancel');
 
     const nowIso = now.toISOString();
-    const updated = this.remediationRepo.cancelProposal(
+    const updated = await this.remediationRepo.cancelProposalAsync(
       proposalId,
       verified.principalId ?? verified.actor,
       reason,
@@ -3064,13 +3484,13 @@ export class MemoryRemediationService {
       }
     }
 
-    this.appendAudit(verified, 'MEMORY_REMEDIATION_CANCELLED', {
+    await this.appendAuditAsync(verified, 'MEMORY_REMEDIATION_CANCELLED', {
       proposalId: updated.id,
       reason,
       scopeType: updated.scopeType,
       scopeId: updated.scopeId
     });
-    this.emitProposalUpdated(updated);
+    await this.emitProposalUpdatedAsync(updated);
     return updated;
   }
 
@@ -3106,7 +3526,7 @@ export class MemoryRemediationService {
   ): Promise<BackgroundJob> {
     await this.ensureAnchorTaskAsync();
     const verified = this.verifyCaller(caller, 'WRITE');
-    const proposal = this.remediationRepo.getProposalById(proposalId);
+    const proposal = await this.remediationRepo.getProposalByIdAsync(proposalId);
     if (!proposal) {
       throw new RemediationNotFoundError(proposalId);
     }
@@ -3118,7 +3538,7 @@ export class MemoryRemediationService {
       );
     }
     const job = await this.enqueueExecutionJobInternalAsync(verified, proposal, now);
-    this.remediationRepo.linkBackgroundJob(proposal.id, job.id, now.toISOString());
+    await this.remediationRepo.linkBackgroundJobAsync(proposal.id, job.id, now.toISOString());
     return job;
   }
 
@@ -3198,13 +3618,14 @@ export class MemoryRemediationService {
       readonly now?: Date;
     }
   ): Promise<RemediationProposal> {
+    await this.ensureAnchorTaskAsync();
     const now = options.now ?? new Date();
     const startWallMs = Date.now();
     const nowIso = now.toISOString();
     const currentNowIso = (): string =>
       new Date(now.getTime() + Math.max(0, Date.now() - startWallMs)).toISOString();
 
-    const { proposal, approval } = this.remediationRepo.verifyAndBeginExecution(
+    const { proposal, approval } = await this.remediationRepo.verifyAndBeginExecutionAsync(
       proposalId,
       options.workerId,
       nowIso
@@ -3284,7 +3705,7 @@ export class MemoryRemediationService {
         });
       }
 
-      const completed = this.remediationRepo.completeExecution({
+      const completed = await this.remediationRepo.completeExecutionAsync({
         proposalId: proposal.id,
         approvalId: approval.id,
         jobId: options.jobId ?? null,
@@ -3293,7 +3714,7 @@ export class MemoryRemediationService {
         nowIso: currentNowIso()
       });
 
-      this.appendAudit(
+      await this.appendAuditAsync(
         this.hostAuthority.authorizeSystem({ scope, principalId: approval.decidedBy }),
         'MEMORY_REMEDIATION_EXECUTED',
         {
@@ -3307,7 +3728,7 @@ export class MemoryRemediationService {
         }
       );
 
-      this.eventBus?.emit({
+      await this.eventBus?.emitAsync({
         type: 'remediation.completed',
         scope,
         scheduleId: completed.scheduleId ?? undefined,
@@ -3318,7 +3739,7 @@ export class MemoryRemediationService {
           status: completed.status
         }
       });
-      this.emitProposalUpdated(completed);
+      await this.emitProposalUpdatedAsync(completed);
       return completed;
     } catch (err) {
       const msg = defaultSecretScrubber.scrub(err instanceof Error ? err.message : String(err));
@@ -3326,7 +3747,7 @@ export class MemoryRemediationService {
 
       // Re-throw lease loss immediately without mutating proposal state under stale lease!
       if (err instanceof Error && err.name === 'LeaseFencingError') {
-        this.appendAudit(
+        await this.appendAuditAsync(
           this.hostAuthority.authorizeSystem({ scope }),
           'WORKER_LEASE_FENCING_REJECTED',
           {
@@ -3338,7 +3759,7 @@ export class MemoryRemediationService {
             reason: msg
           }
         );
-        this.eventBus?.emit({
+        await this.eventBus?.emitAsync({
           type: 'worker.lease_lost',
           scope,
           scheduleId: proposal.scheduleId ?? undefined,
@@ -3353,14 +3774,14 @@ export class MemoryRemediationService {
       }
 
       if (err instanceof NonRetryableRemediationError) {
-        const failed = this.remediationRepo.failExecution({
+        const failed = await this.remediationRepo.failExecutionAsync({
           proposalId: proposal.id,
           actor: options.workerId,
           failureCategory: err.category,
           errorSummary: msg,
           nowIso: endIso
         });
-        this.eventBus?.emit({
+        await this.eventBus?.emitAsync({
           type: 'remediation.failed',
           scope,
           scheduleId: failed.scheduleId ?? undefined,
@@ -3372,13 +3793,13 @@ export class MemoryRemediationService {
             error: msg
           }
         });
-        this.emitProposalUpdated(failed);
+        await this.emitProposalUpdatedAsync(failed);
         throw err;
       }
 
       if (proposal.attemptCount <= proposal.maxRetries) {
         const delayMs = computeExponentialBackoffMs(proposal.attemptCount, 500, 30_000);
-        const retrying = this.remediationRepo.scheduleRetryExecution({
+        const retrying = await this.remediationRepo.scheduleRetryExecutionAsync({
           proposalId: proposal.id,
           actor: options.workerId,
           failureCategory: 'TRANSIENT',
@@ -3386,16 +3807,16 @@ export class MemoryRemediationService {
           nextRetryAt: new Date(now.getTime() + delayMs).toISOString(),
           nowIso: endIso
         });
-        this.emitProposalUpdated(retrying);
+        await this.emitProposalUpdatedAsync(retrying);
       } else {
-        const failed = this.remediationRepo.failExecution({
+        const failed = await this.remediationRepo.failExecutionAsync({
           proposalId: proposal.id,
           actor: options.workerId,
           failureCategory: 'PERMANENT',
           errorSummary: msg,
           nowIso: endIso
         });
-        this.eventBus?.emit({
+        await this.eventBus?.emitAsync({
           type: 'remediation.failed',
           scope,
           scheduleId: failed.scheduleId ?? undefined,
@@ -3407,7 +3828,7 @@ export class MemoryRemediationService {
             error: msg
           }
         });
-        this.emitProposalUpdated(failed);
+        await this.emitProposalUpdatedAsync(failed);
       }
       throw err;
     }
@@ -3903,6 +4324,14 @@ export class MemoryRemediationService {
     });
   }
 
+  private async emitProposalUpdatedAsync(proposal: RemediationProposal): Promise<void> {
+    await this.eventBus?.emitAsync({
+      type: 'remediation.updated',
+      scope: { scopeType: proposal.scopeType, scopeId: proposal.scopeId },
+      data: { proposal }
+    });
+  }
+
   private appendAudit(
     caller: CallerContext,
     eventType:
@@ -3927,6 +4356,37 @@ export class MemoryRemediationService {
   ): void {
     const taskId = caller.taskId ?? this.getOrCreateAnchorTaskId();
     this.auditRepo.appendEvent({
+      taskId,
+      eventType,
+      actor: caller.actor === 'SYSTEM' ? 'SYSTEM' : caller.actor === 'AGENT' ? 'AGENT' : 'USER',
+      details
+    });
+  }
+
+  private async appendAuditAsync(
+    caller: CallerContext,
+    eventType:
+      | 'MEMORY_REMEDIATION_DETECTED'
+      | 'MEMORY_REMEDIATION_PROPOSED'
+      | 'MEMORY_REMEDIATION_APPROVED'
+      | 'MEMORY_REMEDIATION_REJECTED'
+      | 'MEMORY_REMEDIATION_EXECUTED'
+      | 'MEMORY_REMEDIATION_FAILED'
+      | 'MEMORY_REMEDIATION_CANCELLED'
+      | 'MEMORY_REMEDIATION_EXPIRED'
+      | 'PROACTIVE_SCAN_STARTED'
+      | 'PROACTIVE_SCAN_COMPLETED'
+      | 'PROACTIVE_SCAN_FAILED'
+      | 'REMEDIATION_POLICY_UPDATED'
+      | 'REMEDIATION_PROPOSALS_EXPIRED'
+      | 'REMEDIATION_MAINTENANCE_COMPLETED'
+      | 'REMEDIATION_BATCH_DECIDED'
+      | 'WORKER_LEASE_FENCING_REJECTED'
+      | 'MEMORY_ACCESS_DENIED',
+    details: Record<string, unknown>
+  ): Promise<void> {
+    const taskId = caller.taskId ?? (await this.ensureAnchorTaskAsync());
+    await this.auditRepo.appendEventAsync({
       taskId,
       eventType,
       actor: caller.actor === 'SYSTEM' ? 'SYSTEM' : caller.actor === 'AGENT' ? 'AGENT' : 'USER',

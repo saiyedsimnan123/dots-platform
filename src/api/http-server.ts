@@ -909,7 +909,7 @@ export class DotsHttpServer {
     // --- Schedules ---
     if (method === 'POST' && pathname === '/api/schedules') {
       const body = await this.readJsonObject(req);
-      const schedule = this.runtime.createSchedule(caller, body as unknown as CreateScheduleInput);
+      const schedule = await this.runtime.createScheduleAsync(caller, body as unknown as CreateScheduleInput);
       this.sendJson(res, 201, { schedule });
       return;
     }
@@ -919,7 +919,7 @@ export class DotsHttpServer {
       const jobKind = (url.searchParams.get('jobKind')?.trim() || undefined) as BackgroundJobKind | undefined;
       const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
       const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
-      const schedules = this.runtime.listSchedules(caller, { status, jobKind, limit, offset });
+      const schedules = await this.runtime.listSchedulesAsync(caller, { status, jobKind, limit, offset });
       this.sendJson(res, 200, { schedules });
       return;
     }
@@ -927,7 +927,7 @@ export class DotsHttpServer {
     match = /^\/api\/schedules\/([^/]+)$/.exec(pathname);
     if (match && method === 'GET') {
       const scheduleId = decodePathParam(match[1]!);
-      const schedule = this.runtime.getSchedule(caller, scheduleId);
+      const schedule = await this.runtime.getScheduleAsync(caller, scheduleId);
       this.sendJson(res, 200, { schedule });
       return;
     }
@@ -935,7 +935,7 @@ export class DotsHttpServer {
     if (match && method === 'PATCH') {
       const scheduleId = decodePathParam(match[1]!);
       const body = await this.readJsonObject(req);
-      const schedule = this.runtime.updateSchedule(caller, scheduleId, body as unknown as UpdateScheduleInput);
+      const schedule = await this.runtime.updateScheduleAsync(caller, scheduleId, body as unknown as UpdateScheduleInput);
       this.sendJson(res, 200, { schedule });
       return;
     }
@@ -945,7 +945,7 @@ export class DotsHttpServer {
       const scheduleId = decodePathParam(match[1]!);
       const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit') ?? 50;
       const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset') ?? 0;
-      const occurrences = this.runtime.listScheduleOccurrences(caller, scheduleId, limit, offset);
+      const occurrences = await this.runtime.listScheduleOccurrencesAsync(caller, scheduleId, limit, offset);
       this.sendJson(res, 200, { occurrences });
       return;
     }
@@ -955,7 +955,7 @@ export class DotsHttpServer {
       const body = await this.readOptionalJsonObject(req);
       const scheduleId = decodePathParam(match[1]!);
       const reason = typeof body.reason === 'string' ? body.reason : undefined;
-      const schedule = this.runtime.pauseSchedule(caller, scheduleId, reason);
+      const schedule = await this.runtime.pauseScheduleAsync(caller, scheduleId, reason);
       this.sendJson(res, 200, { schedule });
       return;
     }
@@ -964,7 +964,7 @@ export class DotsHttpServer {
     if (match && method === 'POST') {
       await this.readOptionalJsonObject(req);
       const scheduleId = decodePathParam(match[1]!);
-      const schedule = this.runtime.resumeSchedule(caller, scheduleId);
+      const schedule = await this.runtime.resumeScheduleAsync(caller, scheduleId);
       this.sendJson(res, 200, { schedule });
       return;
     }
@@ -982,7 +982,7 @@ export class DotsHttpServer {
     if (match && method === 'POST') {
       await this.readOptionalJsonObject(req);
       const scheduleId = decodePathParam(match[1]!);
-      const schedule = this.runtime.activateSchedule(caller, scheduleId);
+      const schedule = await this.runtime.activateScheduleAsync(caller, scheduleId);
       this.sendJson(res, 200, { schedule });
       return;
     }
@@ -992,7 +992,7 @@ export class DotsHttpServer {
       const body = await this.readOptionalJsonObject(req);
       const scheduleId = decodePathParam(match[1]!);
       const reason = typeof body.reason === 'string' ? body.reason : undefined;
-      const schedule = this.runtime.deactivateSchedule(caller, scheduleId, reason);
+      const schedule = await this.runtime.deactivateScheduleAsync(caller, scheduleId, reason);
       this.sendJson(res, 200, { schedule });
       return;
     }
@@ -1151,7 +1151,7 @@ export class DotsHttpServer {
       const targetMemoryId = url.searchParams.get('targetMemoryId')?.trim() || undefined;
       const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
       const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
-      const remediations = this.runtime.listRemediations(caller, {
+      const remediations = await this.runtime.listRemediationsAsync(caller, {
         status,
         findingType,
         actionType,
@@ -1200,7 +1200,7 @@ export class DotsHttpServer {
       const trigger = triggerRaw === 'MANUAL' || triggerRaw === 'SCHEDULED' ? triggerRaw : undefined;
       const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
       const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
-      const scans = this.runtime.listProactiveScanRuns(caller, { scheduleId, status, trigger, limit, offset });
+      const scans = await this.runtime.listProactiveScanRunsAsync(caller, { scheduleId, status, trigger, limit, offset });
       this.sendJson(res, 200, { scans });
       return;
     }
@@ -1208,7 +1208,7 @@ export class DotsHttpServer {
     match = /^\/api\/memory\/remediations\/scans\/([^/]+)$/.exec(pathname);
     if (match && method === 'GET') {
       const scanId = decodePathParam(match[1]!);
-      const scan = this.runtime.getProactiveScanRun(caller, scanId);
+      const scan = await this.runtime.getProactiveScanRunAsync(caller, scanId);
       this.sendJson(res, 200, { scan });
       return;
     }
@@ -1216,20 +1216,20 @@ export class DotsHttpServer {
     if (method === 'GET' && pathname === '/api/memory/remediations/pending') {
       const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
       const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
-      const pending = this.runtime.listPendingRemediations(caller, limit, offset);
+      const pending = await this.runtime.listPendingRemediationsAsync(caller, limit, offset);
       this.sendJson(res, 200, { remediations: pending });
       return;
     }
 
     if (method === 'GET' && pathname === '/api/memory/remediations/policy') {
-      const policy = this.runtime.getRemediationPolicy(caller);
+      const policy = await this.runtime.getRemediationPolicyAsync(caller);
       this.sendJson(res, 200, { policy });
       return;
     }
 
     if ((method === 'PUT' || method === 'PATCH') && pathname === '/api/memory/remediations/policy') {
       const body = await this.readJsonObject(req);
-      const resPolicy = this.runtime.updateRemediationPolicy(
+      const resPolicy = await this.runtime.updateRemediationPolicyAsync(
         caller,
         principal,
         body as unknown as UpdateRemediationPolicyInput
@@ -1241,7 +1241,7 @@ export class DotsHttpServer {
     if (method === 'GET' && pathname === '/api/memory/remediations/policy/history') {
       const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
       const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
-      const events = this.runtime.listRemediationPolicyHistory(caller, limit, offset);
+      const events = await this.runtime.listRemediationPolicyHistoryAsync(caller, limit, offset);
       this.sendJson(res, 200, { events });
       return;
     }
@@ -1261,7 +1261,7 @@ export class DotsHttpServer {
       const scheduleId = url.searchParams.get('scheduleId')?.trim() || undefined;
       const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
       const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
-      const runs = this.runtime.listRemediationMaintenanceRuns(caller, { scheduleId, limit, offset });
+      const runs = await this.runtime.listRemediationMaintenanceRunsAsync(caller, { scheduleId, limit, offset });
       this.sendJson(res, 200, { runs });
       return;
     }
@@ -1276,7 +1276,7 @@ export class DotsHttpServer {
     }
 
     if (method === 'GET' && pathname === '/api/memory/remediations/metrics') {
-      const metrics = this.runtime.getRemediationMetrics(caller);
+      const metrics = await this.runtime.getRemediationMetricsAsync(caller);
       this.sendJson(res, 200, { metrics });
       return;
     }
@@ -1284,7 +1284,7 @@ export class DotsHttpServer {
     match = /^\/api\/memory\/remediations\/([^/]+)$/.exec(pathname);
     if (match && method === 'GET') {
       const proposalId = decodePathParam(match[1]!);
-      const details = this.runtime.getRemediationProposal(caller, proposalId);
+      const details = await this.runtime.getRemediationProposalAsync(caller, proposalId);
       this.sendJson(res, 200, details);
       return;
     }
@@ -1292,7 +1292,7 @@ export class DotsHttpServer {
     match = /^\/api\/memory\/remediations\/([^/]+)\/history$/.exec(pathname);
     if (match && method === 'GET') {
       const proposalId = decodePathParam(match[1]!);
-      const history = this.runtime.listRemediationHistory(caller, proposalId);
+      const history = await this.runtime.listRemediationHistoryAsync(caller, proposalId);
       this.sendJson(res, 200, { history });
       return;
     }
@@ -1325,7 +1325,7 @@ export class DotsHttpServer {
     // --- Conversations ---
     if (method === 'POST' && pathname === '/api/conversations') {
       const body = await this.readOptionalJsonObject(req);
-      const conversation = this.runtime.createConversation(caller, {
+      const conversation = await this.runtime.createConversationAsync(caller, {
         title: typeof body.title === 'string' ? body.title : undefined,
         agentId: typeof body.agentId === 'string' ? body.agentId : undefined,
         metadata:
@@ -1342,7 +1342,7 @@ export class DotsHttpServer {
       const agentId = url.searchParams.get('agentId')?.trim() || undefined;
       const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
       const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
-      const result = this.runtime.listConversations(caller, { status, agentId, limit, offset });
+      const result = await this.runtime.listConversationsAsync(caller, { status, agentId, limit, offset });
       this.sendJson(res, 200, {
         conversations: result.conversations.map(toPublicConversationView),
         total: result.total
@@ -1354,7 +1354,7 @@ export class DotsHttpServer {
     if (match && method === 'POST') {
       await this.readOptionalJsonObject(req);
       const conversationId = decodePathParam(match[1]!);
-      const conversation = this.runtime.archiveConversation(caller, conversationId);
+      const conversation = await this.runtime.archiveConversationAsync(caller, conversationId);
       this.sendJson(res, 200, { conversation: toPublicConversationView(conversation) });
       return;
     }
@@ -1392,7 +1392,7 @@ export class DotsHttpServer {
       const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
       const orderParam = url.searchParams.get('order')?.trim().toUpperCase();
       const order = orderParam === 'DESC' ? 'DESC' : 'ASC';
-      const result = this.runtime.getConversationMessages(caller, conversationId, { limit, offset, order });
+      const result = await this.runtime.getConversationMessagesAsync(caller, conversationId, { limit, offset, order });
       this.sendJson(res, 200, {
         messages: result.messages.map(toPublicMessageView),
         total: result.total
@@ -1405,8 +1405,8 @@ export class DotsHttpServer {
       const conversationId = decodePathParam(match[1]!);
       const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
       const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
-      const conversation = this.runtime.getConversation(caller, conversationId);
-      const messagesResult = this.runtime.getConversationMessages(caller, conversationId, { limit, offset });
+      const conversation = await this.runtime.getConversationAsync(caller, conversationId);
+      const messagesResult = await this.runtime.getConversationMessagesAsync(caller, conversationId, { limit, offset });
       this.sendJson(res, 200, {
         conversation: toPublicConversationView(conversation),
         messages: messagesResult.messages.map(toPublicMessageView),
@@ -1419,7 +1419,7 @@ export class DotsHttpServer {
     if (match && method === 'PATCH') {
       const conversationId = decodePathParam(match[1]!);
       const body = await this.readJsonObject(req);
-      const conversation = this.runtime.updateConversation(caller, conversationId, {
+      const conversation = await this.runtime.updateConversationAsync(caller, conversationId, {
         title: typeof body.title === 'string' ? body.title : undefined,
         agentId: body.agentId === null ? null : (typeof body.agentId === 'string' ? body.agentId : undefined),
         metadata:
@@ -1436,10 +1436,10 @@ export class DotsHttpServer {
       const conversationId = decodePathParam(match[1]!);
       const hard = parseOptionalBool(url.searchParams.get('hard'), 'hard') === true;
       if (hard) {
-        const deleted = this.runtime.deleteConversation(caller, conversationId);
+        const deleted = await this.runtime.deleteConversationAsync(caller, conversationId);
         this.sendJson(res, 200, { deleted });
       } else {
-        const conversation = this.runtime.archiveConversation(caller, conversationId);
+        const conversation = await this.runtime.archiveConversationAsync(caller, conversationId);
         this.sendJson(res, 200, { conversation: toPublicConversationView(conversation) });
       }
       return;

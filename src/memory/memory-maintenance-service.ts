@@ -489,7 +489,7 @@ export class MemoryMaintenanceService {
         recommendations.add(
           `Review ${activeConflictsDetected} active claim conflict(s) with human oversight before mutating memory state.`
         );
-        this.appendAudit(verified, 'MEMORY_MAINTENANCE_CONFLICT_DETECTED', {
+        await this.appendAuditAsync(verified, 'MEMORY_MAINTENANCE_CONFLICT_DETECTED', {
           scopeType: verified.scope.scopeType,
           scopeId: verified.scope.scopeId,
           jobId: options.jobId ?? null,
@@ -544,7 +544,7 @@ export class MemoryMaintenanceService {
       createdAt: nowIso
     });
 
-    this.appendAudit(verified, 'MEMORY_MAINTENANCE_EXECUTED', {
+    await this.appendAuditAsync(verified, 'MEMORY_MAINTENANCE_EXECUTED', {
       reportId: report.id,
       jobId: options.jobId ?? null,
       scheduleId: options.scheduleId ?? null,
@@ -648,6 +648,20 @@ export class MemoryMaintenanceService {
       );
     }
     return verified;
+  }
+
+  private async appendAuditAsync(
+    caller: CallerContext,
+    eventType: 'MEMORY_MAINTENANCE_EXECUTED' | 'MEMORY_MAINTENANCE_CONFLICT_DETECTED',
+    details: Record<string, unknown>
+  ): Promise<void> {
+    const taskId = caller.taskId ?? (await this.ensureAnchorTaskAsync());
+    await this.auditRepo.appendEventAsync({
+      taskId,
+      eventType,
+      actor: caller.actor === 'SYSTEM' ? 'SYSTEM' : caller.actor === 'AGENT' ? 'AGENT' : 'USER',
+      details
+    });
   }
 
   private appendAudit(

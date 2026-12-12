@@ -34,7 +34,20 @@ export type MigratedTableName =
   | 'memory_claims'
   | 'memory_claim_links'
   | 'claim_evidence_associations'
-  | 'claim_evidence_verifications';
+  | 'claim_evidence_verifications'
+  | 'audit_events'
+  | 'token_usages'
+  | 'conversations'
+  | 'conversation_messages'
+  | 'schedules'
+  | 'schedule_occurrences'
+  | 'proactive_scan_runs'
+  | 'memory_remediation_proposals'
+  | 'remediation_approvals'
+  | 'memory_remediation_events'
+  | 'remediation_approval_policies'
+  | 'remediation_policy_events'
+  | 'remediation_maintenance_runs';
 
 export interface TableMigrationStats {
   readonly table: MigratedTableName;
@@ -101,7 +114,20 @@ const ALL_ORDERED_TABLES: readonly MigratedTableName[] = [
   'memory_claims',
   'memory_claim_links',
   'claim_evidence_associations',
-  'claim_evidence_verifications'
+  'claim_evidence_verifications',
+  'audit_events',
+  'token_usages',
+  'conversations',
+  'conversation_messages',
+  'schedules',
+  'schedule_occurrences',
+  'proactive_scan_runs',
+  'memory_remediation_proposals',
+  'remediation_approvals',
+  'memory_remediation_events',
+  'remediation_approval_policies',
+  'remediation_policy_events',
+  'remediation_maintenance_runs'
 ];
 
 async function countPgRows(client: PostgresQueryClient, table: MigratedTableName): Promise<number> {
@@ -1037,6 +1063,20 @@ export async function migrateSqliteToPostgres(
     eligibleVerifs.push(r);
   }
 
+  // Stage 4 (Phase 5E.4): audit_events, token_usages, conversations, conversation_messages,
+  // schedules, schedule_occurrences, proactive_scan_runs, memory_remediation_proposals,
+  // remediation_approvals, memory_remediation_events, remediation_approval_policies,
+  // remediation_policy_events, remediation_maintenance_runs.
+  const stage4Plan = await prepareStage4Migration({
+    sqliteDb,
+    postgresDb,
+    combinedTaskIdSet,
+    combinedMemoryIds,
+    jobIdSet,
+    warnings,
+    addConflict
+  });
+
   if (failOnConflict && conflicts.length > 0) {
     throw new PersistenceQueryError(
       'migrateSqliteToPostgres',
@@ -1570,6 +1610,9 @@ export async function migrateSqliteToPostgres(
             [Number(verifSeqMax.rows[0]!.max_seq)]
           );
         }
+
+        // Stage 4 (Phase 5E.4): remaining shared tables
+        await runStage4TableCopy(tx, batchSize, stage4Plan, insertedCounts, warnings);
       });
     } catch (err) {
       if (err instanceof PersistenceQueryError || err instanceof ValidationError) {
@@ -1613,4 +1656,1094 @@ export async function migrateSqliteToPostgres(
     conflicts,
     integrityVerified
   };
+}
+
+interface Stage4MigrationPlan {
+  readonly auditEvents: Array<Record<string, unknown>>;
+  readonly tokenUsages: Array<Record<string, unknown>>;
+  readonly conversations: Array<Record<string, unknown>>;
+  readonly conversationMessages: Array<Record<string, unknown>>;
+  readonly schedules: Array<Record<string, unknown>>;
+  readonly scheduleOccurrences: Array<Record<string, unknown>>;
+  readonly proactiveScanRuns: Array<Record<string, unknown>>;
+  readonly remediationProposals: Array<Record<string, unknown>>;
+  readonly remediationApprovals: Array<Record<string, unknown>>;
+  readonly remediationEvents: Array<Record<string, unknown>>;
+  readonly approvalPolicies: Array<Record<string, unknown>>;
+  readonly policyEvents: Array<Record<string, unknown>>;
+  readonly maintenanceRuns: Array<Record<string, unknown>>;
+  readonly combinedTaskIdSet: Set<string>;
+  readonly combinedJobIdSet: Set<string>;
+  readonly combinedReportIdSet: Set<string>;
+  readonly combinedScheduleIdSet: Set<string>;
+  readonly combinedOccurrenceIdSet: Set<string>;
+  readonly combinedScanRunIdSet: Set<string>;
+}
+
+async function prepareStage4Migration(ctx: {
+  sqliteDb: DatabaseManager;
+  postgresDb: PostgresDatabaseManager;
+  combinedTaskIdSet: Set<string>;
+  combinedMemoryIds: Set<string>;
+  jobIdSet: Set<string>;
+  warnings: string[];
+  addConflict: (c: MigrationConflict) => void;
+}): Promise<Stage4MigrationPlan> {
+  const { sqliteDb, postgresDb, combinedTaskIdSet, combinedMemoryIds, jobIdSet, warnings, addConflict } = ctx;
+
+  const pgJobs = (await postgresDb.query<{ id: string }>('SELECT id FROM background_jobs')).rows;
+  const combinedJobIdSet = new Set<string>([...jobIdSet, ...pgJobs.map((r) => r.id)]);
+
+  const sqliteReportIds = (
+    sqliteDb.prepare('SELECT id FROM memory_maintenance_reports').all() as Array<{ id: string }>
+  ).map((r) => r.id);
+  const pgReportIds = (
+    await postgresDb.query<{ id: string }>('SELECT id FROM memory_maintenance_reports')
+  ).rows.map((r) => r.id);
+  const combinedReportIdSet = new Set<string>([...sqliteReportIds, ...pgReportIds]);
+
+  // 1. audit_events
+  const sqliteAudit = sqliteDb
+    .prepare('SELECT * FROM audit_events ORDER BY timestamp ASC, rowid ASC, id ASC')
+    .all() as Array<Record<string, unknown>>;
+  const pgAuditById = new Map<string, string>(
+    (await postgresDb.query<{ id: string; payload_hash: string }>('SELECT id, payload_hash FROM audit_events')).rows.map(
+      (r) => [r.id, r.payload_hash]
+    )
+  );
+  const auditEvents: Array<Record<string, unknown>> = [];
+  for (const r of sqliteAudit) {
+    const id = String(r.id);
+    const taskId = String(r.task_id);
+    if (!combinedTaskIdSet.has(taskId)) {
+      addConflict({
+        table: 'audit_events',
+        keyOrId: id,
+        reason: 'INTEGRITY_ERROR',
+        detail: `audit_events '${id}' references missing task_id '${taskId}'.`
+      });
+      continue;
+    }
+    const existingHash = pgAuditById.get(id);
+    if (existingHash !== undefined) {
+      if (existingHash !== String(r.payload_hash)) {
+        addConflict({
+          table: 'audit_events',
+          keyOrId: id,
+          reason: 'PK_CONTENT_MISMATCH',
+          detail: `PostgreSQL audit_events '${id}' payload_hash '${existingHash}' differs from SQLite '${String(r.payload_hash)}'.`
+        });
+      }
+      continue;
+    }
+    auditEvents.push(r);
+  }
+
+  // 2. token_usages
+  const sqliteTokenUsages = sqliteDb
+    .prepare('SELECT * FROM token_usages ORDER BY timestamp ASC, id ASC')
+    .all() as Array<Record<string, unknown>>;
+  const pgUsageById = new Map(
+    (
+      await postgresDb.query<{ id: string; task_id: string; estimated_cost_usd: number }>(
+        'SELECT id, task_id, estimated_cost_usd FROM token_usages'
+      )
+    ).rows.map((r) => [r.id, r])
+  );
+  const tokenUsages: Array<Record<string, unknown>> = [];
+  for (const r of sqliteTokenUsages) {
+    const id = String(r.id);
+    const taskId = String(r.task_id);
+    if (!combinedTaskIdSet.has(taskId)) {
+      addConflict({
+        table: 'token_usages',
+        keyOrId: id,
+        reason: 'INTEGRITY_ERROR',
+        detail: `token_usages '${id}' references missing task_id '${taskId}'.`
+      });
+      continue;
+    }
+    const existing = pgUsageById.get(id);
+    if (existing) {
+      if (existing.task_id !== taskId) {
+        addConflict({
+          table: 'token_usages',
+          keyOrId: id,
+          reason: 'PK_CONTENT_MISMATCH',
+          detail: `PostgreSQL token_usages '${id}' belongs to task '${existing.task_id}', not '${taskId}'.`
+        });
+      }
+      continue;
+    }
+    tokenUsages.push(r);
+  }
+
+  // 3. conversations
+  const sqliteConvs = sqliteDb
+    .prepare('SELECT * FROM conversations ORDER BY created_at ASC, id ASC')
+    .all() as Array<Record<string, unknown>>;
+  const pgConvRows = (
+    await postgresDb.query<{ id: string; scope_type: string; scope_id: string; title: string }>(
+      'SELECT id, scope_type, scope_id, title FROM conversations'
+    )
+  ).rows;
+  const pgConvById = new Map(pgConvRows.map((r) => [r.id, r]));
+  const combinedConvIds = new Set<string>(pgConvRows.map((r) => r.id));
+  const conversations: Array<Record<string, unknown>> = [];
+  for (const r of sqliteConvs) {
+    const id = String(r.id);
+    const existing = pgConvById.get(id);
+    if (existing) {
+      if (existing.scope_type !== String(r.scope_type) || existing.scope_id !== String(r.scope_id)) {
+        addConflict({
+          table: 'conversations',
+          keyOrId: id,
+          reason: 'PK_CONTENT_MISMATCH',
+          detail: `PostgreSQL conversation '${id}' scope (${existing.scope_type}:${existing.scope_id}) differs from SQLite (${String(r.scope_type)}:${String(r.scope_id)}).`
+        });
+      }
+      continue;
+    }
+    combinedConvIds.add(id);
+    conversations.push(r);
+  }
+
+  // 4. conversation_messages
+  const sqliteConvMsgs = sqliteDb
+    .prepare('SELECT * FROM conversation_messages ORDER BY created_at ASC, rowid ASC, id ASC')
+    .all() as Array<Record<string, unknown>>;
+  const pgMsgRows = (
+    await postgresDb.query<{ id: string; conversation_id: string; client_message_id: string | null; content: string }>(
+      'SELECT id, conversation_id, client_message_id, content FROM conversation_messages'
+    )
+  ).rows;
+  const pgMsgById = new Map(pgMsgRows.map((r) => [r.id, r]));
+  const pgClientMsgKeyToId = new Map<string, string>();
+  for (const pm of pgMsgRows) {
+    if (pm.client_message_id) {
+      pgClientMsgKeyToId.set(`${pm.conversation_id}\u0000${pm.client_message_id}`, pm.id);
+    }
+  }
+  const conversationMessages: Array<Record<string, unknown>> = [];
+  for (const r of sqliteConvMsgs) {
+    const id = String(r.id);
+    const convId = String(r.conversation_id);
+    if (!combinedConvIds.has(convId)) {
+      addConflict({
+        table: 'conversation_messages',
+        keyOrId: id,
+        reason: 'INTEGRITY_ERROR',
+        detail: `conversation_messages '${id}' references missing conversation_id '${convId}'.`
+      });
+      continue;
+    }
+    const existing = pgMsgById.get(id);
+    if (existing) {
+      if (existing.conversation_id !== convId || existing.content !== String(r.content)) {
+        addConflict({
+          table: 'conversation_messages',
+          keyOrId: id,
+          reason: 'PK_CONTENT_MISMATCH',
+          detail: `PostgreSQL conversation_messages '${id}' differs from SQLite; skipped without overwrite.`
+        });
+      }
+      continue;
+    }
+    const clientMsgId = r.client_message_id ? String(r.client_message_id) : null;
+    if (clientMsgId) {
+      const k = `${convId}\u0000${clientMsgId}`;
+      const holderId = pgClientMsgKeyToId.get(k);
+      if (holderId && holderId !== id) {
+        addConflict({
+          table: 'conversation_messages',
+          keyOrId: id,
+          reason: 'UNIQUE_KEY_CONFLICT',
+          detail: `PostgreSQL conversation_messages '${holderId}' already owns client_message_id '${clientMsgId}' in conversation '${convId}'.`
+        });
+        continue;
+      }
+      pgClientMsgKeyToId.set(k, id);
+    }
+    conversationMessages.push(r);
+  }
+
+  // 5. schedules
+  const sqliteSchedules = sqliteDb
+    .prepare('SELECT * FROM schedules ORDER BY created_at ASC, id ASC')
+    .all() as Array<Record<string, unknown>>;
+  const pgScheduleRows = (
+    await postgresDb.query<{ id: string; scope_type: string; scope_id: string; name: string }>(
+      'SELECT id, scope_type, scope_id, name FROM schedules'
+    )
+  ).rows;
+  const pgScheduleById = new Map(pgScheduleRows.map((r) => [r.id, r]));
+  const combinedScheduleIdSet = new Set<string>(pgScheduleRows.map((r) => r.id));
+  const schedules: Array<Record<string, unknown>> = [];
+  for (const r of sqliteSchedules) {
+    const id = String(r.id);
+    const existing = pgScheduleById.get(id);
+    if (existing) {
+      if (existing.scope_type !== String(r.scope_type) || existing.scope_id !== String(r.scope_id)) {
+        addConflict({
+          table: 'schedules',
+          keyOrId: id,
+          reason: 'PK_CONTENT_MISMATCH',
+          detail: `PostgreSQL schedule '${id}' scope differs from SQLite.`
+        });
+      }
+      continue;
+    }
+    combinedScheduleIdSet.add(id);
+    schedules.push(r);
+  }
+
+  // 6. schedule_occurrences
+  const sqliteOccs = sqliteDb
+    .prepare('SELECT * FROM schedule_occurrences ORDER BY created_at ASC, id ASC')
+    .all() as Array<Record<string, unknown>>;
+  const pgOccRows = (
+    await postgresDb.query<{ id: string; schedule_id: string; occurrence_key: string; status: string; task_id: string | null }>(
+      'SELECT id, schedule_id, occurrence_key, status, task_id FROM schedule_occurrences'
+    )
+  ).rows;
+  const pgOccById = new Map(pgOccRows.map((r) => [r.id, r]));
+  const pgOccKeyToId = new Map<string, string>(
+    pgOccRows.map((r) => [`${r.schedule_id}\u0000${r.occurrence_key}`, r.id])
+  );
+  const pgOccTaskToId = new Map<string, string>();
+  const pgOccActiveBySchedule = new Map<string, string>();
+  const ACTIVE_OCC = new Set(['CLAIMED', 'TASK_CREATED', 'RUNNING', 'AWAITING_APPROVAL']);
+  for (const po of pgOccRows) {
+    if (po.task_id) pgOccTaskToId.set(po.task_id, po.id);
+    if (ACTIVE_OCC.has(po.status)) pgOccActiveBySchedule.set(po.schedule_id, po.id);
+  }
+  const combinedOccurrenceIdSet = new Set<string>(pgOccRows.map((r) => r.id));
+  const scheduleOccurrences: Array<Record<string, unknown>> = [];
+  for (const r of sqliteOccs) {
+    const id = String(r.id);
+    const scheduleId = String(r.schedule_id);
+    const occKey = String(r.occurrence_key);
+    const status = String(r.status);
+    if (!combinedScheduleIdSet.has(scheduleId)) {
+      addConflict({
+        table: 'schedule_occurrences',
+        keyOrId: id,
+        reason: 'INTEGRITY_ERROR',
+        detail: `schedule_occurrences '${id}' references missing schedule_id '${scheduleId}'.`
+      });
+      continue;
+    }
+    const existing = pgOccById.get(id);
+    if (existing) {
+      if (existing.schedule_id !== scheduleId || existing.occurrence_key !== occKey) {
+        addConflict({
+          table: 'schedule_occurrences',
+          keyOrId: id,
+          reason: 'PK_CONTENT_MISMATCH',
+          detail: `PostgreSQL schedule_occurrences '${id}' differs from SQLite.`
+        });
+      }
+      continue;
+    }
+    const keyHolder = pgOccKeyToId.get(`${scheduleId}\u0000${occKey}`);
+    if (keyHolder && keyHolder !== id) {
+      addConflict({
+        table: 'schedule_occurrences',
+        keyOrId: id,
+        reason: 'UNIQUE_KEY_CONFLICT',
+        detail: `PostgreSQL schedule_occurrences '${keyHolder}' already owns (${scheduleId}, ${occKey}).`
+      });
+      continue;
+    }
+    if (ACTIVE_OCC.has(status)) {
+      const activeHolder = pgOccActiveBySchedule.get(scheduleId);
+      if (activeHolder && activeHolder !== id) {
+        addConflict({
+          table: 'schedule_occurrences',
+          keyOrId: id,
+          reason: 'UNIQUE_KEY_CONFLICT',
+          detail: `PostgreSQL schedule '${scheduleId}' already has active occurrence '${activeHolder}'.`
+        });
+        continue;
+      }
+      pgOccActiveBySchedule.set(scheduleId, id);
+    }
+    const taskId = r.task_id && combinedTaskIdSet.has(String(r.task_id)) ? String(r.task_id) : null;
+    if (taskId) {
+      const taskHolder = pgOccTaskToId.get(taskId);
+      if (taskHolder && taskHolder !== id) {
+        addConflict({
+          table: 'schedule_occurrences',
+          keyOrId: id,
+          reason: 'UNIQUE_KEY_CONFLICT',
+          detail: `PostgreSQL schedule_occurrences '${taskHolder}' already references unique task_id '${taskId}'.`
+        });
+        continue;
+      }
+      pgOccTaskToId.set(taskId, id);
+    }
+    pgOccKeyToId.set(`${scheduleId}\u0000${occKey}`, id);
+    combinedOccurrenceIdSet.add(id);
+    scheduleOccurrences.push(r);
+  }
+
+  // 7. proactive_scan_runs
+  const sqliteScanRuns = sqliteDb
+    .prepare('SELECT * FROM proactive_scan_runs ORDER BY started_at ASC, id ASC')
+    .all() as Array<Record<string, unknown>>;
+  const pgScanRows = (
+    await postgresDb.query<{ id: string; scope_type: string; scope_id: string }>(
+      'SELECT id, scope_type, scope_id FROM proactive_scan_runs'
+    )
+  ).rows;
+  const pgScanById = new Map(pgScanRows.map((r) => [r.id, r]));
+  const combinedScanRunIdSet = new Set<string>(pgScanRows.map((r) => r.id));
+  const proactiveScanRuns: Array<Record<string, unknown>> = [];
+  for (const r of sqliteScanRuns) {
+    const id = String(r.id);
+    const existing = pgScanById.get(id);
+    if (existing) {
+      if (existing.scope_type !== String(r.scope_type) || existing.scope_id !== String(r.scope_id)) {
+        addConflict({
+          table: 'proactive_scan_runs',
+          keyOrId: id,
+          reason: 'PK_CONTENT_MISMATCH',
+          detail: `PostgreSQL proactive_scan_runs '${id}' scope differs from SQLite.`
+        });
+      }
+      continue;
+    }
+    combinedScanRunIdSet.add(id);
+    proactiveScanRuns.push(r);
+  }
+
+  // 8. memory_remediation_proposals
+  const sqliteProposals = sqliteDb
+    .prepare('SELECT * FROM memory_remediation_proposals ORDER BY created_at ASC, id ASC')
+    .all() as Array<Record<string, unknown>>;
+  const pgPropRows = (
+    await postgresDb.query<{
+      id: string;
+      scope_type: string;
+      scope_id: string;
+      target_memory_id: string;
+      action_type: string;
+      dedup_key: string;
+      status: string;
+      proposal_digest: string;
+    }>(
+      'SELECT id, scope_type, scope_id, target_memory_id, action_type, dedup_key, status, proposal_digest FROM memory_remediation_proposals'
+    )
+  ).rows;
+  const pgPropById = new Map(pgPropRows.map((r) => [r.id, r]));
+  const pgActiveDedupToId = new Map<string, string>();
+  const ACTIVE_PROP = new Set(['DETECTED', 'PROPOSED', 'AWAITING_APPROVAL', 'APPROVED', 'EXECUTING', 'RETRYING']);
+  for (const pp of pgPropRows) {
+    if (ACTIVE_PROP.has(pp.status)) {
+      pgActiveDedupToId.set(
+        `${pp.scope_type}\u0000${pp.scope_id}\u0000${pp.target_memory_id}\u0000${pp.action_type}\u0000${pp.dedup_key}`,
+        pp.id
+      );
+    }
+  }
+  const combinedProposalIds = new Set<string>(pgPropRows.map((r) => r.id));
+  const remediationProposals: Array<Record<string, unknown>> = [];
+  for (const r of sqliteProposals) {
+    const id = String(r.id);
+    const targetMemoryId = String(r.target_memory_id);
+    if (!combinedMemoryIds.has(targetMemoryId)) {
+      addConflict({
+        table: 'memory_remediation_proposals',
+        keyOrId: id,
+        reason: 'INTEGRITY_ERROR',
+        detail: `Proposal '${id}' references missing target_memory_id '${targetMemoryId}'.`
+      });
+      continue;
+    }
+    const existing = pgPropById.get(id);
+    if (existing) {
+      if (existing.proposal_digest !== String(r.proposal_digest)) {
+        addConflict({
+          table: 'memory_remediation_proposals',
+          keyOrId: id,
+          reason: 'PK_CONTENT_MISMATCH',
+          detail: `PostgreSQL proposal '${id}' digest differs from SQLite; skipped without overwrite.`
+        });
+      }
+      continue;
+    }
+    if (ACTIVE_PROP.has(String(r.status))) {
+      const k = `${String(r.scope_type)}\u0000${String(r.scope_id)}\u0000${targetMemoryId}\u0000${String(r.action_type)}\u0000${String(r.dedup_key)}`;
+      const holder = pgActiveDedupToId.get(k);
+      if (holder && holder !== id) {
+        addConflict({
+          table: 'memory_remediation_proposals',
+          keyOrId: id,
+          reason: 'UNIQUE_KEY_CONFLICT',
+          detail: `PostgreSQL proposal '${holder}' already occupies active dedup key '${String(r.dedup_key)}'.`
+        });
+        continue;
+      }
+      pgActiveDedupToId.set(k, id);
+    }
+    combinedProposalIds.add(id);
+    remediationProposals.push(r);
+  }
+
+  // 9. remediation_approvals
+  const sqliteRemApprovals = sqliteDb
+    .prepare('SELECT * FROM remediation_approvals ORDER BY decided_at ASC, id ASC')
+    .all() as Array<Record<string, unknown>>;
+  const pgRemAppRows = (
+    await postgresDb.query<{ id: string; proposal_id: string; approval_signature: string }>(
+      'SELECT id, proposal_id, approval_signature FROM remediation_approvals'
+    )
+  ).rows;
+  const pgRemAppById = new Map(pgRemAppRows.map((r) => [r.id, r]));
+  const pgRemAppByProposal = new Map(pgRemAppRows.map((r) => [r.proposal_id, r.id]));
+  const remediationApprovals: Array<Record<string, unknown>> = [];
+  for (const r of sqliteRemApprovals) {
+    const id = String(r.id);
+    const proposalId = String(r.proposal_id);
+    if (!combinedProposalIds.has(proposalId)) {
+      addConflict({
+        table: 'remediation_approvals',
+        keyOrId: id,
+        reason: 'INTEGRITY_ERROR',
+        detail: `remediation_approvals '${id}' references missing proposal_id '${proposalId}'.`
+      });
+      continue;
+    }
+    const existing = pgRemAppById.get(id);
+    if (existing) {
+      if (existing.approval_signature !== String(r.approval_signature)) {
+        addConflict({
+          table: 'remediation_approvals',
+          keyOrId: id,
+          reason: 'PK_CONTENT_MISMATCH',
+          detail: `PostgreSQL remediation_approvals '${id}' signature differs from SQLite.`
+        });
+      }
+      continue;
+    }
+    const propHolder = pgRemAppByProposal.get(proposalId);
+    if (propHolder && propHolder !== id) {
+      addConflict({
+        table: 'remediation_approvals',
+        keyOrId: id,
+        reason: 'UNIQUE_KEY_CONFLICT',
+        detail: `PostgreSQL remediation_approvals '${propHolder}' already exists for proposal '${proposalId}'.`
+      });
+      continue;
+    }
+    pgRemAppByProposal.set(proposalId, id);
+    remediationApprovals.push(r);
+  }
+
+  // 10. memory_remediation_events
+  const sqliteRemEvents = sqliteDb
+    .prepare('SELECT * FROM memory_remediation_events ORDER BY created_at ASC, id ASC')
+    .all() as Array<Record<string, unknown>>;
+  const pgRemEventIds = new Set(
+    (await postgresDb.query<{ id: string }>('SELECT id FROM memory_remediation_events')).rows.map((r) => r.id)
+  );
+  const remediationEvents: Array<Record<string, unknown>> = [];
+  for (const r of sqliteRemEvents) {
+    const id = String(r.id);
+    const proposalId = String(r.proposal_id);
+    if (!combinedProposalIds.has(proposalId)) {
+      addConflict({
+        table: 'memory_remediation_events',
+        keyOrId: id,
+        reason: 'INTEGRITY_ERROR',
+        detail: `memory_remediation_events '${id}' references missing proposal_id '${proposalId}'.`
+      });
+      continue;
+    }
+    if (pgRemEventIds.has(id)) continue;
+    remediationEvents.push(r);
+  }
+
+  // 11. remediation_approval_policies (composite PK scope_type, scope_id)
+  const sqlitePolicies = sqliteDb
+    .prepare('SELECT * FROM remediation_approval_policies ORDER BY created_at ASC')
+    .all() as Array<Record<string, unknown>>;
+  const pgPolicyByScope = new Map(
+    (
+      await postgresDb.query<{
+        scope_type: string;
+        scope_id: string;
+        approval_expiration_ms: number;
+        authorized_approver_roles_json: string;
+      }>('SELECT scope_type, scope_id, approval_expiration_ms, authorized_approver_roles_json FROM remediation_approval_policies')
+    ).rows.map((r) => [`${r.scope_type}\u0000${r.scope_id}`, r])
+  );
+  const approvalPolicies: Array<Record<string, unknown>> = [];
+  for (const r of sqlitePolicies) {
+    const key = `${String(r.scope_type)}\u0000${String(r.scope_id)}`;
+    const existing = pgPolicyByScope.get(key);
+    if (existing) {
+      if (
+        Number(existing.approval_expiration_ms) !== Number(r.approval_expiration_ms) ||
+        existing.authorized_approver_roles_json !== String(r.authorized_approver_roles_json)
+      ) {
+        addConflict({
+          table: 'remediation_approval_policies',
+          keyOrId: `${String(r.scope_type)}:${String(r.scope_id)}`,
+          reason: 'PK_CONTENT_MISMATCH',
+          detail: `PostgreSQL remediation policy for '${String(r.scope_type)}:${String(r.scope_id)}' differs from SQLite.`
+        });
+      }
+      continue;
+    }
+    approvalPolicies.push(r);
+  }
+
+  // 12. remediation_policy_events
+  const sqlitePolicyEvents = sqliteDb
+    .prepare('SELECT * FROM remediation_policy_events ORDER BY created_at ASC, id ASC')
+    .all() as Array<Record<string, unknown>>;
+  const pgPolicyEventIds = new Set(
+    (await postgresDb.query<{ id: string }>('SELECT id FROM remediation_policy_events')).rows.map((r) => r.id)
+  );
+  const policyEvents = sqlitePolicyEvents.filter((r) => !pgPolicyEventIds.has(String(r.id)));
+
+  // 13. remediation_maintenance_runs
+  const sqliteMaintRuns = sqliteDb
+    .prepare('SELECT * FROM remediation_maintenance_runs ORDER BY created_at ASC, id ASC')
+    .all() as Array<Record<string, unknown>>;
+  const pgMaintIds = new Set(
+    (await postgresDb.query<{ id: string }>('SELECT id FROM remediation_maintenance_runs')).rows.map((r) => r.id)
+  );
+  const maintenanceRuns = sqliteMaintRuns.filter((r) => !pgMaintIds.has(String(r.id)));
+
+  if (warnings.length > 1000) {
+    warnings.splice(1000);
+  }
+
+  return {
+    auditEvents,
+    tokenUsages,
+    conversations,
+    conversationMessages,
+    schedules,
+    scheduleOccurrences,
+    proactiveScanRuns,
+    remediationProposals,
+    remediationApprovals,
+    remediationEvents,
+    approvalPolicies,
+    policyEvents,
+    maintenanceRuns,
+    combinedTaskIdSet,
+    combinedJobIdSet,
+    combinedReportIdSet,
+    combinedScheduleIdSet,
+    combinedOccurrenceIdSet,
+    combinedScanRunIdSet
+  };
+}
+
+async function runStage4TableCopy(
+  tx: PostgresQueryClient,
+  batchSize: number,
+  plan: Stage4MigrationPlan,
+  insertedCounts: Map<MigratedTableName, number>,
+  warnings: string[]
+): Promise<void> {
+  // 1. audit_events (seq assigned monotonically by PG identity column)
+  for (let i = 0; i < plan.auditEvents.length; i += batchSize) {
+    const chunk = plan.auditEvents.slice(i, i + batchSize).map((r) => [
+      r.id,
+      r.task_id,
+      r.event_type,
+      r.actor,
+      r.details_json,
+      r.payload_hash,
+      r.timestamp
+    ]);
+    const ins = await insertBatch(
+      tx,
+      'audit_events',
+      ['id', 'task_id', 'event_type', 'actor', 'details_json', 'payload_hash', 'timestamp'],
+      chunk,
+      new Map([['timestamp', 'timestamptz']])
+    );
+    insertedCounts.set('audit_events', (insertedCounts.get('audit_events') ?? 0) + ins);
+  }
+
+  // 2. token_usages
+  for (let i = 0; i < plan.tokenUsages.length; i += batchSize) {
+    const chunk = plan.tokenUsages.slice(i, i + batchSize).map((r) => [
+      r.id,
+      r.task_id,
+      r.provider,
+      r.model,
+      Number(r.prompt_tokens),
+      Number(r.completion_tokens),
+      Number(r.estimated_cost_usd ?? 0),
+      r.timestamp
+    ]);
+    const ins = await insertBatch(
+      tx,
+      'token_usages',
+      ['id', 'task_id', 'provider', 'model', 'prompt_tokens', 'completion_tokens', 'estimated_cost_usd', 'timestamp'],
+      chunk,
+      new Map([['timestamp', 'timestamptz']])
+    );
+    insertedCounts.set('token_usages', (insertedCounts.get('token_usages') ?? 0) + ins);
+  }
+
+  // 3. conversations
+  for (let i = 0; i < plan.conversations.length; i += batchSize) {
+    const chunk = plan.conversations.slice(i, i + batchSize).map((r) => [
+      r.id,
+      r.title,
+      r.status,
+      r.scope_type,
+      r.scope_id,
+      r.created_by,
+      r.agent_id ?? null,
+      r.metadata_json ?? null,
+      r.created_at,
+      r.updated_at
+    ]);
+    const ins = await insertBatch(
+      tx,
+      'conversations',
+      ['id', 'title', 'status', 'scope_type', 'scope_id', 'created_by', 'agent_id', 'metadata_json', 'created_at', 'updated_at'],
+      chunk,
+      new Map([['created_at', 'timestamptz'], ['updated_at', 'timestamptz']])
+    );
+    insertedCounts.set('conversations', (insertedCounts.get('conversations') ?? 0) + ins);
+  }
+
+  // 4. conversation_messages (seq assigned monotonically by PG identity column)
+  for (let i = 0; i < plan.conversationMessages.length; i += batchSize) {
+    const chunk = plan.conversationMessages.slice(i, i + batchSize).map((r) => [
+      r.id,
+      r.conversation_id,
+      r.role,
+      r.content,
+      r.name ?? null,
+      r.tool_call_id ?? null,
+      r.tool_calls_json ?? null,
+      r.client_message_id ?? null,
+      r.metadata_json ?? null,
+      r.created_at
+    ]);
+    const ins = await insertBatch(
+      tx,
+      'conversation_messages',
+      ['id', 'conversation_id', 'role', 'content', 'name', 'tool_call_id', 'tool_calls_json', 'client_message_id', 'metadata_json', 'created_at'],
+      chunk,
+      new Map([['created_at', 'timestamptz']])
+    );
+    insertedCounts.set('conversation_messages', (insertedCounts.get('conversation_messages') ?? 0) + ins);
+  }
+
+  // 5. schedules
+  for (let i = 0; i < plan.schedules.length; i += batchSize) {
+    const chunk = plan.schedules.slice(i, i + batchSize).map((r) => {
+      let lastTaskId = (r.last_task_id as string | null) ?? null;
+      if (lastTaskId && !plan.combinedTaskIdSet.has(lastTaskId)) {
+        warnings.push(`schedules(${String(r.id)}): dangling last_task_id='${lastTaskId}' nulled during migration.`);
+        lastTaskId = null;
+      }
+      return [
+        r.id,
+        r.name,
+        r.goal,
+        r.schedule_type,
+        r.status,
+        r.run_at ?? null,
+        r.interval_ms ?? null,
+        r.cron_expression ?? null,
+        r.timezone ?? 'UTC',
+        r.priority ?? 50,
+        r.job_kind ?? 'AGENT_TASK',
+        r.maintenance_config_json ?? null,
+        r.max_retries ?? 0,
+        r.retry_backoff_ms ?? 5000,
+        r.execution_timeout_ms ?? 300000,
+        Boolean(r.require_approval),
+        r.owner_principal_id ?? null,
+        r.missed_run_policy ?? 'SKIP',
+        r.overlap_policy ?? 'SKIP',
+        r.max_consecutive_failures ?? 3,
+        r.consecutive_failures ?? 0,
+        r.scope_type,
+        r.scope_id,
+        r.created_by,
+        r.metadata_json ?? null,
+        r.next_run_at ?? null,
+        r.last_run_at ?? null,
+        lastTaskId,
+        r.paused_reason ?? null,
+        r.created_at,
+        r.updated_at
+      ];
+    });
+    const ins = await insertBatch(
+      tx,
+      'schedules',
+      [
+        'id', 'name', 'goal', 'schedule_type', 'status', 'run_at', 'interval_ms', 'cron_expression',
+        'timezone', 'priority', 'job_kind', 'maintenance_config_json', 'max_retries', 'retry_backoff_ms',
+        'execution_timeout_ms', 'require_approval', 'owner_principal_id', 'missed_run_policy',
+        'overlap_policy', 'max_consecutive_failures', 'consecutive_failures', 'scope_type', 'scope_id',
+        'created_by', 'metadata_json', 'next_run_at', 'last_run_at', 'last_task_id', 'paused_reason',
+        'created_at', 'updated_at'
+      ],
+      chunk,
+      new Map([
+        ['run_at', 'timestamptz'],
+        ['next_run_at', 'timestamptz'],
+        ['last_run_at', 'timestamptz'],
+        ['created_at', 'timestamptz'],
+        ['updated_at', 'timestamptz']
+      ])
+    );
+    insertedCounts.set('schedules', (insertedCounts.get('schedules') ?? 0) + ins);
+  }
+
+  // 6. schedule_occurrences
+  for (let i = 0; i < plan.scheduleOccurrences.length; i += batchSize) {
+    const chunk = plan.scheduleOccurrences.slice(i, i + batchSize).map((r) => {
+      let taskId = (r.task_id as string | null) ?? null;
+      if (taskId && !plan.combinedTaskIdSet.has(taskId)) {
+        warnings.push(`schedule_occurrences(${String(r.id)}): dangling task_id='${taskId}' nulled during migration.`);
+        taskId = null;
+      }
+      return [
+        r.id,
+        r.schedule_id,
+        r.occurrence_key,
+        r.scheduled_for,
+        r.status,
+        taskId,
+        r.claimed_at,
+        r.started_at ?? null,
+        r.completed_at ?? null,
+        r.error_summary ?? null,
+        r.created_at,
+        r.updated_at
+      ];
+    });
+    const ins = await insertBatch(
+      tx,
+      'schedule_occurrences',
+      [
+        'id', 'schedule_id', 'occurrence_key', 'scheduled_for', 'status', 'task_id',
+        'claimed_at', 'started_at', 'completed_at', 'error_summary', 'created_at', 'updated_at'
+      ],
+      chunk,
+      new Map([
+        ['scheduled_for', 'timestamptz'],
+        ['claimed_at', 'timestamptz'],
+        ['started_at', 'timestamptz'],
+        ['completed_at', 'timestamptz'],
+        ['created_at', 'timestamptz'],
+        ['updated_at', 'timestamptz']
+      ])
+    );
+    insertedCounts.set('schedule_occurrences', (insertedCounts.get('schedule_occurrences') ?? 0) + ins);
+  }
+
+  // 7. proactive_scan_runs
+  for (let i = 0; i < plan.proactiveScanRuns.length; i += batchSize) {
+    const chunk = plan.proactiveScanRuns.slice(i, i + batchSize).map((r) => {
+      const scheduleId = r.schedule_id && plan.combinedScheduleIdSet.has(String(r.schedule_id)) ? String(r.schedule_id) : null;
+      const occurrenceId = r.occurrence_id && plan.combinedOccurrenceIdSet.has(String(r.occurrence_id)) ? String(r.occurrence_id) : null;
+      const jobId = r.background_job_id && plan.combinedJobIdSet.has(String(r.background_job_id)) ? String(r.background_job_id) : null;
+      const reportId = r.report_id && plan.combinedReportIdSet.has(String(r.report_id)) ? String(r.report_id) : null;
+      return [
+        r.id,
+        scheduleId,
+        occurrenceId,
+        jobId,
+        r.scope_type,
+        r.scope_id,
+        r.trigger,
+        r.status,
+        r.requested_by,
+        r.worker_id ?? null,
+        r.fencing_token ?? null,
+        r.scanned_memories_count ?? 0,
+        r.findings_count ?? 0,
+        r.findings_by_category_json ?? '{}',
+        r.proposals_created_count ?? 0,
+        r.proposals_deduplicated_count ?? 0,
+        r.partial_failure_count ?? 0,
+        r.errors_json ?? '[]',
+        r.findings_json ?? '[]',
+        reportId,
+        r.started_at,
+        r.completed_at ?? null,
+        r.duration_ms ?? null,
+        r.created_at,
+        r.updated_at
+      ];
+    });
+    const ins = await insertBatch(
+      tx,
+      'proactive_scan_runs',
+      [
+        'id', 'schedule_id', 'occurrence_id', 'background_job_id', 'scope_type', 'scope_id',
+        'trigger', 'status', 'requested_by', 'worker_id', 'fencing_token', 'scanned_memories_count',
+        'findings_count', 'findings_by_category_json', 'proposals_created_count',
+        'proposals_deduplicated_count', 'partial_failure_count', 'errors_json', 'findings_json',
+        'report_id', 'started_at', 'completed_at', 'duration_ms', 'created_at', 'updated_at'
+      ],
+      chunk,
+      new Map([
+        ['started_at', 'timestamptz'],
+        ['completed_at', 'timestamptz'],
+        ['created_at', 'timestamptz'],
+        ['updated_at', 'timestamptz']
+      ])
+    );
+    insertedCounts.set('proactive_scan_runs', (insertedCounts.get('proactive_scan_runs') ?? 0) + ins);
+  }
+
+  // 8. memory_remediation_proposals
+  for (let i = 0; i < plan.remediationProposals.length; i += batchSize) {
+    const chunk = plan.remediationProposals.slice(i, i + batchSize).map((r) => {
+      const reportId = r.report_id && plan.combinedReportIdSet.has(String(r.report_id)) ? String(r.report_id) : null;
+      const scheduleId = r.schedule_id && plan.combinedScheduleIdSet.has(String(r.schedule_id)) ? String(r.schedule_id) : null;
+      const jobId = r.background_job_id && plan.combinedJobIdSet.has(String(r.background_job_id)) ? String(r.background_job_id) : null;
+      const scanRunId = r.scan_run_id && plan.combinedScanRunIdSet.has(String(r.scan_run_id)) ? String(r.scan_run_id) : null;
+      return [
+        r.id,
+        r.scope_type,
+        r.scope_id,
+        r.finding_type,
+        r.action_type,
+        r.status,
+        r.target_memory_id,
+        r.target_key,
+        r.target_status_at_proposal,
+        r.target_version,
+        r.target_content_hash,
+        r.claim_id ?? null,
+        r.evidence_id ?? null,
+        reportId,
+        scheduleId,
+        jobId,
+        scanRunId,
+        r.dedup_key,
+        r.reason,
+        r.severity,
+        r.action_payload_json ?? '{}',
+        r.evidence_snapshot_json,
+        r.evidence_snapshot_hash,
+        r.proposal_digest,
+        Boolean(r.requires_approval),
+        r.created_by,
+        r.owner_principal_id ?? null,
+        r.attempt_count ?? 0,
+        r.max_retries ?? 2,
+        r.next_retry_at ?? null,
+        r.last_error ?? null,
+        r.failure_category ?? null,
+        r.result_json ?? null,
+        r.detected_at,
+        r.proposed_at ?? null,
+        r.expires_at,
+        r.completed_at ?? null,
+        r.created_at,
+        r.updated_at
+      ];
+    });
+    const ins = await insertBatch(
+      tx,
+      'memory_remediation_proposals',
+      [
+        'id', 'scope_type', 'scope_id', 'finding_type', 'action_type', 'status',
+        'target_memory_id', 'target_key', 'target_status_at_proposal', 'target_version', 'target_content_hash',
+        'claim_id', 'evidence_id', 'report_id', 'schedule_id', 'background_job_id', 'scan_run_id',
+        'dedup_key', 'reason', 'severity', 'action_payload_json', 'evidence_snapshot_json', 'evidence_snapshot_hash',
+        'proposal_digest', 'requires_approval', 'created_by', 'owner_principal_id', 'attempt_count', 'max_retries',
+        'next_retry_at', 'last_error', 'failure_category', 'result_json',
+        'detected_at', 'proposed_at', 'expires_at', 'completed_at', 'created_at', 'updated_at'
+      ],
+      chunk,
+      new Map([
+        ['next_retry_at', 'timestamptz'],
+        ['detected_at', 'timestamptz'],
+        ['proposed_at', 'timestamptz'],
+        ['expires_at', 'timestamptz'],
+        ['completed_at', 'timestamptz'],
+        ['created_at', 'timestamptz'],
+        ['updated_at', 'timestamptz']
+      ])
+    );
+    insertedCounts.set('memory_remediation_proposals', (insertedCounts.get('memory_remediation_proposals') ?? 0) + ins);
+  }
+
+  // 9. remediation_approvals
+  for (let i = 0; i < plan.remediationApprovals.length; i += batchSize) {
+    const chunk = plan.remediationApprovals.slice(i, i + batchSize).map((r) => [
+      r.id,
+      r.proposal_id,
+      r.scope_type,
+      r.scope_id,
+      r.decision,
+      r.decided_by,
+      r.decided_at,
+      r.expires_at,
+      r.bound_proposal_digest,
+      r.bound_action_type,
+      r.bound_target_memory_id,
+      r.bound_target_version,
+      r.bound_target_content_hash,
+      r.bound_evidence_snapshot_hash,
+      r.approval_signature,
+      r.reason ?? null,
+      r.consumed_at ?? null,
+      r.consumed_by_job_id ?? null,
+      r.expired_at ?? null
+    ]);
+    const ins = await insertBatch(
+      tx,
+      'remediation_approvals',
+      [
+        'id', 'proposal_id', 'scope_type', 'scope_id', 'decision', 'decided_by', 'decided_at', 'expires_at',
+        'bound_proposal_digest', 'bound_action_type', 'bound_target_memory_id', 'bound_target_version',
+        'bound_target_content_hash', 'bound_evidence_snapshot_hash', 'approval_signature', 'reason',
+        'consumed_at', 'consumed_by_job_id', 'expired_at'
+      ],
+      chunk,
+      new Map([
+        ['decided_at', 'timestamptz'],
+        ['expires_at', 'timestamptz'],
+        ['consumed_at', 'timestamptz'],
+        ['expired_at', 'timestamptz']
+      ])
+    );
+    insertedCounts.set('remediation_approvals', (insertedCounts.get('remediation_approvals') ?? 0) + ins);
+  }
+
+  // 10. memory_remediation_events
+  for (let i = 0; i < plan.remediationEvents.length; i += batchSize) {
+    const chunk = plan.remediationEvents.slice(i, i + batchSize).map((r) => [
+      r.id,
+      r.proposal_id,
+      r.scope_type,
+      r.scope_id,
+      r.from_status ?? null,
+      r.to_status,
+      r.actor,
+      r.reason ?? null,
+      r.details_json ?? '{}',
+      r.created_at
+    ]);
+    const ins = await insertBatch(
+      tx,
+      'memory_remediation_events',
+      ['id', 'proposal_id', 'scope_type', 'scope_id', 'from_status', 'to_status', 'actor', 'reason', 'details_json', 'created_at'],
+      chunk,
+      new Map([['created_at', 'timestamptz']])
+    );
+    insertedCounts.set('memory_remediation_events', (insertedCounts.get('memory_remediation_events') ?? 0) + ins);
+  }
+
+  // 11. remediation_approval_policies
+  for (let i = 0; i < plan.approvalPolicies.length; i += batchSize) {
+    const chunk = plan.approvalPolicies.slice(i, i + batchSize).map((r) => [
+      r.scope_type,
+      r.scope_id,
+      r.approval_expiration_ms,
+      r.authorized_approver_roles_json,
+      Boolean(r.require_reason_on_approve),
+      Boolean(r.require_reason_on_reject),
+      r.max_pending_proposals,
+      r.max_proposals_per_scan,
+      r.max_findings_per_scan,
+      r.max_batch_approve_size,
+      r.lease_cleanup_retention_ms,
+      r.updated_by,
+      r.reason ?? null,
+      r.created_at,
+      r.updated_at
+    ]);
+    const ins = await insertBatch(
+      tx,
+      'remediation_approval_policies',
+      [
+        'scope_type', 'scope_id', 'approval_expiration_ms', 'authorized_approver_roles_json',
+        'require_reason_on_approve', 'require_reason_on_reject', 'max_pending_proposals',
+        'max_proposals_per_scan', 'max_findings_per_scan', 'max_batch_approve_size',
+        'lease_cleanup_retention_ms', 'updated_by', 'reason', 'created_at', 'updated_at'
+      ],
+      chunk,
+      new Map([['created_at', 'timestamptz'], ['updated_at', 'timestamptz']]),
+      '(scope_type, scope_id)'
+    );
+    insertedCounts.set('remediation_approval_policies', (insertedCounts.get('remediation_approval_policies') ?? 0) + ins);
+  }
+
+  // 12. remediation_policy_events
+  for (let i = 0; i < plan.policyEvents.length; i += batchSize) {
+    const chunk = plan.policyEvents.slice(i, i + batchSize).map((r) => [
+      r.id,
+      r.scope_type,
+      r.scope_id,
+      r.changed_by,
+      r.reason ?? null,
+      r.previous_policy_json ?? null,
+      r.new_policy_json,
+      r.created_at
+    ]);
+    const ins = await insertBatch(
+      tx,
+      'remediation_policy_events',
+      ['id', 'scope_type', 'scope_id', 'changed_by', 'reason', 'previous_policy_json', 'new_policy_json', 'created_at'],
+      chunk,
+      new Map([['created_at', 'timestamptz']])
+    );
+    insertedCounts.set('remediation_policy_events', (insertedCounts.get('remediation_policy_events') ?? 0) + ins);
+  }
+
+  // 13. remediation_maintenance_runs
+  for (let i = 0; i < plan.maintenanceRuns.length; i += batchSize) {
+    const chunk = plan.maintenanceRuns.slice(i, i + batchSize).map((r) => {
+      const scheduleId = r.schedule_id && plan.combinedScheduleIdSet.has(String(r.schedule_id)) ? String(r.schedule_id) : null;
+      const jobId = r.background_job_id && plan.combinedJobIdSet.has(String(r.background_job_id)) ? String(r.background_job_id) : null;
+      return [
+        r.id,
+        scheduleId,
+        jobId,
+        r.scope_type,
+        r.scope_id,
+        r.status,
+        r.worker_id ?? null,
+        r.fencing_token ?? null,
+        r.expired_proposals_count ?? 0,
+        r.expired_approvals_count ?? 0,
+        r.abandoned_executions_recovered_count ?? 0,
+        r.retried_jobs_count ?? 0,
+        r.permanently_failed_jobs_count ?? 0,
+        r.cleaned_leases_count ?? 0,
+        r.errors_json ?? '[]',
+        r.started_at,
+        r.completed_at,
+        r.duration_ms ?? 0,
+        r.created_at
+      ];
+    });
+    const ins = await insertBatch(
+      tx,
+      'remediation_maintenance_runs',
+      [
+        'id', 'schedule_id', 'background_job_id', 'scope_type', 'scope_id', 'status',
+        'worker_id', 'fencing_token', 'expired_proposals_count', 'expired_approvals_count',
+        'abandoned_executions_recovered_count', 'retried_jobs_count', 'permanently_failed_jobs_count',
+        'cleaned_leases_count', 'errors_json', 'started_at', 'completed_at', 'duration_ms', 'created_at'
+      ],
+      chunk,
+      new Map([['started_at', 'timestamptz'], ['completed_at', 'timestamptz'], ['created_at', 'timestamptz']])
+    );
+    insertedCounts.set('remediation_maintenance_runs', (insertedCounts.get('remediation_maintenance_runs') ?? 0) + ins);
+  }
 }

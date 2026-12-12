@@ -27,6 +27,9 @@ export class ApprovalBroker {
   private readonly auditRepo?: AuditRepository;
 
   constructor(taskRepo: TaskRepository, auditRepo?: AuditRepository) {
+    if (auditRepo && auditRepo.isPostgres !== taskRepo.isPostgres) {
+      throw new ValidationError('TaskRepository and AuditRepository must use the same storage backend.');
+    }
     this.taskRepo = taskRepo;
     this.auditRepo = auditRepo;
   }
@@ -60,7 +63,7 @@ export class ApprovalBroker {
       parameterDiff: input.parameterDiff,
       expiresAt
     });
-    this.auditApprovalRequested(input, request, expiresAt);
+    await this.auditApprovalRequestedAsync(input, request, expiresAt);
     return request;
   }
 
@@ -111,7 +114,7 @@ export class ApprovalBroker {
     }
 
     const updated = await this.taskRepo.updateApprovalDecisionAsync(existing.id, decision, decidedBy);
-    this.auditApprovalDecided(existing, decision, decidedBy, updated.decidedAt);
+    await this.auditApprovalDecidedAsync(existing, decision, decidedBy, updated.decidedAt);
     return updated;
   }
 
@@ -155,6 +158,28 @@ export class ApprovalBroker {
     }
   }
 
+  private async auditApprovalRequestedAsync(
+    input: RequestApprovalInput,
+    request: ApprovalRequest,
+    expiresAt: string
+  ): Promise<void> {
+    if (this.auditRepo) {
+      await this.auditRepo.appendEventAsync({
+        taskId: input.taskId,
+        eventType: 'APPROVAL_REQUESTED',
+        actor: 'POLICY_ENGINE',
+        details: {
+          approvalId: request.id,
+          stepId: input.stepId,
+          riskTier: input.riskTier,
+          actionSummary: input.actionSummary,
+          targetResource: input.targetResource,
+          expiresAt
+        }
+      });
+    }
+  }
+
   private auditApprovalDecided(
     existing: ApprovalRequest,
     decision: 'APPROVED' | 'REJECTED',
@@ -163,6 +188,27 @@ export class ApprovalBroker {
   ): void {
     if (this.auditRepo) {
       this.auditRepo.appendEvent({
+        taskId: existing.taskId,
+        eventType: 'APPROVAL_DECIDED',
+        actor: 'USER',
+        details: {
+          approvalId: existing.id,
+          decision,
+          decidedBy,
+          decidedAt
+        }
+      });
+    }
+  }
+
+  private async auditApprovalDecidedAsync(
+    existing: ApprovalRequest,
+    decision: 'APPROVED' | 'REJECTED',
+    decidedBy: string,
+    decidedAt: string | null
+  ): Promise<void> {
+    if (this.auditRepo) {
+      await this.auditRepo.appendEventAsync({
         taskId: existing.taskId,
         eventType: 'APPROVAL_DECIDED',
         actor: 'USER',

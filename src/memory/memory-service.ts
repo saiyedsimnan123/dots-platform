@@ -251,12 +251,18 @@ export class MemoryService {
       throw new ValidationError('MemoryRepository must be provided to MemoryService.');
     }
 
-    // Transaction boundary invariant: AuditRepository must share the exact same DatabaseManager
-    // instance as MemoryRepository when using SQLite.
-    if (options.auditRepo && !options.memoryRepo.isPostgres && options.auditRepo.db !== options.memoryRepo.db) {
-      throw new ValidationError(
-        'MemoryRepository and AuditRepository must share the exact same DatabaseManager instance to guarantee transactional atomicity.'
-      );
+    // Transaction boundary invariant: AuditRepository must share backend parity (and SQLite DatabaseManager) with MemoryRepository.
+    if (options.auditRepo) {
+      if (options.auditRepo.isPostgres !== options.memoryRepo.isPostgres) {
+        throw new ValidationError(
+          'MemoryRepository and AuditRepository must use the same storage backend.'
+        );
+      }
+      if (!options.memoryRepo.isPostgres && options.auditRepo.db !== options.memoryRepo.db) {
+        throw new ValidationError(
+          'MemoryRepository and AuditRepository must share the exact same DatabaseManager instance to guarantee transactional atomicity.'
+        );
+      }
     }
 
     // TaskRepository must share backend parity with MemoryRepository.
@@ -7009,7 +7015,7 @@ export class MemoryService {
     }
 
     try {
-      this.auditRepo.appendEvent({
+      await this.auditRepo.appendEventAsync({
         taskId,
         eventType,
         actor: caller.actor,

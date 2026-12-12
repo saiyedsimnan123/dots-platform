@@ -26,6 +26,7 @@ import type {
   RemediationMaintenanceConfig,
   Schedule,
   ScheduleOccurrence,
+  ScheduleStatus,
   Task,
   UpdateScheduleInput
 } from '../domain/types.ts';
@@ -128,9 +129,19 @@ export class TaskScheduler {
   private systemTaskInitialized: boolean = false;
 
   constructor(options: TaskSchedulerOptions) {
-    if (options.scheduleRepo.db !== options.auditRepo.db) {
+    if (options.scheduleRepo.isPostgres !== options.auditRepo.isPostgres) {
+      throw new ValidationError(
+        'ScheduleRepository and AuditRepository must use the same storage backend.'
+      );
+    }
+    if (!options.scheduleRepo.isPostgres && options.scheduleRepo.db !== options.auditRepo.db) {
       throw new ValidationError(
         'ScheduleRepository and AuditRepository must share the exact same DatabaseManager instance.'
+      );
+    }
+    if (options.scheduleRepo.isPostgres !== options.taskRepo.isPostgres) {
+      throw new ValidationError(
+        'ScheduleRepository and TaskRepository must use the same storage backend.'
       );
     }
     if (!options.taskRepo.isPostgres && options.scheduleRepo.db !== options.taskRepo.db) {
@@ -201,7 +212,7 @@ export class TaskScheduler {
 
   // --- Schedule Management API ---
 
-  public createSchedule(caller: CallerContext, input: CreateScheduleInput): Schedule {
+  private prepareCreateSchedule(caller: CallerContext, input: CreateScheduleInput) {
     const verified = this.verifyCaller(caller, 'WRITE');
 
     if (!input || typeof input !== 'object') {
@@ -264,7 +275,7 @@ export class TaskScheduler {
       input.requireApproval ||
       (jobKind === 'MEMORY_MAINTENANCE' && (maintenanceConfig as MemoryMaintenanceConfig | undefined)?.proposeArchiveForStale)
     );
-    const initialStatus = input.active === false ? 'PAUSED' : 'ACTIVE';
+    const initialStatus: ScheduleStatus = input.active === false ? 'PAUSED' : 'ACTIVE';
 
     let runAt: string | null = null;
     let intervalMs: number | null = null;
@@ -318,8 +329,9 @@ export class TaskScheduler {
     const metadataJson = input.metadata ? JSON.stringify(input.metadata) : null;
     const maintenanceConfigJson = maintenanceConfig ? JSON.stringify(maintenanceConfig) : null;
 
-    const schedule = this.scheduleRepo.db.transaction(() => {
-      const created = this.scheduleRepo.createSchedule({
+    return {
+      verified,
+      persistParams: {
         id: input.id,
         name: input.name.trim(),
         goal: input.goal.trim(),
@@ -338,7 +350,7 @@ export class TaskScheduler {
         requireApproval,
         ownerPrincipalId: verified.principalId ?? verified.actor,
         missedRunPolicy,
-        overlapPolicy: 'SKIP',
+        overlapPolicy: 'SKIP' as const,
         maxConsecutiveFailures: maxFailures,
         scopeType: verified.scope.scopeType,
         scopeId: verified.scope.scopeId,
@@ -346,7 +358,15 @@ export class TaskScheduler {
         metadataJson,
         nextRunAt,
         pausedReason: initialStatus === 'PAUSED' ? 'Created deactivated (active=false).' : null
-      });
+      }
+    };
+  }
+
+  public createSchedule(caller: CallerContext, input: CreateScheduleInput): Schedule {
+    const { verified, persistParams } = this.prepareCreateSchedule(caller, input);
+
+    const schedule = this.scheduleRepo.db.transaction(() => {
+      const created = this.scheduleRepo.createSchedule(persistParams);
 
       this.appendSchedulerAudit('SCHEDULE_CREATED', verified.actor === 'SYSTEM' ? 'SYSTEM' : 'USER', {
         scheduleId: created.id,
@@ -379,9 +399,61 @@ export class TaskScheduler {
     return schedule;
   }
 
+  public async createScheduleAsync(caller: CallerContext, input: CreateScheduleInput): Promise<Schedule> {
+    if (!this.scheduleRepo.isPostgres) {
+      return this.createSchedule(caller, input);
+    }
+    await this.ensureSystemSchedulerTaskAsync();
+    const { verified, persistParams } = this.prepareCreateSchedule(caller, input);
+
+    const schedule = await this.scheduleRepo.transactionAsync(async () => {
+      const created = await this.scheduleRepo.createScheduleAsync(persistParams);
+      await this.appendSchedulerAuditAsync('SCHEDULE_CREATED', verified.actor === 'SYSTEM' ? 'SYSTEM' : 'USER', {
+        scheduleId: created.id,
+        scheduleType: created.scheduleType,
+        jobKind: created.jobKind,
+        timezone: created.timezone,
+        priority: created.priority,
+        scopeType: created.scopeType,
+        scopeId: created.scopeId,
+        nextRunAt: created.nextRunAt
+      });
+      return created;
+    });
+
+    await this.eventBus?.emitAsync({
+      type: 'schedule.created',
+      scope: verified.scope,
+      scheduleId: schedule.id,
+      data: { schedule }
+    });
+
+    this.logger?.info('scheduler', 'schedule_created', {
+      scheduleId: schedule.id,
+      scheduleType: schedule.scheduleType,
+      scopeType: schedule.scopeType,
+      scopeId: schedule.scopeId
+    });
+
+    return schedule;
+  }
+
   public getSchedule(caller: CallerContext, scheduleId: string): Schedule {
     const verified = this.verifyCaller(caller, 'READ');
     const schedule = this.scheduleRepo.getScheduleById(scheduleId);
+    if (!schedule) {
+      throw new ScheduleNotFoundError(scheduleId);
+    }
+    this.assertScheduleScope(schedule, verified);
+    return schedule;
+  }
+
+  public async getScheduleAsync(caller: CallerContext, scheduleId: string): Promise<Schedule> {
+    if (!this.scheduleRepo.isPostgres) {
+      return this.getSchedule(caller, scheduleId);
+    }
+    const verified = this.verifyCaller(caller, 'READ');
+    const schedule = await this.scheduleRepo.getScheduleByIdAsync(scheduleId);
     if (!schedule) {
       throw new ScheduleNotFoundError(scheduleId);
     }
@@ -412,6 +484,32 @@ export class TaskScheduler {
     });
   }
 
+  public async listSchedulesAsync(caller: CallerContext, filter: ListSchedulesFilter = {}): Promise<Schedule[]> {
+    if (!this.scheduleRepo.isPostgres) {
+      return this.listSchedules(caller, filter);
+    }
+    const verified = this.verifyCaller(caller, 'READ');
+
+    if (filter.scopeType && filter.scopeType !== verified.scope.scopeType) {
+      throw new SecurityViolationError(
+        `Requested scopeType '${filter.scopeType}' does not match caller scope.`,
+        'SCHEDULE_SCOPE_MISMATCH'
+      );
+    }
+    if (filter.scopeId && filter.scopeId !== verified.scope.scopeId) {
+      throw new SecurityViolationError(
+        `Requested scopeId '${filter.scopeId}' does not match caller scope.`,
+        'SCHEDULE_SCOPE_MISMATCH'
+      );
+    }
+
+    return this.scheduleRepo.listSchedulesAsync({
+      ...filter,
+      scopeType: verified.scope.scopeType,
+      scopeId: verified.scope.scopeId
+    });
+  }
+
   public listOccurrences(
     caller: CallerContext,
     scheduleId: string,
@@ -420,6 +518,19 @@ export class TaskScheduler {
   ): ScheduleOccurrence[] {
     this.getSchedule(caller, scheduleId);
     return this.scheduleRepo.listOccurrencesByScheduleId(scheduleId, limit, offset);
+  }
+
+  public async listOccurrencesAsync(
+    caller: CallerContext,
+    scheduleId: string,
+    limit: number = 50,
+    offset: number = 0
+  ): Promise<ScheduleOccurrence[]> {
+    if (!this.scheduleRepo.isPostgres) {
+      return this.listOccurrences(caller, scheduleId, limit, offset);
+    }
+    await this.getScheduleAsync(caller, scheduleId);
+    return this.scheduleRepo.listOccurrencesByScheduleIdAsync(scheduleId, limit, offset);
   }
 
   public pauseSchedule(caller: CallerContext, scheduleId: string, reason?: string): Schedule {
@@ -452,8 +563,66 @@ export class TaskScheduler {
     return updated;
   }
 
+  public async pauseScheduleAsync(caller: CallerContext, scheduleId: string, reason?: string): Promise<Schedule> {
+    if (!this.scheduleRepo.isPostgres) {
+      return this.pauseSchedule(caller, scheduleId, reason);
+    }
+    await this.ensureSystemSchedulerTaskAsync();
+    const verified = this.verifyCaller(caller, 'WRITE');
+    const existing = await this.getScheduleAsync(caller, scheduleId);
+    this.assertScheduleOwnershipOrAdmin(existing, verified, 'pause');
+
+    if (existing.status === 'PAUSED') {
+      return existing;
+    }
+
+    const updated = await this.scheduleRepo.transactionAsync(async () => {
+      const next = await this.scheduleRepo.updateScheduleStatusAsync(scheduleId, 'ACTIVE', 'PAUSED', {
+        pausedReason: reason ?? 'Paused by user'
+      });
+      await this.appendSchedulerAuditAsync('SCHEDULE_PAUSED', verified.actor === 'SYSTEM' ? 'SYSTEM' : 'USER', {
+        scheduleId,
+        reason: next.pausedReason
+      });
+      return next;
+    });
+
+    await this.eventBus?.emitAsync({
+      type: 'schedule.updated',
+      scope: { scopeType: updated.scopeType, scopeId: updated.scopeId },
+      scheduleId: updated.id,
+      data: { schedule: updated }
+    });
+
+    return updated;
+  }
+
   public deactivateSchedule(caller: CallerContext, scheduleId: string, reason?: string): Schedule {
     return this.pauseSchedule(caller, scheduleId, reason ?? 'Deactivated by user');
+  }
+
+  public async deactivateScheduleAsync(caller: CallerContext, scheduleId: string, reason?: string): Promise<Schedule> {
+    return this.pauseScheduleAsync(caller, scheduleId, reason ?? 'Deactivated by user');
+  }
+
+  private computeResumeNextRunAt(existing: Schedule, now: Date): string | null {
+    let nextRunAt = existing.nextRunAt;
+    if (existing.scheduleType === 'INTERVAL' && existing.intervalMs) {
+      const nextMs = nextRunAt ? new Date(nextRunAt).getTime() : 0;
+      if (!nextRunAt || nextMs <= now.getTime()) {
+        nextRunAt = new Date(now.getTime() + existing.intervalMs).toISOString();
+      }
+    } else if (existing.scheduleType === 'CRON' && existing.cronExpression) {
+      const nextMs = nextRunAt ? new Date(nextRunAt).getTime() : 0;
+      if (!nextRunAt || nextMs <= now.getTime()) {
+        nextRunAt = computeNextCronRun(
+          existing.cronExpression,
+          now,
+          existing.timezone ?? 'UTC'
+        ).toISOString();
+      }
+    }
+    return nextRunAt;
   }
 
   public resumeSchedule(caller: CallerContext, scheduleId: string, now: Date = new Date()): Schedule {
@@ -472,22 +641,7 @@ export class TaskScheduler {
       );
     }
 
-    let nextRunAt = existing.nextRunAt;
-    if (existing.scheduleType === 'INTERVAL' && existing.intervalMs) {
-      const nextMs = nextRunAt ? new Date(nextRunAt).getTime() : 0;
-      if (!nextRunAt || nextMs <= now.getTime()) {
-        nextRunAt = new Date(now.getTime() + existing.intervalMs).toISOString();
-      }
-    } else if (existing.scheduleType === 'CRON' && existing.cronExpression) {
-      const nextMs = nextRunAt ? new Date(nextRunAt).getTime() : 0;
-      if (!nextRunAt || nextMs <= now.getTime()) {
-        nextRunAt = computeNextCronRun(
-          existing.cronExpression,
-          now,
-          existing.timezone ?? 'UTC'
-        ).toISOString();
-      }
-    }
+    const nextRunAt = this.computeResumeNextRunAt(existing, now);
 
     const updated = this.scheduleRepo.db.transaction(() => {
       const next = this.scheduleRepo.updateScheduleStatus(scheduleId, 'PAUSED', 'ACTIVE', {
@@ -513,24 +667,65 @@ export class TaskScheduler {
     return updated;
   }
 
+  public async resumeScheduleAsync(caller: CallerContext, scheduleId: string, now: Date = new Date()): Promise<Schedule> {
+    if (!this.scheduleRepo.isPostgres) {
+      return this.resumeSchedule(caller, scheduleId, now);
+    }
+    await this.ensureSystemSchedulerTaskAsync();
+    const verified = this.verifyCaller(caller, 'WRITE');
+    const existing = await this.getScheduleAsync(caller, scheduleId);
+    this.assertScheduleOwnershipOrAdmin(existing, verified, 'resume');
+
+    if (existing.status === 'ACTIVE') {
+      return existing;
+    }
+    if (existing.status !== 'PAUSED') {
+      throw new ScheduleConflictError(
+        `Cannot resume schedule '${scheduleId}' from status '${existing.status}'.`,
+        scheduleId,
+        { currentStatus: existing.status }
+      );
+    }
+
+    const nextRunAt = this.computeResumeNextRunAt(existing, now);
+
+    const updated = await this.scheduleRepo.transactionAsync(async () => {
+      const next = await this.scheduleRepo.updateScheduleStatusAsync(scheduleId, 'PAUSED', 'ACTIVE', {
+        nextRunAt,
+        pausedReason: null,
+        resetFailures: true,
+        updatedAt: now.toISOString()
+      });
+      await this.appendSchedulerAuditAsync('SCHEDULE_RESUMED', verified.actor === 'SYSTEM' ? 'SYSTEM' : 'USER', {
+        scheduleId,
+        nextRunAt: next.nextRunAt
+      });
+      return next;
+    });
+
+    await this.eventBus?.emitAsync({
+      type: 'schedule.updated',
+      scope: { scopeType: updated.scopeType, scopeId: updated.scopeId },
+      scheduleId: updated.id,
+      data: { schedule: updated }
+    });
+
+    return updated;
+  }
+
   public activateSchedule(caller: CallerContext, scheduleId: string, now: Date = new Date()): Schedule {
     return this.resumeSchedule(caller, scheduleId, now);
   }
 
-  public updateSchedule(
-    caller: CallerContext,
-    scheduleId: string,
-    input: UpdateScheduleInput,
-    now: Date = new Date()
-  ): Schedule {
-    const verified = this.verifyCaller(caller, 'WRITE');
-    const existing = this.getSchedule(caller, scheduleId);
-    this.assertScheduleOwnershipOrAdmin(existing, verified, 'update');
+  public async activateScheduleAsync(caller: CallerContext, scheduleId: string, now: Date = new Date()): Promise<Schedule> {
+    return this.resumeScheduleAsync(caller, scheduleId, now);
+  }
 
+  private prepareUpdateSchedule(existing: Schedule, input: UpdateScheduleInput, now: Date) {
     if (existing.status === 'CANCELLED' || existing.status === 'COMPLETED') {
       throw new ScheduleConflictError(
-        `Cannot update schedule '${scheduleId}' in terminal status '${existing.status}'.`,
-        scheduleId,
+        `Cannot update schedule '${existing.id}' in terminal status '${existing.status}'.`,
+        existing.id,
         { currentStatus: existing.status }
       );
     }
@@ -637,26 +832,40 @@ export class TaskScheduler {
       }
     }
 
+    return {
+      ...(name !== undefined ? { name } : {}),
+      ...(goal !== undefined ? { goal } : {}),
+      ...(input.scheduleType !== undefined ? { scheduleType } : {}),
+      ...(runAt !== undefined ? { runAt } : {}),
+      ...(intervalMs !== undefined ? { intervalMs } : {}),
+      ...(cronExpression !== undefined ? { cronExpression } : {}),
+      ...(input.timezone !== undefined ? { timezone } : {}),
+      ...(priority !== undefined ? { priority } : {}),
+      ...(maintenanceConfigJson !== undefined ? { maintenanceConfigJson } : {}),
+      ...(maxRetries !== undefined ? { maxRetries } : {}),
+      ...(retryBackoffMs !== undefined ? { retryBackoffMs } : {}),
+      ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
+      ...(missedRunPolicy !== undefined ? { missedRunPolicy } : {}),
+      ...(maxFailures !== undefined ? { maxConsecutiveFailures: maxFailures } : {}),
+      ...(input.metadata !== undefined ? { metadataJson: JSON.stringify(input.metadata) } : {}),
+      ...(nextRunAt !== undefined ? { nextRunAt } : {}),
+      updatedAt: now.toISOString()
+    };
+  }
+
+  public updateSchedule(
+    caller: CallerContext,
+    scheduleId: string,
+    input: UpdateScheduleInput,
+    now: Date = new Date()
+  ): Schedule {
+    const verified = this.verifyCaller(caller, 'WRITE');
+    const existing = this.getSchedule(caller, scheduleId);
+    this.assertScheduleOwnershipOrAdmin(existing, verified, 'update');
+    const updatePayload = this.prepareUpdateSchedule(existing, input, now);
+
     const updated = this.scheduleRepo.db.transaction(() => {
-      const next = this.scheduleRepo.updateScheduleConfig(scheduleId, {
-        ...(name !== undefined ? { name } : {}),
-        ...(goal !== undefined ? { goal } : {}),
-        ...(input.scheduleType !== undefined ? { scheduleType } : {}),
-        ...(runAt !== undefined ? { runAt } : {}),
-        ...(intervalMs !== undefined ? { intervalMs } : {}),
-        ...(cronExpression !== undefined ? { cronExpression } : {}),
-        ...(input.timezone !== undefined ? { timezone } : {}),
-        ...(priority !== undefined ? { priority } : {}),
-        ...(maintenanceConfigJson !== undefined ? { maintenanceConfigJson } : {}),
-        ...(maxRetries !== undefined ? { maxRetries } : {}),
-        ...(retryBackoffMs !== undefined ? { retryBackoffMs } : {}),
-        ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
-        ...(missedRunPolicy !== undefined ? { missedRunPolicy } : {}),
-        ...(maxFailures !== undefined ? { maxConsecutiveFailures: maxFailures } : {}),
-        ...(input.metadata !== undefined ? { metadataJson: JSON.stringify(input.metadata) } : {}),
-        ...(nextRunAt !== undefined ? { nextRunAt } : {}),
-        updatedAt: now.toISOString()
-      });
+      const next = this.scheduleRepo.updateScheduleConfig(scheduleId, updatePayload);
       this.appendSchedulerAudit('SCHEDULE_UPDATED', verified.actor === 'SYSTEM' ? 'SYSTEM' : 'USER', {
         scheduleId: next.id,
         timezone: next.timezone,
@@ -669,6 +878,44 @@ export class TaskScheduler {
     });
 
     this.eventBus?.emit({
+      type: 'schedule.updated',
+      scope: { scopeType: updated.scopeType, scopeId: updated.scopeId },
+      scheduleId: updated.id,
+      data: { schedule: updated }
+    });
+
+    return updated;
+  }
+
+  public async updateScheduleAsync(
+    caller: CallerContext,
+    scheduleId: string,
+    input: UpdateScheduleInput,
+    now: Date = new Date()
+  ): Promise<Schedule> {
+    if (!this.scheduleRepo.isPostgres) {
+      return this.updateSchedule(caller, scheduleId, input, now);
+    }
+    await this.ensureSystemSchedulerTaskAsync();
+    const verified = this.verifyCaller(caller, 'WRITE');
+    const existing = await this.getScheduleAsync(caller, scheduleId);
+    this.assertScheduleOwnershipOrAdmin(existing, verified, 'update');
+    const updatePayload = this.prepareUpdateSchedule(existing, input, now);
+
+    const updated = await this.scheduleRepo.transactionAsync(async () => {
+      const next = await this.scheduleRepo.updateScheduleConfigAsync(scheduleId, updatePayload);
+      await this.appendSchedulerAuditAsync('SCHEDULE_UPDATED', verified.actor === 'SYSTEM' ? 'SYSTEM' : 'USER', {
+        scheduleId: next.id,
+        timezone: next.timezone,
+        priority: next.priority,
+        nextRunAt: next.nextRunAt,
+        scopeType: next.scopeType,
+        scopeId: next.scopeId
+      });
+      return next;
+    });
+
+    await this.eventBus?.emitAsync({
       type: 'schedule.updated',
       scope: { scopeType: updated.scopeType, scopeId: updated.scopeId },
       scheduleId: updated.id,
@@ -726,35 +973,34 @@ export class TaskScheduler {
   }
 
   public async cancelScheduleAsync(caller: CallerContext, scheduleId: string): Promise<Schedule> {
+    if (!this.scheduleRepo.isPostgres && !this.taskRepo.isPostgres) {
+      return this.cancelSchedule(caller, scheduleId);
+    }
     await this.ensureSystemSchedulerTaskAsync();
     const verified = this.verifyCaller(caller, 'WRITE');
-    const existing = this.getSchedule(caller, scheduleId);
+    const existing = await this.getScheduleAsync(caller, scheduleId);
     this.assertScheduleOwnershipOrAdmin(existing, verified, 'cancel');
 
     if (existing.status === 'CANCELLED') {
       return existing;
     }
 
-    if (!this.taskRepo.isPostgres) {
-      return this.cancelSchedule(caller, scheduleId);
-    }
-
     let cancelTaskId: string | null = null;
-    const updated = this.scheduleRepo.db.transaction(() => {
-      const next = this.scheduleRepo.updateScheduleStatus(
+    const updated = await this.scheduleRepo.transactionAsync(async () => {
+      const next = await this.scheduleRepo.updateScheduleStatusAsync(
         scheduleId,
         ['ACTIVE', 'PAUSED'],
         'CANCELLED',
         { nextRunAt: null }
       );
-      const activeOcc = this.scheduleRepo.getActiveOccurrenceForSchedule(scheduleId);
+      const activeOcc = await this.scheduleRepo.getActiveOccurrenceForScheduleAsync(scheduleId);
       if (activeOcc && (activeOcc.status === 'CLAIMED' || activeOcc.status === 'TASK_CREATED')) {
-        this.scheduleRepo.updateOccurrenceStatus(activeOcc.id, 'CANCELLED', {
+        await this.scheduleRepo.updateOccurrenceStatusAsync(activeOcc.id, 'CANCELLED', {
           errorSummary: 'Schedule cancelled before execution.'
         });
         cancelTaskId = activeOcc.taskId ?? null;
       }
-      this.appendSchedulerAudit('SCHEDULE_CANCELLED', verified.actor === 'SYSTEM' ? 'SYSTEM' : 'USER', {
+      await this.appendSchedulerAuditAsync('SCHEDULE_CANCELLED', verified.actor === 'SYSTEM' ? 'SYSTEM' : 'USER', {
         scheduleId
       });
       return next;
@@ -767,7 +1013,7 @@ export class TaskScheduler {
       }
     }
 
-    this.eventBus?.emit({
+    await this.eventBus?.emitAsync({
       type: 'schedule.updated',
       scope: { scopeType: updated.scopeType, scopeId: updated.scopeId },
       scheduleId: updated.id,
@@ -804,7 +1050,7 @@ export class TaskScheduler {
    */
   public async recoverInterruptedOccurrences(now: Date = new Date()): Promise<void> {
     await this.ensureSystemSchedulerTaskAsync();
-    const incomplete = this.scheduleRepo.listIncompleteOccurrences();
+    const incomplete = await this.scheduleRepo.listIncompleteOccurrencesAsync();
     for (const occ of incomplete) {
       if (this.isStopping) {
         break;
@@ -816,7 +1062,7 @@ export class TaskScheduler {
   private async runTickInternal(now: Date): Promise<void> {
     await this.ensureSystemSchedulerTaskAsync();
     // 1. Reconcile any incomplete occurrences (e.g., tasks whose approvals were decided)
-    const incomplete = this.scheduleRepo.listIncompleteOccurrences();
+    const incomplete = await this.scheduleRepo.listIncompleteOccurrencesAsync();
     for (const occ of incomplete) {
       if (this.isStopping) {
         return;
@@ -826,7 +1072,10 @@ export class TaskScheduler {
 
     // 2. Process due active schedules with bounded worker concurrency
     const nowIso = now.toISOString();
-    const dueSchedules = this.scheduleRepo.listDueSchedules(nowIso, Math.max(20, this.maxConcurrentSchedules * 4));
+    const dueSchedules = await this.scheduleRepo.listDueSchedulesAsync(
+      nowIso,
+      Math.max(20, this.maxConcurrentSchedules * 4)
+    );
 
     if (this.maxConcurrentSchedules <= 1) {
       for (const schedule of dueSchedules) {
@@ -848,7 +1097,7 @@ export class TaskScheduler {
   }
 
   private async reconcileSingleOccurrence(occ: ScheduleOccurrence, now: Date): Promise<void> {
-    const schedule = this.scheduleRepo.getScheduleById(occ.scheduleId);
+    const schedule = await this.scheduleRepo.getScheduleByIdAsync(occ.scheduleId);
     if (!schedule) {
       return;
     }
@@ -862,8 +1111,13 @@ export class TaskScheduler {
 
       if (existingTask) {
         // Crash occurred AFTER task creation but BEFORE occurrence update
-        currentOcc = this.scheduleRepo.db.transaction(() => {
-          const linked = this.scheduleRepo.linkTaskToOccurrence(currentOcc.id, existingTask.id, 'TASK_CREATED', now.toISOString());
+        const runLinkRecoveredTx = () => {
+          const linked = this.scheduleRepo.linkTaskToOccurrence(
+            currentOcc.id,
+            existingTask.id,
+            'TASK_CREATED',
+            now.toISOString()
+          );
           if (schedule.scheduleType === 'ONE_TIME') {
             this.scheduleRepo.advanceNextRunAt(schedule.id, null, now.toISOString());
           } else if (schedule.scheduleType === 'INTERVAL' && schedule.intervalMs) {
@@ -892,11 +1146,50 @@ export class TaskScheduler {
             recoveryCase: 'POST_TASK_CREATE_PRE_OCCURRENCE_LINK'
           }, existingTask.id);
           return linked;
-        });
+        };
+
+        currentOcc = this.scheduleRepo.isPostgres
+          ? await this.scheduleRepo.transactionAsync(async () => {
+              const linked = await this.scheduleRepo.linkTaskToOccurrenceAsync(
+                currentOcc.id,
+                existingTask.id,
+                'TASK_CREATED',
+                now.toISOString()
+              );
+              if (schedule.scheduleType === 'ONE_TIME') {
+                await this.scheduleRepo.advanceNextRunAtAsync(schedule.id, null, now.toISOString());
+              } else if (schedule.scheduleType === 'INTERVAL' && schedule.intervalMs) {
+                const dueMs = new Date(currentOcc.scheduledFor).getTime();
+                if (!schedule.nextRunAt || new Date(schedule.nextRunAt).getTime() <= dueMs) {
+                  await this.scheduleRepo.advanceNextRunAtAsync(
+                    schedule.id,
+                    this.computeNextFutureSlot(dueMs, schedule.intervalMs, now.getTime()),
+                    now.toISOString()
+                  );
+                }
+              } else if (schedule.scheduleType === 'CRON' && schedule.cronExpression) {
+                const dueDate = new Date(currentOcc.scheduledFor);
+                if (!schedule.nextRunAt || new Date(schedule.nextRunAt).getTime() <= dueDate.getTime()) {
+                  await this.scheduleRepo.advanceNextRunAtAsync(
+                    schedule.id,
+                    computeNextCronRun(schedule.cronExpression, now, schedule.timezone ?? 'UTC').toISOString(),
+                    now.toISOString()
+                  );
+                }
+              }
+              await this.appendSchedulerAuditAsync('SCHEDULE_OCCURRENCE_RECOVERED', 'SYSTEM', {
+                scheduleId: schedule.id,
+                occurrenceId: currentOcc.id,
+                taskId: existingTask.id,
+                recoveryCase: 'POST_TASK_CREATE_PRE_OCCURRENCE_LINK'
+              }, existingTask.id);
+              return linked;
+            })
+          : this.scheduleRepo.db.transaction(runLinkRecoveredTx);
       } else {
         // Crash occurred AFTER claim but BEFORE task creation
         if (schedule.status !== 'ACTIVE') {
-          this.scheduleRepo.updateOccurrenceStatus(currentOcc.id, 'CANCELLED', {
+          await this.scheduleRepo.updateOccurrenceStatusAsync(currentOcc.id, 'CANCELLED', {
             errorSummary: `Schedule was ${schedule.status} during claim recovery.`,
             updatedAt: now.toISOString()
           });
@@ -913,7 +1206,7 @@ export class TaskScheduler {
 
     let task = await this.taskRepo.getTaskByIdAsync(currentOcc.taskId);
     if (!task) {
-      this.finalizeOccurrence(schedule, currentOcc, 'FAILED', 'Linked task missing during recovery.', now);
+      await this.finalizeOccurrenceAsync(schedule, currentOcc, 'FAILED', 'Linked task missing during recovery.', now);
       return;
     }
 
@@ -926,7 +1219,7 @@ export class TaskScheduler {
 
     // Crash Case 5: Task already reached terminal state before occurrence finalization
     if (TaskStateMachine.isTerminal(task.status)) {
-      this.finalizeFromTerminalTask(schedule, currentOcc, task, now);
+      await this.finalizeFromTerminalTaskAsync(schedule, currentOcc, task, now);
       return;
     }
 
@@ -937,7 +1230,7 @@ export class TaskScheduler {
       const hasDecision = approvals.some((a) => a.decision === 'APPROVED' || a.decision === 'REJECTED');
       if (hasPending || !hasDecision) {
         if (currentOcc.status !== 'AWAITING_APPROVAL') {
-          this.scheduleRepo.updateOccurrenceStatus(currentOcc.id, 'AWAITING_APPROVAL', {
+          await this.scheduleRepo.updateOccurrenceStatusAsync(currentOcc.id, 'AWAITING_APPROVAL', {
             updatedAt: now.toISOString()
           });
         }
@@ -966,35 +1259,29 @@ export class TaskScheduler {
     }
 
     // Overlap prevention: if an active occurrence exists for this schedule, record skip and advance slot
-    const existingActive = this.scheduleRepo.getActiveOccurrenceForSchedule(schedule.id);
+    const existingActive = await this.scheduleRepo.getActiveOccurrenceForScheduleAsync(schedule.id);
     if (existingActive) {
       const skipKey = `overlap:${schedule.nextRunAt}`;
-      this.scheduleRepo.db.transaction(() => {
-        this.scheduleRepo.recordSkippedOccurrence({
-          scheduleId: schedule.id,
-          occurrenceKey: skipKey,
-          scheduledFor: schedule.nextRunAt!,
-          status: 'SKIPPED_OVERLAP',
-          reason: `Skipped due to active occurrence '${existingActive.id}' (${existingActive.status}).`,
-          nowIso: now.toISOString()
-        });
-
-        if (schedule.scheduleType === 'INTERVAL' && schedule.intervalMs) {
-          const nextSlot = this.computeNextFutureSlot(dueMs, schedule.intervalMs, nowMs);
-          this.scheduleRepo.advanceNextRunAt(schedule.id, nextSlot, now.toISOString());
-        } else if (schedule.scheduleType === 'CRON' && schedule.cronExpression) {
-          const nextSlot = computeNextCronRun(schedule.cronExpression, now, schedule.timezone ?? 'UTC').toISOString();
-          this.scheduleRepo.advanceNextRunAt(schedule.id, nextSlot, now.toISOString());
-        } else {
-          this.scheduleRepo.advanceNextRunAt(schedule.id, null, now.toISOString());
-        }
-
-        this.appendSchedulerAudit('SCHEDULE_OCCURRENCE_SKIPPED', 'SYSTEM', {
+      let nextSlot: string | null = null;
+      if (schedule.scheduleType === 'INTERVAL' && schedule.intervalMs) {
+        nextSlot = this.computeNextFutureSlot(dueMs, schedule.intervalMs, nowMs);
+      } else if (schedule.scheduleType === 'CRON' && schedule.cronExpression) {
+        nextSlot = computeNextCronRun(schedule.cronExpression, now, schedule.timezone ?? 'UTC').toISOString();
+      }
+      await this.persistSkippedOccurrenceAsync({
+        schedule,
+        occurrenceKey: skipKey,
+        status: 'SKIPPED_OVERLAP',
+        reason: `Skipped due to active occurrence '${existingActive.id}' (${existingActive.status}).`,
+        nextRunAt: nextSlot,
+        markCompleted: false,
+        nowIso: now.toISOString(),
+        auditDetails: {
           scheduleId: schedule.id,
           occurrenceKey: skipKey,
           reason: 'ACTIVE_OVERLAP',
           activeOccurrenceId: existingActive.id
-        });
+        }
       });
       return;
     }
@@ -1007,24 +1294,19 @@ export class TaskScheduler {
       const isMissed = nowMs - dueMs > this.oneTimeMissedGraceMs;
       if (isMissed && schedule.missedRunPolicy === 'SKIP') {
         const missKey = `missed:${schedule.nextRunAt}`;
-        this.scheduleRepo.db.transaction(() => {
-          this.scheduleRepo.recordSkippedOccurrence({
-            scheduleId: schedule.id,
-            occurrenceKey: missKey,
-            scheduledFor: schedule.nextRunAt!,
-            status: 'SKIPPED_MISSED',
-            reason: 'One-time schedule missed while offline and missedRunPolicy=SKIP.',
-            nowIso: now.toISOString()
-          });
-          this.scheduleRepo.updateScheduleStatus(schedule.id, 'ACTIVE', 'COMPLETED', {
-            nextRunAt: null,
-            updatedAt: now.toISOString()
-          });
-          this.appendSchedulerAudit('SCHEDULE_OCCURRENCE_SKIPPED', 'SYSTEM', {
+        await this.persistSkippedOccurrenceAsync({
+          schedule,
+          occurrenceKey: missKey,
+          status: 'SKIPPED_MISSED',
+          reason: 'One-time schedule missed while offline and missedRunPolicy=SKIP.',
+          nextRunAt: null,
+          markCompleted: true,
+          nowIso: now.toISOString(),
+          auditDetails: {
             scheduleId: schedule.id,
             occurrenceKey: missKey,
             reason: 'MISSED_ONE_TIME'
-          });
+          }
         });
         return;
       }
@@ -1040,23 +1322,21 @@ export class TaskScheduler {
         if (schedule.missedRunPolicy === 'SKIP') {
           const missKey = `missed:${schedule.nextRunAt}`;
           const nextSlot = cronWindow.nextFutureSlot.toISOString();
-          this.scheduleRepo.db.transaction(() => {
-            this.scheduleRepo.recordSkippedOccurrence({
-              scheduleId: schedule.id,
-              occurrenceKey: missKey,
-              scheduledFor: schedule.nextRunAt!,
-              status: 'SKIPPED_MISSED',
-              reason: `Skipped ${cronWindow.missedCount} missed cron slot(s) under missedRunPolicy=SKIP.`,
-              nowIso: now.toISOString()
-            });
-            this.scheduleRepo.advanceNextRunAt(schedule.id, nextSlot, now.toISOString());
-            this.appendSchedulerAudit('SCHEDULE_OCCURRENCE_SKIPPED', 'SYSTEM', {
+          await this.persistSkippedOccurrenceAsync({
+            schedule,
+            occurrenceKey: missKey,
+            status: 'SKIPPED_MISSED',
+            reason: `Skipped ${cronWindow.missedCount} missed cron slot(s) under missedRunPolicy=SKIP.`,
+            nextRunAt: nextSlot,
+            markCompleted: false,
+            nowIso: now.toISOString(),
+            auditDetails: {
               scheduleId: schedule.id,
               occurrenceKey: missKey,
               missedIntervals: cronWindow.missedCount,
               reason: 'MISSED_CRON_SKIP',
               nextRunAt: nextSlot
-            });
+            }
           });
           return;
         }
@@ -1071,23 +1351,21 @@ export class TaskScheduler {
         if (schedule.missedRunPolicy === 'SKIP') {
           const missKey = `missed:${schedule.nextRunAt}`;
           const nextSlot = this.computeNextFutureSlot(dueMs, schedule.intervalMs, nowMs);
-          this.scheduleRepo.db.transaction(() => {
-            this.scheduleRepo.recordSkippedOccurrence({
-              scheduleId: schedule.id,
-              occurrenceKey: missKey,
-              scheduledFor: schedule.nextRunAt!,
-              status: 'SKIPPED_MISSED',
-              reason: `Skipped ${missedIntervals} missed interval(s) under missedRunPolicy=SKIP.`,
-              nowIso: now.toISOString()
-            });
-            this.scheduleRepo.advanceNextRunAt(schedule.id, nextSlot, now.toISOString());
-            this.appendSchedulerAudit('SCHEDULE_OCCURRENCE_SKIPPED', 'SYSTEM', {
+          await this.persistSkippedOccurrenceAsync({
+            schedule,
+            occurrenceKey: missKey,
+            status: 'SKIPPED_MISSED',
+            reason: `Skipped ${missedIntervals} missed interval(s) under missedRunPolicy=SKIP.`,
+            nextRunAt: nextSlot,
+            markCompleted: false,
+            nowIso: now.toISOString(),
+            auditDetails: {
               scheduleId: schedule.id,
               occurrenceKey: missKey,
               missedIntervals,
               reason: 'MISSED_INTERVAL_SKIP',
               nextRunAt: nextSlot
-            });
+            }
           });
           return;
         }
@@ -1105,7 +1383,7 @@ export class TaskScheduler {
       : `slot:${scheduledFor}`;
 
     // Phase 1: Durable Claim (DB-enforced uniqueness prevents duplicates & overlaps)
-    const claimResult = this.scheduleRepo.tryClaimOccurrence({
+    const claimResult = await this.scheduleRepo.tryClaimOccurrenceAsync({
       scheduleId: schedule.id,
       occurrenceKey,
       scheduledFor,
@@ -1114,7 +1392,7 @@ export class TaskScheduler {
 
     if (!claimResult.claimed) {
       if (claimResult.reason === 'ACTIVE_OVERLAP') {
-        this.scheduleRepo.recordSkippedOccurrence({
+        await this.scheduleRepo.recordSkippedOccurrenceAsync({
           scheduleId: schedule.id,
           occurrenceKey: `overlap:${scheduledFor}`,
           scheduledFor,
@@ -1124,19 +1402,19 @@ export class TaskScheduler {
         });
       }
       if (schedule.scheduleType === 'INTERVAL' && schedule.intervalMs) {
-        this.scheduleRepo.advanceNextRunAt(
+        await this.scheduleRepo.advanceNextRunAtAsync(
           schedule.id,
           this.computeNextFutureSlot(dueMs, schedule.intervalMs, nowMs),
           now.toISOString()
         );
       } else if (schedule.scheduleType === 'CRON' && schedule.cronExpression) {
-        this.scheduleRepo.advanceNextRunAt(
+        await this.scheduleRepo.advanceNextRunAtAsync(
           schedule.id,
           computeNextCronRun(schedule.cronExpression, now, schedule.timezone ?? 'UTC').toISOString(),
           now.toISOString()
         );
       } else if (schedule.scheduleType === 'ONE_TIME' && claimResult.reason === 'DUPLICATE_KEY') {
-        this.scheduleRepo.advanceNextRunAt(schedule.id, null, now.toISOString());
+        await this.scheduleRepo.advanceNextRunAtAsync(schedule.id, null, now.toISOString());
       }
       return;
     }
@@ -1186,7 +1464,7 @@ export class TaskScheduler {
       let existing = await this.taskRepo.getTaskByIdAsync(taskId);
       if (!existing) {
         existing = await this.hostAuthority.createTaskAsync(this.taskRepo, createTaskInput);
-        this.auditRepo.appendEvent({
+        await this.auditRepo.appendEventAsync({
           taskId: existing.id,
           eventType: 'TASK_CREATED',
           actor: 'SYSTEM',
@@ -1224,29 +1502,68 @@ export class TaskScheduler {
     this.faultHooks?.afterTaskCreate?.(occ, task);
 
     // Step 2b: Link task to occurrence and advance nextRunAt atomically
-    return this.scheduleRepo.db.transaction(() => {
-      const linked = this.scheduleRepo.linkTaskToOccurrence(occ.id, task.id, 'TASK_CREATED', now.toISOString());
+    if (!this.scheduleRepo.isPostgres) {
+      return this.scheduleRepo.db.transaction(() => {
+        const linked = this.scheduleRepo.linkTaskToOccurrence(occ.id, task.id, 'TASK_CREATED', now.toISOString());
+
+        if (nextFutureRunAt !== undefined) {
+          this.scheduleRepo.advanceNextRunAt(schedule.id, nextFutureRunAt, now.toISOString());
+        } else if (schedule.scheduleType === 'ONE_TIME') {
+          this.scheduleRepo.advanceNextRunAt(schedule.id, null, now.toISOString());
+        } else if (schedule.scheduleType === 'INTERVAL' && schedule.intervalMs) {
+          const dueMs = new Date(occ.scheduledFor).getTime();
+          this.scheduleRepo.advanceNextRunAt(
+            schedule.id,
+            this.computeNextFutureSlot(dueMs, schedule.intervalMs, now.getTime()),
+            now.toISOString()
+          );
+        } else if (schedule.scheduleType === 'CRON' && schedule.cronExpression) {
+          this.scheduleRepo.advanceNextRunAt(
+            schedule.id,
+            computeNextCronRun(schedule.cronExpression, now, schedule.timezone ?? 'UTC').toISOString(),
+            now.toISOString()
+          );
+        }
+
+        this.appendSchedulerAudit(
+          isRecovery ? 'SCHEDULE_OCCURRENCE_RECOVERED' : 'SCHEDULE_OCCURRENCE_CLAIMED',
+          'SYSTEM',
+          {
+            scheduleId: schedule.id,
+            occurrenceId: occ.id,
+            occurrenceKey: occ.occurrenceKey,
+            taskId: task.id
+          },
+          task.id
+        );
+
+        return linked;
+      });
+    }
+
+    return this.scheduleRepo.transactionAsync(async () => {
+      const linked = await this.scheduleRepo.linkTaskToOccurrenceAsync(occ.id, task.id, 'TASK_CREATED', now.toISOString());
 
       if (nextFutureRunAt !== undefined) {
-        this.scheduleRepo.advanceNextRunAt(schedule.id, nextFutureRunAt, now.toISOString());
+        await this.scheduleRepo.advanceNextRunAtAsync(schedule.id, nextFutureRunAt, now.toISOString());
       } else if (schedule.scheduleType === 'ONE_TIME') {
-        this.scheduleRepo.advanceNextRunAt(schedule.id, null, now.toISOString());
+        await this.scheduleRepo.advanceNextRunAtAsync(schedule.id, null, now.toISOString());
       } else if (schedule.scheduleType === 'INTERVAL' && schedule.intervalMs) {
         const dueMs = new Date(occ.scheduledFor).getTime();
-        this.scheduleRepo.advanceNextRunAt(
+        await this.scheduleRepo.advanceNextRunAtAsync(
           schedule.id,
           this.computeNextFutureSlot(dueMs, schedule.intervalMs, now.getTime()),
           now.toISOString()
         );
       } else if (schedule.scheduleType === 'CRON' && schedule.cronExpression) {
-        this.scheduleRepo.advanceNextRunAt(
+        await this.scheduleRepo.advanceNextRunAtAsync(
           schedule.id,
           computeNextCronRun(schedule.cronExpression, now, schedule.timezone ?? 'UTC').toISOString(),
           now.toISOString()
         );
       }
 
-      this.appendSchedulerAudit(
+      await this.appendSchedulerAuditAsync(
         isRecovery ? 'SCHEDULE_OCCURRENCE_RECOVERED' : 'SCHEDULE_OCCURRENCE_CLAIMED',
         'SYSTEM',
         {
@@ -1268,12 +1585,12 @@ export class TaskScheduler {
     initialTask: Task,
     now: Date
   ): Promise<void> {
-    this.scheduleRepo.updateOccurrenceStatus(occ.id, 'RUNNING', {
+    await this.scheduleRepo.updateOccurrenceStatusAsync(occ.id, 'RUNNING', {
       startedAt: occ.startedAt ?? now.toISOString(),
       updatedAt: now.toISOString()
     });
 
-    this.eventBus?.emit({
+    await this.eventBus?.emitAsync({
       type: 'occurrence.updated',
       scope: { scopeType: schedule.scopeType, scopeId: schedule.scopeId },
       scheduleId: schedule.id,
@@ -1323,10 +1640,10 @@ export class TaskScheduler {
             await this.taskRepo.updateTaskStatusAsync(currentTask.id, 'SUBMITTED', 'PLANNING');
             currentTask = await this.taskRepo.updateTaskStatusAsync(currentTask.id, 'PLANNING', 'AWAITING_APPROVAL');
           }
-          this.scheduleRepo.updateOccurrenceStatus(occ.id, 'AWAITING_APPROVAL', {
+          await this.scheduleRepo.updateOccurrenceStatusAsync(occ.id, 'AWAITING_APPROVAL', {
             updatedAt: new Date().toISOString()
           });
-          this.appendSchedulerAudit('BACKGROUND_JOB_APPROVAL_REQUESTED', 'POLICY_ENGINE', {
+          await this.appendSchedulerAuditAsync('BACKGROUND_JOB_APPROVAL_REQUESTED', 'POLICY_ENGINE', {
             scheduleId: schedule.id,
             occurrenceId: occ.id,
             approvalId,
@@ -1367,7 +1684,7 @@ export class TaskScheduler {
             }, currentTask.id);
           });
         }
-        this.eventBus?.emit({
+        await this.eventBus?.emitAsync({
           type: 'approval.requested',
           scope: { scopeType: schedule.scopeType, scopeId: schedule.scopeId },
           scheduleId: schedule.id,
@@ -1379,7 +1696,7 @@ export class TaskScheduler {
 
       if (gateApproval.decision === 'PENDING') {
         if (occ.status !== 'AWAITING_APPROVAL') {
-          this.scheduleRepo.updateOccurrenceStatus(occ.id, 'AWAITING_APPROVAL', {
+          await this.scheduleRepo.updateOccurrenceStatusAsync(occ.id, 'AWAITING_APPROVAL', {
             updatedAt: new Date().toISOString()
           });
         }
@@ -1395,7 +1712,7 @@ export class TaskScheduler {
             `Schedule approval ${gateApproval.decision.toLowerCase()}.`
           );
         }
-        this.finalizeFromTerminalTask(schedule, occ, currentTask, new Date());
+        await this.finalizeFromTerminalTaskAsync(schedule, occ, currentTask, new Date());
         return;
       }
 
@@ -1539,7 +1856,7 @@ export class TaskScheduler {
           finalTask = await this.taskRepo.updateTaskStatusAsync(currentTask.id, 'VERIFYING', 'COMPLETED');
         } catch (err) {
           if (err instanceof LeaseFencingError || (err instanceof Error && err.name === 'LeaseLostError')) {
-            this.eventBus?.emit({
+            await this.eventBus?.emitAsync({
               type: 'worker.lease_lost',
               scope: { scopeType: schedule.scopeType, scopeId: schedule.scopeId },
               scheduleId: schedule.id,
@@ -1577,7 +1894,7 @@ export class TaskScheduler {
       if (latest && !TaskStateMachine.isTerminal(latest.status) && TaskStateMachine.canTransition(latest.status, 'FAILED')) {
         await this.taskRepo.updateTaskStatusAsync(latest.id, latest.status, 'FAILED', msg);
       }
-      this.finalizeOccurrence(schedule, occ, 'FAILED', msg, new Date());
+      await this.finalizeOccurrenceAsync(schedule, occ, 'FAILED', msg, new Date());
       return;
     } finally {
       if (timeoutHandle) {
@@ -1589,10 +1906,10 @@ export class TaskScheduler {
 
     if (finalTask.status === 'AWAITING_APPROVAL') {
       // NEVER auto-approve! Hold occurrence in AWAITING_APPROVAL.
-      this.scheduleRepo.updateOccurrenceStatus(occ.id, 'AWAITING_APPROVAL', {
+      await this.scheduleRepo.updateOccurrenceStatusAsync(occ.id, 'AWAITING_APPROVAL', {
         updatedAt: new Date().toISOString()
       });
-      this.eventBus?.emit({
+      await this.eventBus?.emitAsync({
         type: 'approval.requested',
         scope: { scopeType: schedule.scopeType, scopeId: schedule.scopeId },
         scheduleId: schedule.id,
@@ -1603,22 +1920,22 @@ export class TaskScheduler {
     }
 
     if (TaskStateMachine.isTerminal(finalTask.status)) {
-      this.finalizeFromTerminalTask(schedule, occ, finalTask, new Date());
+      await this.finalizeFromTerminalTaskAsync(schedule, occ, finalTask, new Date());
     }
   }
 
-  private finalizeFromTerminalTask(
+  private async finalizeFromTerminalTaskAsync(
     schedule: Schedule,
     occ: ScheduleOccurrence,
     task: Task,
     now: Date
-  ): void {
+  ): Promise<void> {
     if (task.status === 'COMPLETED') {
-      this.finalizeOccurrence(schedule, occ, 'SUCCEEDED', null, now, task.id);
+      await this.finalizeOccurrenceAsync(schedule, occ, 'SUCCEEDED', null, now, task.id);
     } else if (task.status === 'CANCELLED') {
-      this.finalizeOccurrence(schedule, occ, 'CANCELLED', task.errorSummary ?? 'Task cancelled.', now, task.id);
+      await this.finalizeOccurrenceAsync(schedule, occ, 'CANCELLED', task.errorSummary ?? 'Task cancelled.', now, task.id);
     } else {
-      this.finalizeOccurrence(
+      await this.finalizeOccurrenceAsync(
         schedule,
         occ,
         'FAILED',
@@ -1629,70 +1946,121 @@ export class TaskScheduler {
     }
   }
 
-  private finalizeOccurrence(
+  private async finalizeOccurrenceAsync(
     schedule: Schedule,
     occ: ScheduleOccurrence,
     outcome: 'SUCCEEDED' | 'FAILED' | 'CANCELLED',
     errorSummary: string | null,
     now: Date,
     taskId: string | null = occ.taskId
-  ): void {
+  ): Promise<void> {
     const nowIso = now.toISOString();
     const markCompleted = schedule.scheduleType === 'ONE_TIME';
     const safeError = errorSummary ? defaultSecretScrubber.scrub(errorSummary) : null;
 
-    const { updatedSchedule, updatedOcc } = this.scheduleRepo.db.transaction(() => {
-      const updatedOcc = this.scheduleRepo.updateOccurrenceStatus(occ.id, outcome, {
-        completedAt: nowIso,
-        errorSummary: safeError,
-        updatedAt: nowIso
-      });
-
-      const updatedSchedule = this.scheduleRepo.recordOccurrenceOutcomeOnSchedule({
-        scheduleId: schedule.id,
-        taskId,
-        succeeded: outcome === 'SUCCEEDED',
-        cancelled: outcome === 'CANCELLED',
-        ranAt: nowIso,
-        markCompleted,
-        errorSummary: safeError
-      });
-
-      if (outcome === 'SUCCEEDED') {
-        this.appendSchedulerAudit('SCHEDULE_OCCURRENCE_SUCCEEDED', 'SYSTEM', {
-          scheduleId: schedule.id,
-          occurrenceId: occ.id,
-          taskId
-        }, taskId ?? undefined);
-      } else if (outcome === 'FAILED') {
-        this.appendSchedulerAudit('SCHEDULE_OCCURRENCE_FAILED', 'SYSTEM', {
-          scheduleId: schedule.id,
-          occurrenceId: occ.id,
-          taskId,
-          errorSummary,
-          consecutiveFailures: updatedSchedule.consecutiveFailures,
-          maxConsecutiveFailures: updatedSchedule.maxConsecutiveFailures
-        }, taskId ?? undefined);
-
-        if (schedule.status === 'ACTIVE' && updatedSchedule.status === 'PAUSED') {
-          this.appendSchedulerAudit('SCHEDULE_AUTO_PAUSED', 'SYSTEM', {
-            scheduleId: schedule.id,
-            consecutiveFailures: updatedSchedule.consecutiveFailures,
-            reason: updatedSchedule.pausedReason
+    const { updatedSchedule, updatedOcc } = !this.scheduleRepo.isPostgres
+      ? this.scheduleRepo.db.transaction(() => {
+          const nextOcc = this.scheduleRepo.updateOccurrenceStatus(occ.id, outcome, {
+            completedAt: nowIso,
+            errorSummary: safeError,
+            updatedAt: nowIso
           });
-        }
-      }
 
-      if (schedule.status === 'ACTIVE' && updatedSchedule.status === 'COMPLETED') {
-        this.appendSchedulerAudit('SCHEDULE_COMPLETED', 'SYSTEM', {
-          scheduleId: schedule.id
+          const nextSchedule = this.scheduleRepo.recordOccurrenceOutcomeOnSchedule({
+            scheduleId: schedule.id,
+            taskId,
+            succeeded: outcome === 'SUCCEEDED',
+            cancelled: outcome === 'CANCELLED',
+            ranAt: nowIso,
+            markCompleted,
+            errorSummary: safeError
+          });
+
+          if (outcome === 'SUCCEEDED') {
+            this.appendSchedulerAudit('SCHEDULE_OCCURRENCE_SUCCEEDED', 'SYSTEM', {
+              scheduleId: schedule.id,
+              occurrenceId: occ.id,
+              taskId
+            }, taskId ?? undefined);
+          } else if (outcome === 'FAILED') {
+            this.appendSchedulerAudit('SCHEDULE_OCCURRENCE_FAILED', 'SYSTEM', {
+              scheduleId: schedule.id,
+              occurrenceId: occ.id,
+              taskId,
+              errorSummary,
+              consecutiveFailures: nextSchedule.consecutiveFailures,
+              maxConsecutiveFailures: nextSchedule.maxConsecutiveFailures
+            }, taskId ?? undefined);
+
+            if (schedule.status === 'ACTIVE' && nextSchedule.status === 'PAUSED') {
+              this.appendSchedulerAudit('SCHEDULE_AUTO_PAUSED', 'SYSTEM', {
+                scheduleId: schedule.id,
+                consecutiveFailures: nextSchedule.consecutiveFailures,
+                reason: nextSchedule.pausedReason
+              });
+            }
+          }
+
+          if (schedule.status === 'ACTIVE' && nextSchedule.status === 'COMPLETED') {
+            this.appendSchedulerAudit('SCHEDULE_COMPLETED', 'SYSTEM', {
+              scheduleId: schedule.id
+            });
+          }
+
+          return { updatedSchedule: nextSchedule, updatedOcc: nextOcc };
+        })
+      : await this.scheduleRepo.transactionAsync(async () => {
+          const nextOcc = await this.scheduleRepo.updateOccurrenceStatusAsync(occ.id, outcome, {
+            completedAt: nowIso,
+            errorSummary: safeError,
+            updatedAt: nowIso
+          });
+
+          const nextSchedule = await this.scheduleRepo.recordOccurrenceOutcomeOnScheduleAsync({
+            scheduleId: schedule.id,
+            taskId,
+            succeeded: outcome === 'SUCCEEDED',
+            cancelled: outcome === 'CANCELLED',
+            ranAt: nowIso,
+            markCompleted,
+            errorSummary: safeError
+          });
+
+          if (outcome === 'SUCCEEDED') {
+            await this.appendSchedulerAuditAsync('SCHEDULE_OCCURRENCE_SUCCEEDED', 'SYSTEM', {
+              scheduleId: schedule.id,
+              occurrenceId: occ.id,
+              taskId
+            }, taskId ?? undefined);
+          } else if (outcome === 'FAILED') {
+            await this.appendSchedulerAuditAsync('SCHEDULE_OCCURRENCE_FAILED', 'SYSTEM', {
+              scheduleId: schedule.id,
+              occurrenceId: occ.id,
+              taskId,
+              errorSummary,
+              consecutiveFailures: nextSchedule.consecutiveFailures,
+              maxConsecutiveFailures: nextSchedule.maxConsecutiveFailures
+            }, taskId ?? undefined);
+
+            if (schedule.status === 'ACTIVE' && nextSchedule.status === 'PAUSED') {
+              await this.appendSchedulerAuditAsync('SCHEDULE_AUTO_PAUSED', 'SYSTEM', {
+                scheduleId: schedule.id,
+                consecutiveFailures: nextSchedule.consecutiveFailures,
+                reason: nextSchedule.pausedReason
+              });
+            }
+          }
+
+          if (schedule.status === 'ACTIVE' && nextSchedule.status === 'COMPLETED') {
+            await this.appendSchedulerAuditAsync('SCHEDULE_COMPLETED', 'SYSTEM', {
+              scheduleId: schedule.id
+            });
+          }
+
+          return { updatedSchedule: nextSchedule, updatedOcc: nextOcc };
         });
-      }
 
-      return { updatedSchedule, updatedOcc };
-    });
-
-    this.eventBus?.emit({
+    await this.eventBus?.emitAsync({
       type: 'occurrence.updated',
       scope: { scopeType: schedule.scopeType, scopeId: schedule.scopeId },
       scheduleId: schedule.id,
@@ -1701,13 +2069,67 @@ export class TaskScheduler {
     });
 
     if (updatedSchedule.status !== schedule.status) {
-      this.eventBus?.emit({
+      await this.eventBus?.emitAsync({
         type: 'schedule.updated',
         scope: { scopeType: updatedSchedule.scopeType, scopeId: updatedSchedule.scopeId },
         scheduleId: updatedSchedule.id,
         data: { schedule: updatedSchedule }
       });
     }
+  }
+
+  private async persistSkippedOccurrenceAsync(params: {
+    readonly schedule: Schedule;
+    readonly occurrenceKey: string;
+    readonly status: 'SKIPPED_OVERLAP' | 'SKIPPED_MISSED';
+    readonly reason: string;
+    readonly nextRunAt: string | null;
+    readonly markCompleted: boolean;
+    readonly nowIso: string;
+    readonly auditDetails: Record<string, unknown>;
+  }): Promise<void> {
+    if (!this.scheduleRepo.isPostgres) {
+      this.scheduleRepo.db.transaction(() => {
+        this.scheduleRepo.recordSkippedOccurrence({
+          scheduleId: params.schedule.id,
+          occurrenceKey: params.occurrenceKey,
+          scheduledFor: params.schedule.nextRunAt!,
+          status: params.status,
+          reason: params.reason,
+          nowIso: params.nowIso
+        });
+        if (params.markCompleted) {
+          this.scheduleRepo.updateScheduleStatus(params.schedule.id, 'ACTIVE', 'COMPLETED', {
+            nextRunAt: null,
+            updatedAt: params.nowIso
+          });
+        } else {
+          this.scheduleRepo.advanceNextRunAt(params.schedule.id, params.nextRunAt, params.nowIso);
+        }
+        this.appendSchedulerAudit('SCHEDULE_OCCURRENCE_SKIPPED', 'SYSTEM', params.auditDetails);
+      });
+      return;
+    }
+
+    await this.scheduleRepo.transactionAsync(async () => {
+      await this.scheduleRepo.recordSkippedOccurrenceAsync({
+        scheduleId: params.schedule.id,
+        occurrenceKey: params.occurrenceKey,
+        scheduledFor: params.schedule.nextRunAt!,
+        status: params.status,
+        reason: params.reason,
+        nowIso: params.nowIso
+      });
+      if (params.markCompleted) {
+        await this.scheduleRepo.updateScheduleStatusAsync(params.schedule.id, 'ACTIVE', 'COMPLETED', {
+          nextRunAt: null,
+          updatedAt: params.nowIso
+        });
+      } else {
+        await this.scheduleRepo.advanceNextRunAtAsync(params.schedule.id, params.nextRunAt, params.nowIso);
+      }
+      await this.appendSchedulerAuditAsync('SCHEDULE_OCCURRENCE_SKIPPED', 'SYSTEM', params.auditDetails);
+    });
   }
 
   private computeNextFutureSlot(dueMs: number, intervalMs: number, nowMs: number): string {
@@ -1778,6 +2200,34 @@ export class TaskScheduler {
   ): void {
     const taskId = preferredTaskId ?? this.getOrCreateSystemSchedulerTaskId();
     this.auditRepo.appendEvent({
+      taskId,
+      eventType,
+      actor,
+      details
+    });
+  }
+
+  private async appendSchedulerAuditAsync(
+    eventType:
+      | 'SCHEDULE_CREATED'
+      | 'SCHEDULE_UPDATED'
+      | 'SCHEDULE_PAUSED'
+      | 'SCHEDULE_RESUMED'
+      | 'SCHEDULE_CANCELLED'
+      | 'SCHEDULE_COMPLETED'
+      | 'SCHEDULE_AUTO_PAUSED'
+      | 'SCHEDULE_OCCURRENCE_CLAIMED'
+      | 'SCHEDULE_OCCURRENCE_SKIPPED'
+      | 'SCHEDULE_OCCURRENCE_SUCCEEDED'
+      | 'SCHEDULE_OCCURRENCE_FAILED'
+      | 'SCHEDULE_OCCURRENCE_RECOVERED'
+      | 'BACKGROUND_JOB_APPROVAL_REQUESTED',
+    actor: 'USER' | 'SYSTEM' | 'POLICY_ENGINE',
+    details: Record<string, unknown>,
+    preferredTaskId?: string
+  ): Promise<void> {
+    const taskId = preferredTaskId ?? (await this.ensureSystemSchedulerTaskAsync());
+    await this.auditRepo.appendEventAsync({
       taskId,
       eventType,
       actor,

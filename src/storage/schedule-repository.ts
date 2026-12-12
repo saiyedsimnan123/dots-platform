@@ -2,13 +2,15 @@
  * Next-Generation Dots AI Platform - Persistent Schedule Repository
  *
  * Architectural Mandate:
- * Implements ACID-compliant persistence for schedules and durable occurrences.
+ * Implements ACID-compliant persistence for schedules and durable occurrences across SQLite and PostgreSQL.
  * Enforces database-level uniqueness for occurrence keys, 1-to-1 task mapping,
  * and single active occurrence per schedule (overlap prevention).
  */
 
 import { randomUUID } from 'node:crypto';
 import type { DatabaseManager } from './db.ts';
+import type { PostgresDatabaseManager, StorageBackendMode } from './postgres-database.ts';
+import { PostgresScheduleStore } from './postgres-schedule-store.ts';
 import type {
   Schedule,
   ScheduleOccurrence,
@@ -111,17 +113,70 @@ export type ClaimOccurrenceResult =
   | { readonly claimed: false; readonly reason: 'DUPLICATE_KEY' | 'ACTIVE_OVERLAP' };
 
 export class ScheduleRepository {
-  public readonly db: DatabaseManager;
+  public readonly backend: StorageBackendMode;
+  public readonly isPostgres: boolean;
+  public readonly pgDb: PostgresDatabaseManager | null;
+  private readonly sqliteDb: DatabaseManager | null;
+  private readonly pgStore: PostgresScheduleStore | null;
 
-  constructor(db: DatabaseManager) {
-    this.db = db;
+  constructor(db: DatabaseManager | null, postgresDb?: PostgresDatabaseManager) {
+    if (postgresDb && db) {
+      throw new ValidationError(
+        'ScheduleRepository must be initialized with either SQLite DatabaseManager OR PostgresDatabaseManager, not both.'
+      );
+    }
+    if (!postgresDb && !db) {
+      throw new ValidationError('ScheduleRepository requires either SQLite DatabaseManager or PostgresDatabaseManager.');
+    }
+
+    if (postgresDb) {
+      this.backend = 'postgres';
+      this.isPostgres = true;
+      this.pgDb = postgresDb;
+      this.sqliteDb = null;
+      this.pgStore = new PostgresScheduleStore(postgresDb);
+    } else {
+      this.backend = 'sqlite';
+      this.isPostgres = false;
+      this.pgDb = null;
+      this.sqliteDb = db;
+      this.pgStore = null;
+    }
+  }
+
+  public get db(): DatabaseManager {
+    if (!this.sqliteDb) {
+      throw new ValidationError("ScheduleRepository.db is unavailable when backend='postgres'.");
+    }
+    return this.sqliteDb;
+  }
+
+  private requireSqlite(methodName: string): DatabaseManager {
+    if (!this.sqliteDb) {
+      throw new ValidationError(
+        `Synchronous ScheduleRepository.${methodName}() is unavailable when backend='postgres'; use ${methodName}Async().`
+      );
+    }
+    return this.sqliteDb;
+  }
+
+  public transaction<T>(callback: () => T): T {
+    return this.requireSqlite('transaction').transaction(callback);
+  }
+
+  public async transactionAsync<T>(callback: () => Promise<T>): Promise<T> {
+    if (this.pgStore) {
+      return this.pgStore.transaction(callback);
+    }
+    return this.requireSqlite('transactionAsync').transactionAsync(callback);
   }
 
   public createSchedule(params: PersistScheduleParams): Schedule {
+    const db = this.requireSqlite('createSchedule');
     const id = params.id ?? randomUUID();
     const now = params.createdAt ?? new Date().toISOString();
 
-    const stmt = this.db.prepare(`
+    const stmt = db.prepare(`
       INSERT INTO schedules (
         id, name, goal, schedule_type, status, run_at, interval_ms,
         cron_expression, timezone, priority, job_kind, maintenance_config_json,
@@ -166,13 +221,29 @@ export class ScheduleRepository {
     return this.getScheduleById(id)!;
   }
 
+  public async createScheduleAsync(params: PersistScheduleParams): Promise<Schedule> {
+    if (this.pgStore) {
+      return this.pgStore.createSchedule(params);
+    }
+    return this.createSchedule(params);
+  }
+
   public getScheduleById(id: string): Schedule | null {
-    const stmt = this.db.prepare('SELECT * FROM schedules WHERE id = ?');
+    const db = this.requireSqlite('getScheduleById');
+    const stmt = db.prepare('SELECT * FROM schedules WHERE id = ?');
     const row = stmt.get(id) as unknown as ScheduleDbRow | undefined;
     return row ? this.mapScheduleRow(row) : null;
   }
 
+  public async getScheduleByIdAsync(id: string): Promise<Schedule | null> {
+    if (this.pgStore) {
+      return this.pgStore.getScheduleById(id);
+    }
+    return this.getScheduleById(id);
+  }
+
   public listSchedules(filter: ListSchedulesFilter = {}): Schedule[] {
+    const db = this.requireSqlite('listSchedules');
     const limit = filter.limit ?? 50;
     const offset = filter.offset ?? 0;
     const clauses: string[] = [];
@@ -199,12 +270,20 @@ export class ScheduleRepository {
     const sql = `SELECT * FROM schedules ${where} ORDER BY priority DESC, created_at DESC LIMIT ? OFFSET ?`;
     args.push(limit, offset);
 
-    const rows = this.db.prepare(sql).all(...args) as unknown as ScheduleDbRow[];
+    const rows = db.prepare(sql).all(...args) as unknown as ScheduleDbRow[];
     return rows.map((r) => this.mapScheduleRow(r));
   }
 
+  public async listSchedulesAsync(filter: ListSchedulesFilter = {}): Promise<Schedule[]> {
+    if (this.pgStore) {
+      return this.pgStore.listSchedules(filter);
+    }
+    return this.listSchedules(filter);
+  }
+
   public listDueSchedules(nowIso: string, limit: number = 20): Schedule[] {
-    const stmt = this.db.prepare(`
+    const db = this.requireSqlite('listDueSchedules');
+    const stmt = db.prepare(`
       SELECT * FROM schedules
       WHERE status = 'ACTIVE'
         AND next_run_at IS NOT NULL
@@ -214,6 +293,13 @@ export class ScheduleRepository {
     `);
     const rows = stmt.all(nowIso, limit) as unknown as ScheduleDbRow[];
     return rows.map((r) => this.mapScheduleRow(r));
+  }
+
+  public async listDueSchedulesAsync(nowIso: string, limit: number = 20): Promise<Schedule[]> {
+    if (this.pgStore) {
+      return this.pgStore.listDueSchedules(nowIso, limit);
+    }
+    return this.listDueSchedules(nowIso, limit);
   }
 
   public updateScheduleStatus(
@@ -227,6 +313,7 @@ export class ScheduleRepository {
       updatedAt?: string;
     } = {}
   ): Schedule {
+    const db = this.requireSqlite('updateScheduleStatus');
     const allowed = Array.isArray(expectedStatus) ? expectedStatus : [expectedStatus];
     const placeholders = allowed.map(() => '?').join(', ');
     const now = updates.updatedAt ?? new Date().toISOString();
@@ -247,7 +334,7 @@ export class ScheduleRepository {
     }
 
     const sql = `UPDATE schedules SET ${setClauses.join(', ')} WHERE id = ? AND status IN (${placeholders})`;
-    const result = this.db.prepare(sql).run(...params, id, ...allowed);
+    const result = db.prepare(sql).run(...params, id, ...allowed);
 
     if (result.changes === 0) {
       const existing = this.getScheduleById(id);
@@ -262,6 +349,23 @@ export class ScheduleRepository {
     }
 
     return this.getScheduleById(id)!;
+  }
+
+  public async updateScheduleStatusAsync(
+    id: string,
+    expectedStatus: ScheduleStatus | readonly ScheduleStatus[],
+    newStatus: ScheduleStatus,
+    updates: {
+      nextRunAt?: string | null;
+      pausedReason?: string | null;
+      resetFailures?: boolean;
+      updatedAt?: string;
+    } = {}
+  ): Promise<Schedule> {
+    if (this.pgStore) {
+      return this.pgStore.updateScheduleStatus(id, expectedStatus, newStatus, updates);
+    }
+    return this.updateScheduleStatus(id, expectedStatus, newStatus, updates);
   }
 
   public updateScheduleConfig(
@@ -286,6 +390,7 @@ export class ScheduleRepository {
       readonly updatedAt?: string;
     }
   ): Schedule {
+    const db = this.requireSqlite('updateScheduleConfig');
     const now = updates.updatedAt ?? new Date().toISOString();
     const setClauses: string[] = ['updated_at = ?'];
     const params: Array<string | number | null> = [now];
@@ -355,7 +460,7 @@ export class ScheduleRepository {
       params.push(updates.nextRunAt ?? null);
     }
 
-    const res = this.db.prepare(`
+    const res = db.prepare(`
       UPDATE schedules
       SET ${setClauses.join(', ')}
       WHERE id = ? AND status IN ('ACTIVE', 'PAUSED')
@@ -376,15 +481,33 @@ export class ScheduleRepository {
     return this.getScheduleById(id)!;
   }
 
+  public async updateScheduleConfigAsync(
+    id: string,
+    updates: Parameters<ScheduleRepository['updateScheduleConfig']>[1]
+  ): Promise<Schedule> {
+    if (this.pgStore) {
+      return this.pgStore.updateScheduleConfig(id, updates);
+    }
+    return this.updateScheduleConfig(id, updates);
+  }
+
   public advanceNextRunAt(id: string, nextRunAt: string | null, updatedAt?: string): Schedule {
+    const db = this.requireSqlite('advanceNextRunAt');
     const now = updatedAt ?? new Date().toISOString();
-    const result = this.db.prepare(`
+    const result = db.prepare(`
       UPDATE schedules SET next_run_at = ?, updated_at = ? WHERE id = ?
     `).run(nextRunAt, now, id);
     if (result.changes === 0) {
       throw new ScheduleNotFoundError(id);
     }
     return this.getScheduleById(id)!;
+  }
+
+  public async advanceNextRunAtAsync(id: string, nextRunAt: string | null, updatedAt?: string): Promise<Schedule> {
+    if (this.pgStore) {
+      return this.pgStore.advanceNextRunAt(id, nextRunAt, updatedAt);
+    }
+    return this.advanceNextRunAt(id, nextRunAt, updatedAt);
   }
 
   public recordOccurrenceOutcomeOnSchedule(params: {
@@ -397,6 +520,7 @@ export class ScheduleRepository {
     markCompleted?: boolean;
     errorSummary?: string | null;
   }): Schedule {
+    const db = this.requireSqlite('recordOccurrenceOutcomeOnSchedule');
     const existing = this.getScheduleById(params.scheduleId);
     if (!existing) {
       throw new ScheduleNotFoundError(params.scheduleId);
@@ -409,7 +533,6 @@ export class ScheduleRepository {
     let nextRunAt = params.nextRunAt !== undefined ? params.nextRunAt : existing.nextRunAt;
 
     if (params.cancelled) {
-      // Cancelled occurrence does not increment failure counter
       if (params.markCompleted && existing.status === 'ACTIVE') {
         nextStatus = 'COMPLETED';
         nextRunAt = null;
@@ -435,7 +558,7 @@ export class ScheduleRepository {
       }
     }
 
-    this.db.prepare(`
+    db.prepare(`
       UPDATE schedules
       SET status = ?,
           consecutive_failures = ?,
@@ -459,7 +582,21 @@ export class ScheduleRepository {
     return this.getScheduleById(params.scheduleId)!;
   }
 
-  // --- Occurrences ---
+  public async recordOccurrenceOutcomeOnScheduleAsync(params: {
+    scheduleId: string;
+    taskId: string | null;
+    succeeded: boolean;
+    cancelled?: boolean;
+    ranAt: string;
+    nextRunAt?: string | null;
+    markCompleted?: boolean;
+    errorSummary?: string | null;
+  }): Promise<Schedule> {
+    if (this.pgStore) {
+      return this.pgStore.recordOccurrenceOutcomeOnSchedule(params);
+    }
+    return this.recordOccurrenceOutcomeOnSchedule(params);
+  }
 
   public tryClaimOccurrence(input: {
     id?: string;
@@ -468,11 +605,12 @@ export class ScheduleRepository {
     scheduledFor: string;
     claimedAt?: string;
   }): ClaimOccurrenceResult {
+    const db = this.requireSqlite('tryClaimOccurrence');
     const id = input.id ?? randomUUID();
     const now = input.claimedAt ?? new Date().toISOString();
 
     try {
-      this.db.prepare(`
+      db.prepare(`
         INSERT INTO schedule_occurrences (
           id, schedule_id, occurrence_key, scheduled_for, status, task_id,
           claimed_at, started_at, completed_at, error_summary, created_at, updated_at
@@ -494,7 +632,6 @@ export class ScheduleRepository {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('UNIQUE constraint failed')) {
-        // Distinguish active overlap index vs duplicate (schedule_id, occurrence_key)
         const existingByKey = this.getOccurrenceByScheduleAndKey(input.scheduleId, input.occurrenceKey);
         if (existingByKey) {
           return { claimed: false, reason: 'DUPLICATE_KEY' };
@@ -503,6 +640,19 @@ export class ScheduleRepository {
       }
       throw err;
     }
+  }
+
+  public async tryClaimOccurrenceAsync(input: {
+    id?: string;
+    scheduleId: string;
+    occurrenceKey: string;
+    scheduledFor: string;
+    claimedAt?: string;
+  }): Promise<ClaimOccurrenceResult> {
+    if (this.pgStore) {
+      return this.pgStore.tryClaimOccurrence(input);
+    }
+    return this.tryClaimOccurrence(input);
   }
 
   public recordSkippedOccurrence(input: {
@@ -514,10 +664,11 @@ export class ScheduleRepository {
     reason: string;
     nowIso?: string;
   }): ScheduleOccurrence | null {
+    const db = this.requireSqlite('recordSkippedOccurrence');
     const id = input.id ?? randomUUID();
     const now = input.nowIso ?? new Date().toISOString();
 
-    const result = this.db.prepare(`
+    const result = db.prepare(`
       INSERT OR IGNORE INTO schedule_occurrences (
         id, schedule_id, occurrence_key, scheduled_for, status, task_id,
         claimed_at, started_at, completed_at, error_summary, created_at, updated_at
@@ -541,16 +692,32 @@ export class ScheduleRepository {
     return this.getOccurrenceById(id);
   }
 
+  public async recordSkippedOccurrenceAsync(input: {
+    id?: string;
+    scheduleId: string;
+    occurrenceKey: string;
+    scheduledFor: string;
+    status: 'SKIPPED_OVERLAP' | 'SKIPPED_MISSED';
+    reason: string;
+    nowIso?: string;
+  }): Promise<ScheduleOccurrence | null> {
+    if (this.pgStore) {
+      return this.pgStore.recordSkippedOccurrence(input);
+    }
+    return this.recordSkippedOccurrence(input);
+  }
+
   public linkTaskToOccurrence(
     occurrenceId: string,
     taskId: string,
     status: OccurrenceStatus = 'TASK_CREATED',
     nowIso?: string
   ): ScheduleOccurrence {
+    const db = this.requireSqlite('linkTaskToOccurrence');
     const now = nowIso ?? new Date().toISOString();
     const startedAt = status === 'RUNNING' || status === 'AWAITING_APPROVAL' ? now : null;
 
-    const result = this.db.prepare(`
+    const result = db.prepare(`
       UPDATE schedule_occurrences
       SET task_id = ?,
           status = ?,
@@ -565,6 +732,18 @@ export class ScheduleRepository {
     return this.getOccurrenceById(occurrenceId)!;
   }
 
+  public async linkTaskToOccurrenceAsync(
+    occurrenceId: string,
+    taskId: string,
+    status: OccurrenceStatus = 'TASK_CREATED',
+    nowIso?: string
+  ): Promise<ScheduleOccurrence> {
+    if (this.pgStore) {
+      return this.pgStore.linkTaskToOccurrence(occurrenceId, taskId, status, nowIso);
+    }
+    return this.linkTaskToOccurrence(occurrenceId, taskId, status, nowIso);
+  }
+
   public updateOccurrenceStatus(
     occurrenceId: string,
     status: OccurrenceStatus,
@@ -575,6 +754,7 @@ export class ScheduleRepository {
       updatedAt?: string;
     } = {}
   ): ScheduleOccurrence {
+    const db = this.requireSqlite('updateOccurrenceStatus');
     const now = updates.updatedAt ?? new Date().toISOString();
     const isTerminal =
       status === 'SUCCEEDED' ||
@@ -590,7 +770,7 @@ export class ScheduleRepository {
       ? updates.completedAt
       : (isTerminal ? now : null);
 
-    const result = this.db.prepare(`
+    const result = db.prepare(`
       UPDATE schedule_occurrences
       SET status = ?,
           started_at = COALESCE(?, started_at),
@@ -613,22 +793,65 @@ export class ScheduleRepository {
     return this.getOccurrenceById(occurrenceId)!;
   }
 
+  public async updateOccurrenceStatusAsync(
+    occurrenceId: string,
+    status: OccurrenceStatus,
+    updates: {
+      startedAt?: string | null;
+      completedAt?: string | null;
+      errorSummary?: string | null;
+      updatedAt?: string;
+    } = {}
+  ): Promise<ScheduleOccurrence> {
+    if (this.pgStore) {
+      return this.pgStore.updateOccurrenceStatus(occurrenceId, status, updates);
+    }
+    return this.updateOccurrenceStatus(occurrenceId, status, updates);
+  }
+
   public getOccurrenceById(id: string): ScheduleOccurrence | null {
-    const row = this.db.prepare('SELECT * FROM schedule_occurrences WHERE id = ?')
+    const db = this.requireSqlite('getOccurrenceById');
+    const row = db.prepare('SELECT * FROM schedule_occurrences WHERE id = ?')
       .get(id) as unknown as OccurrenceDbRow | undefined;
     return row ? this.mapOccurrenceRow(row) : null;
   }
 
+  public async getOccurrenceByIdAsync(id: string): Promise<ScheduleOccurrence | null> {
+    if (this.pgStore) {
+      return this.pgStore.getOccurrenceById(id);
+    }
+    return this.getOccurrenceById(id);
+  }
+
   public getOccurrenceByTaskId(taskId: string): ScheduleOccurrence | null {
-    const row = this.db.prepare('SELECT * FROM schedule_occurrences WHERE task_id = ?')
+    const db = this.requireSqlite('getOccurrenceByTaskId');
+    const row = db.prepare('SELECT * FROM schedule_occurrences WHERE task_id = ?')
       .get(taskId) as unknown as OccurrenceDbRow | undefined;
     return row ? this.mapOccurrenceRow(row) : null;
   }
 
+  public async getOccurrenceByTaskIdAsync(taskId: string): Promise<ScheduleOccurrence | null> {
+    if (this.pgStore) {
+      return this.pgStore.getOccurrenceByTaskId(taskId);
+    }
+    return this.getOccurrenceByTaskId(taskId);
+  }
+
   public getOccurrenceByScheduleAndKey(scheduleId: string, occurrenceKey: string): ScheduleOccurrence | null {
-    const row = this.db.prepare('SELECT * FROM schedule_occurrences WHERE schedule_id = ? AND occurrence_key = ?')
+    const db = this.requireSqlite('getOccurrenceByScheduleAndKey');
+    const row = db.prepare('SELECT * FROM schedule_occurrences WHERE schedule_id = ? AND occurrence_key = ?')
       .get(scheduleId, occurrenceKey) as unknown as OccurrenceDbRow | undefined;
     return row ? this.mapOccurrenceRow(row) : null;
+  }
+
+  public async getOccurrenceByScheduleAndKeyAsync(
+    scheduleId: string,
+    occurrenceKey: string
+  ): Promise<ScheduleOccurrence | null> {
+    if (this.pgStore) {
+      return this.pgStore.getOccurrenceByScheduleAndKey(scheduleId, occurrenceKey);
+    }
+    return this.getOccurrenceByScheduleAndKey(scheduleId, occurrenceKey);
   }
 
   public listOccurrencesByScheduleId(
@@ -636,7 +859,8 @@ export class ScheduleRepository {
     limit: number = 50,
     offset: number = 0
   ): ScheduleOccurrence[] {
-    const rows = this.db.prepare(`
+    const db = this.requireSqlite('listOccurrencesByScheduleId');
+    const rows = db.prepare(`
       SELECT * FROM schedule_occurrences
       WHERE schedule_id = ?
       ORDER BY scheduled_for DESC, created_at DESC
@@ -645,8 +869,20 @@ export class ScheduleRepository {
     return rows.map((r) => this.mapOccurrenceRow(r));
   }
 
+  public async listOccurrencesByScheduleIdAsync(
+    scheduleId: string,
+    limit: number = 50,
+    offset: number = 0
+  ): Promise<ScheduleOccurrence[]> {
+    if (this.pgStore) {
+      return this.pgStore.listOccurrencesByScheduleId(scheduleId, limit, offset);
+    }
+    return this.listOccurrencesByScheduleId(scheduleId, limit, offset);
+  }
+
   public listIncompleteOccurrences(): ScheduleOccurrence[] {
-    const rows = this.db.prepare(`
+    const db = this.requireSqlite('listIncompleteOccurrences');
+    const rows = db.prepare(`
       SELECT * FROM schedule_occurrences
       WHERE status IN ('CLAIMED', 'TASK_CREATED', 'RUNNING', 'AWAITING_APPROVAL')
       ORDER BY claimed_at ASC, created_at ASC
@@ -654,14 +890,29 @@ export class ScheduleRepository {
     return rows.map((r) => this.mapOccurrenceRow(r));
   }
 
+  public async listIncompleteOccurrencesAsync(): Promise<ScheduleOccurrence[]> {
+    if (this.pgStore) {
+      return this.pgStore.listIncompleteOccurrences();
+    }
+    return this.listIncompleteOccurrences();
+  }
+
   public getActiveOccurrenceForSchedule(scheduleId: string): ScheduleOccurrence | null {
-    const row = this.db.prepare(`
+    const db = this.requireSqlite('getActiveOccurrenceForSchedule');
+    const row = db.prepare(`
       SELECT * FROM schedule_occurrences
       WHERE schedule_id = ?
         AND status IN ('CLAIMED', 'TASK_CREATED', 'RUNNING', 'AWAITING_APPROVAL')
       LIMIT 1
     `).get(scheduleId) as unknown as OccurrenceDbRow | undefined;
     return row ? this.mapOccurrenceRow(row) : null;
+  }
+
+  public async getActiveOccurrenceForScheduleAsync(scheduleId: string): Promise<ScheduleOccurrence | null> {
+    if (this.pgStore) {
+      return this.pgStore.getActiveOccurrenceForSchedule(scheduleId);
+    }
+    return this.getActiveOccurrenceForSchedule(scheduleId);
   }
 
   private mapScheduleRow(row: ScheduleDbRow): Schedule {

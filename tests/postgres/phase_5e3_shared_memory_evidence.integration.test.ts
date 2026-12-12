@@ -92,6 +92,19 @@ describe('Phase 5E.3: Shared PostgreSQL Memory, Embeddings, Evidence, Verificati
   async function truncateAllTables(): Promise<void> {
     await adminPool.query(`
       TRUNCATE TABLE
+        remediation_maintenance_runs,
+        remediation_policy_events,
+        remediation_approval_policies,
+        memory_remediation_events,
+        remediation_approvals,
+        memory_remediation_proposals,
+        proactive_scan_runs,
+        schedule_occurrences,
+        schedules,
+        conversation_messages,
+        conversations,
+        token_usages,
+        audit_events,
         claim_evidence_verifications,
         claim_evidence_associations,
         memory_claim_links,
@@ -148,7 +161,7 @@ describe('Phase 5E.3: Shared PostgreSQL Memory, Embeddings, Evidence, Verificati
       const memRepo = new MemoryRepository(null, pgDb);
       const embRepo = new MemoryEmbeddingRepository(null, pgDb);
       const jobRepo = new EmbeddingJobRepository(null, pgDb);
-      const auditRepo = new AuditRepository(sqliteAux);
+      const auditRepo = new AuditRepository(null, pgDb);
       const { hostAuthority, authorizer, alphaCaller, betaCaller } = createCallers(taskRepo);
       const memService = new MemoryService({
         memoryRepo: memRepo,
@@ -257,7 +270,7 @@ describe('Phase 5E.3: Shared PostgreSQL Memory, Embeddings, Evidence, Verificati
       const embRepoB = new MemoryEmbeddingRepository(null, pgDb);
       const jobRepoA = new EmbeddingJobRepository(null, pgDb);
       const jobRepoB = new EmbeddingJobRepository(null, pgDb);
-      const auditRepo = new AuditRepository(sqliteAux);
+      const auditRepo = new AuditRepository(null, pgDb);
       const provider = new DeterministicMockEmbeddingProvider({ dimensions: 8 });
       const { hostAuthority, authorizer, alphaCaller } = createCallers(taskRepo);
 
@@ -594,7 +607,7 @@ describe('Phase 5E.3: Shared PostgreSQL Memory, Embeddings, Evidence, Verificati
       const taskRepo = new TaskRepository(null, pgDb);
       const memRepo = new MemoryRepository(null, pgDb);
       const jobRepo = new EmbeddingJobRepository(null, pgDb);
-      const auditRepo = new AuditRepository(sqliteAux);
+      const auditRepo = new AuditRepository(null, pgDb);
       const { hostAuthority, authorizer, alphaCaller } = createCallers(taskRepo);
 
       await assert.rejects(
@@ -712,7 +725,7 @@ describe('Phase 5E.3: Shared PostgreSQL Memory, Embeddings, Evidence, Verificati
 
       const leaseAdapter = new PostgresLeaseAdapter(pgDb);
       const bgJobRepo = new BackgroundJobRepository(null, null, leaseAdapter, pgDb);
-      const remRepo = new RemediationRepository(sqliteAux);
+      const remRepo = new RemediationRepository(null, undefined, pgDb);
       const remService = new MemoryRemediationService({
         memoryRepo: memRepo,
         memoryService: memService,
@@ -762,7 +775,7 @@ describe('Phase 5E.3: Shared PostgreSQL Memory, Embeddings, Evidence, Verificati
       assert.equal(health.storageBackend, 'postgres');
       const pgHealth = health.postgres as { connected: boolean; appliedMigrations: string[] };
       assert.equal(pgHealth.connected, true);
-      assert.equal(pgHealth.appliedMigrations.length, 5);
+      assert.ok(pgHealth.appliedMigrations.length >= 7);
 
       const started = await server.start();
       const baseUrl = `http://127.0.0.1:${started.port}`;

@@ -116,11 +116,24 @@ describe('Phase 5E.2 + 5E.3 Unit: Dual-Backend Fail-Closed Guards & Shared Confl
         ValidationError
       );
 
-      // Matching PG taskRepo succeeds cleanly with hybrid sqlite auditRepo
+      // Phase 5E.4 migrated AuditRepository to PostgreSQL, so hybrid SQLite auditRepo with PG MemoryRepository is rejected;
+      // matching PG auditRepo + PG taskRepo succeeds cleanly.
       const pgTaskRepo = new TaskRepository(null, pgDb);
+      const pgAuditRepo = new AuditRepository(null, pgDb);
+      assert.throws(
+        () =>
+          new MemoryService({
+            memoryRepo: pgMemRepo,
+            auditRepo: sqlAuditRepo,
+            taskRepo: pgTaskRepo,
+            embeddingRepo: pgEmbRepo,
+            embeddingJobRepo: pgJobRepo
+          }),
+        ValidationError
+      );
       const svc = new MemoryService({
         memoryRepo: pgMemRepo,
-        auditRepo: sqlAuditRepo,
+        auditRepo: pgAuditRepo,
         taskRepo: pgTaskRepo,
         embeddingRepo: pgEmbRepo,
         embeddingJobRepo: pgJobRepo

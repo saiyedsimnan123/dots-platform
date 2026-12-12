@@ -128,6 +128,16 @@ export class TaskWorkflowService {
     if (!options.agentRegistry) {
       throw new ValidationError('agentRegistry is required in TaskWorkflowService.');
     }
+    if (options.taskRepo.isPostgres !== options.auditRepo.isPostgres) {
+      throw new ValidationError(
+        'taskRepo and auditRepo must use the same storage backend in TaskWorkflowService.'
+      );
+    }
+    if (options.budgetTracker && options.taskRepo.isPostgres !== options.budgetTracker.isPostgres) {
+      throw new ValidationError(
+        'taskRepo and budgetTracker must use the same storage backend in TaskWorkflowService.'
+      );
+    }
 
     this.taskRepo = options.taskRepo;
     this.auditRepo = options.auditRepo;
@@ -299,7 +309,7 @@ export class TaskWorkflowService {
     }
     const safeReason = reason ? defaultSecretScrubber.scrub(reason) : 'Cancelled by user.';
     const updated = await this.taskRepo.updateTaskStatusAsync(task.id, task.status, 'CANCELLED', safeReason);
-    return this.recordCancelledTask(task, updated, scope, safeReason);
+    return await this.recordCancelledTaskAsync(task, updated, scope, safeReason);
   }
 
   private finishCancelTask(
@@ -317,6 +327,32 @@ export class TaskWorkflowService {
     const safeReason = reason ? defaultSecretScrubber.scrub(reason) : 'Cancelled by user.';
     const updated = performUpdate(safeReason);
     return this.recordCancelledTask(task, updated, scope, safeReason);
+  }
+
+  private async recordCancelledTaskAsync(
+    previous: Task,
+    updated: Task,
+    scope: ScopeIdentifier,
+    safeReason: string
+  ): Promise<PublicTaskView> {
+    await this.auditRepo.appendEventAsync({
+      taskId: previous.id,
+      eventType: 'STATE_TRANSITION',
+      actor: 'USER',
+      details: { from: previous.status, to: 'CANCELLED', reason: safeReason }
+    });
+
+    const publicTask = this.toPublicTask(updated, scope);
+    if (this.eventBus) {
+      await this.eventBus.emitAsync({
+        type: 'task.updated',
+        scope,
+        taskId: updated.id,
+        data: { task: publicTask }
+      });
+    }
+
+    return publicTask;
   }
 
   private recordCancelledTask(
@@ -361,7 +397,31 @@ export class TaskWorkflowService {
       this.taskRepo.getStepsByTaskIdAsync(task.id),
       this.taskRepo.getApprovalRequestsByTaskIdAsync(task.id)
     ]);
-    return this.assembleTaskDetailsView(task, scope, steps, approvals);
+    return this.assembleTaskDetailsViewAsync(task, scope, steps, approvals);
+  }
+
+  private async assembleTaskDetailsViewAsync(
+    task: Task,
+    scope: ScopeIdentifier,
+    rawSteps: readonly TaskStep[],
+    rawApprovals: readonly any[]
+  ): Promise<TaskDetailsView> {
+    const steps = rawSteps.map((s) => this.toPublicStep(s));
+    const approvals = rawApprovals.map((a) => this.toPublicApproval(a));
+    const auditEvents = (await this.auditRepo.getEventsByTaskIdAsync(task.id)).map((e) =>
+      this.toPublicAuditEvent(e)
+    );
+    const usage = this.budgetTracker
+      ? await this.budgetTracker.getUsageForTaskAsync(task.id)
+      : { promptTokens: 0, completionTokens: 0, totalTokens: 0, totalCostUsd: 0 };
+
+    return {
+      task: this.toPublicTask(task, scope),
+      steps,
+      approvals,
+      auditEvents,
+      usage
+    };
   }
 
   private assembleTaskDetailsView(
@@ -446,7 +506,44 @@ export class TaskWorkflowService {
       }
     }
 
-    return this.assembleTaskResultView(task, meta, steps.length, output);
+    return this.assembleTaskResultViewAsync(task, meta, steps.length, output);
+  }
+
+  private async assembleTaskResultViewAsync(
+    task: Task,
+    meta: Record<string, unknown>,
+    stepCount: number,
+    output: unknown
+  ): Promise<BusinessTaskResultView> {
+    const usage = this.budgetTracker ? await this.budgetTracker.getUsageForTaskAsync(task.id) : undefined;
+    const durationMs = typeof meta.durationMs === 'number' ? meta.durationMs : null;
+    const stepsExecuted = typeof meta.stepsExecuted === 'number' ? meta.stepsExecuted : stepCount;
+    const summary = typeof meta.summary === 'string' ? defaultSecretScrubber.scrub(meta.summary) : undefined;
+    const error = task.errorSummary ?? (typeof meta.error === 'string' ? defaultSecretScrubber.scrub(meta.error) : undefined);
+    const agentId = typeof meta.agentId === 'string' ? meta.agentId : undefined;
+
+    return {
+      taskId: task.id,
+      goal: defaultSecretScrubber.scrub(task.goal),
+      status: task.status,
+      agentId,
+      output: scrubPublicValue(output),
+      summary,
+      error,
+      completedAt: task.completedAt,
+      durationMs,
+      stepsExecuted,
+      usage: usage
+        ? {
+            promptTokens: usage.promptTokens,
+            completionTokens: usage.completionTokens,
+            totalTokens: usage.totalTokens,
+            totalCostUsd: usage.totalCostUsd,
+            totalPromptTokens: usage.promptTokens,
+            totalCompletionTokens: usage.completionTokens
+          }
+        : undefined
+    };
   }
 
   private assembleTaskResultView(

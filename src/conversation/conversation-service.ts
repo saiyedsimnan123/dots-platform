@@ -139,12 +139,62 @@ export class ConversationService {
     });
   }
 
+  public async createConversationAsync(caller: CallerContext, input: CreateConversationInput): Promise<Conversation> {
+    const verified = this.validateCaller(caller, 'WRITE');
+
+    if (!input || typeof input !== 'object') {
+      throw new ValidationError('CreateConversationInput must be an object.');
+    }
+    if (!input.title || typeof input.title !== 'string' || input.title.trim() === '') {
+      throw new ValidationError("Conversation 'title' must be a non-empty string.");
+    }
+    const title = input.title.trim();
+    if (title.length > MAX_TITLE_LENGTH) {
+      throw new ValidationError(`Conversation title exceeds maximum length of ${MAX_TITLE_LENGTH} characters.`);
+    }
+
+    const scope = input.scope ?? verified.scope;
+    if (scope.scopeType !== verified.scope.scopeType || scope.scopeId !== verified.scope.scopeId) {
+      throw new ConversationScopeViolationError(
+        `${verified.scope.scopeType}:${verified.scope.scopeId}`,
+        `${scope.scopeType}:${scope.scopeId}`
+      );
+    }
+
+    let agentId: string | null = null;
+    if (input.agentId !== undefined && input.agentId !== null && input.agentId.trim() !== '') {
+      const normalizedAgentId = input.agentId.trim();
+      this.validateAgentEligibility(normalizedAgentId);
+      agentId = normalizedAgentId;
+    }
+
+    const metadataJson = input.metadata ? JSON.stringify(input.metadata) : null;
+
+    return this.conversationRepo.createConversationAsync({
+      id: input.id,
+      title,
+      status: 'ACTIVE',
+      scopeType: verified.scope.scopeType,
+      scopeId: verified.scope.scopeId,
+      createdBy: verified.actor,
+      agentId,
+      metadataJson
+    });
+  }
+
   /**
    * Retrieves a conversation by ID, enforcing scope isolation and READ permission.
    */
   public getConversation(caller: CallerContext, conversationId: string): Conversation {
     const verified = this.validateCaller(caller, 'READ');
     const conversation = this.conversationRepo.getConversationByIdOrThrow(conversationId);
+    this.assertScopeAccess(verified, conversation);
+    return conversation;
+  }
+
+  public async getConversationAsync(caller: CallerContext, conversationId: string): Promise<Conversation> {
+    const verified = this.validateCaller(caller, 'READ');
+    const conversation = await this.conversationRepo.getConversationByIdOrThrowAsync(conversationId);
     this.assertScopeAccess(verified, conversation);
     return conversation;
   }
@@ -158,6 +208,17 @@ export class ConversationService {
   ): { conversations: Conversation[]; total: number } {
     const verified = this.validateCaller(caller, 'READ');
     return this.conversationRepo.listConversations({
+      ...filter,
+      scope: verified.scope
+    });
+  }
+
+  public async listConversationsAsync(
+    caller: CallerContext,
+    filter: ListConversationsFilter = {}
+  ): Promise<{ conversations: Conversation[]; total: number }> {
+    const verified = this.validateCaller(caller, 'READ');
+    return this.conversationRepo.listConversationsAsync({
       ...filter,
       scope: verified.scope
     });
@@ -206,6 +267,46 @@ export class ConversationService {
     });
   }
 
+  public async updateConversationAsync(
+    caller: CallerContext,
+    conversationId: string,
+    input: UpdateConversationInput
+  ): Promise<Conversation> {
+    const verified = this.validateCaller(caller, 'WRITE');
+    const existing = await this.conversationRepo.getConversationByIdOrThrowAsync(conversationId);
+    this.assertScopeAccess(verified, existing);
+
+    let title: string | undefined;
+    if (input.title !== undefined) {
+      title = input.title.trim();
+      if (title.length === 0) {
+        throw new ValidationError('Conversation title cannot be empty.');
+      }
+      if (title.length > MAX_TITLE_LENGTH) {
+        throw new ValidationError(`Conversation title exceeds maximum length of ${MAX_TITLE_LENGTH} characters.`);
+      }
+    }
+
+    let agentId: string | null | undefined = undefined;
+    if (input.agentId !== undefined) {
+      if (input.agentId === null || input.agentId.trim() === '') {
+        agentId = null;
+      } else {
+        const normalized = input.agentId.trim();
+        this.validateAgentEligibility(normalized);
+        agentId = normalized;
+      }
+    }
+
+    const metadataJson = input.metadata !== undefined ? JSON.stringify(input.metadata) : undefined;
+
+    return this.conversationRepo.updateConversationAsync(existing.id, {
+      title,
+      agentId,
+      metadataJson
+    });
+  }
+
   /**
    * Archives a conversation (soft delete).
    */
@@ -216,6 +317,13 @@ export class ConversationService {
     return this.conversationRepo.archiveConversation(existing.id);
   }
 
+  public async archiveConversationAsync(caller: CallerContext, conversationId: string): Promise<Conversation> {
+    const verified = this.validateCaller(caller, 'WRITE');
+    const existing = await this.conversationRepo.getConversationByIdOrThrowAsync(conversationId);
+    this.assertScopeAccess(verified, existing);
+    return this.conversationRepo.archiveConversationAsync(existing.id);
+  }
+
   /**
    * Deletes a conversation and all its messages (hard delete).
    */
@@ -224,6 +332,13 @@ export class ConversationService {
     const existing = this.conversationRepo.getConversationByIdOrThrow(conversationId);
     this.assertScopeAccess(verified, existing);
     return this.conversationRepo.deleteConversation(existing.id);
+  }
+
+  public async deleteConversationAsync(caller: CallerContext, conversationId: string): Promise<boolean> {
+    const verified = this.validateCaller(caller, 'DELETE');
+    const existing = await this.conversationRepo.getConversationByIdOrThrowAsync(conversationId);
+    this.assertScopeAccess(verified, existing);
+    return this.conversationRepo.deleteConversationAsync(existing.id);
   }
 
   /**
@@ -238,6 +353,17 @@ export class ConversationService {
     const conversation = this.conversationRepo.getConversationByIdOrThrow(conversationId);
     this.assertScopeAccess(verified, conversation);
     return this.conversationRepo.listMessages(conversationId, filter);
+  }
+
+  public async getMessagesAsync(
+    caller: CallerContext,
+    conversationId: string,
+    filter: ListMessagesFilter = {}
+  ): Promise<{ messages: ConversationMessage[]; total: number }> {
+    const verified = this.validateCaller(caller, 'READ');
+    const conversation = await this.conversationRepo.getConversationByIdOrThrowAsync(conversationId);
+    this.assertScopeAccess(verified, conversation);
+    return this.conversationRepo.listMessagesAsync(conversationId, filter);
   }
 
   /**
@@ -263,7 +389,7 @@ export class ConversationService {
       );
     }
 
-    const conversation = this.conversationRepo.getConversationByIdOrThrow(conversationId);
+    const conversation = await this.conversationRepo.getConversationByIdOrThrowAsync(conversationId);
     this.assertScopeAccess(verified, conversation);
 
     if (conversation.status === 'ARCHIVED') {
@@ -277,10 +403,10 @@ export class ConversationService {
     // --- Idempotency Check ---
     let userMessage: ConversationMessage | null = null;
     if (clientMessageId) {
-      const existing = this.conversationRepo.getMessageByClientId(conversation.id, clientMessageId);
+      const existing = await this.conversationRepo.getMessageByClientIdAsync(conversation.id, clientMessageId);
       if (existing) {
         // User message already stored. Check if assistant response exists after it.
-        const recent = this.conversationRepo.listMessages(conversation.id, { limit: 10, order: 'DESC' });
+        const recent = await this.conversationRepo.listMessagesAsync(conversation.id, { limit: 10, order: 'DESC' });
         const latestMsg = recent.messages[0];
         if (latestMsg && latestMsg.role === 'assistant' && latestMsg.createdAt >= existing.createdAt) {
           return {
@@ -296,7 +422,7 @@ export class ConversationService {
 
     // Persist user message if not already persisted
     if (!userMessage) {
-      userMessage = this.conversationRepo.addMessage({
+      userMessage = await this.conversationRepo.addMessageAsync({
         conversationId: conversation.id,
         role,
         content,
@@ -325,7 +451,7 @@ export class ConversationService {
     userMessage: ConversationMessage
   ): Promise<ConversationResponse> {
     // 1. Load recent history bounded by maxHistoryMessages
-    const historyResult = this.conversationRepo.listMessages(conversation.id, {
+    const historyResult = await this.conversationRepo.listMessagesAsync(conversation.id, {
       limit: this.maxHistoryMessages,
       order: 'DESC'
     });
@@ -348,7 +474,7 @@ export class ConversationService {
     );
 
     // 4. Persist assistant response
-    const assistantMessage = this.conversationRepo.addMessage({
+    const assistantMessage = await this.conversationRepo.addMessageAsync({
       conversationId: conversation.id,
       role: 'assistant',
       content: completion.content,
@@ -356,7 +482,7 @@ export class ConversationService {
     });
 
     return {
-      conversation: this.conversationRepo.getConversationByIdOrThrow(conversation.id),
+      conversation: await this.conversationRepo.getConversationByIdOrThrowAsync(conversation.id),
       userMessage,
       assistantMessage,
       usage: completion.usage
@@ -376,7 +502,7 @@ export class ConversationService {
     this.validateAgentEligibility(agentId);
 
     // 1. Load history for context
-    const historyResult = this.conversationRepo.listMessages(conversation.id, {
+    const historyResult = await this.conversationRepo.listMessagesAsync(conversation.id, {
       limit: this.maxHistoryMessages,
       order: 'DESC'
     });
@@ -418,7 +544,7 @@ export class ConversationService {
       // Format response text from agent output
       const responseText = this.extractAgentResponseText(output.result, output.summary);
 
-      const assistantMessage = this.conversationRepo.addMessage({
+      const assistantMessage = await this.conversationRepo.addMessageAsync({
         conversationId: conversation.id,
         role: 'assistant',
         content: responseText,
@@ -432,7 +558,7 @@ export class ConversationService {
       });
 
       return {
-        conversation: this.conversationRepo.getConversationByIdOrThrow(conversation.id),
+        conversation: await this.conversationRepo.getConversationByIdOrThrowAsync(conversation.id),
         userMessage,
         assistantMessage,
         usage: output.usage
@@ -463,7 +589,7 @@ export class ConversationService {
 
       const responseText = this.extractAgentResponseText(output.result, output.summary);
 
-      const assistantMessage = this.conversationRepo.addMessage({
+      const assistantMessage = await this.conversationRepo.addMessageAsync({
         conversationId: conversation.id,
         role: 'assistant',
         content: responseText,
@@ -476,7 +602,7 @@ export class ConversationService {
       });
 
       return {
-        conversation: this.conversationRepo.getConversationByIdOrThrow(conversation.id),
+        conversation: await this.conversationRepo.getConversationByIdOrThrowAsync(conversation.id),
         userMessage,
         assistantMessage,
         usage: output.usage

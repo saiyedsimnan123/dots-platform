@@ -97,7 +97,7 @@ export class CompensationManager {
     const totalFailed = actions.filter((a) => a.status === 'FAILED').length;
     const isComplete = totalFailed === 0 && totalSkipped === 0;
 
-    this.auditRepo.appendEvent({
+    await this.auditRepo.appendEventAsync({
       taskId,
       eventType: 'COMPENSATION_EXECUTED',
       actor: 'SYSTEM',

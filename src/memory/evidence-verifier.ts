@@ -847,8 +847,13 @@ export class EvidenceVerificationEngine {
     if (!options.authorizer) {
       throw new ValidationError('MemoryAuthorizer is required for EvidenceVerificationEngine.');
     }
-    if (options.auditRepo && !options.memoryRepo.isPostgres && options.auditRepo.db !== options.memoryRepo.db) {
-      throw new ValidationError('AuditRepository and MemoryRepository must share the same DatabaseManager.');
+    if (options.auditRepo) {
+      if (options.auditRepo.isPostgres !== options.memoryRepo.isPostgres) {
+        throw new ValidationError('AuditRepository and MemoryRepository must use the same storage backend.');
+      }
+      if (!options.memoryRepo.isPostgres && options.auditRepo.db !== options.memoryRepo.db) {
+        throw new ValidationError('AuditRepository and MemoryRepository must share the same DatabaseManager.');
+      }
     }
     if (options.taskRepo) {
       if (options.taskRepo.isPostgres !== options.memoryRepo.isPostgres) {
@@ -1570,7 +1575,7 @@ export class EvidenceVerificationEngine {
         taskId: caller.taskId ?? currentClaim.taskId
       });
 
-      this.recordAuditBestEffort(caller, {
+      await this.recordAuditBestEffortAsync(caller, {
         verificationId: record.id,
         claimId: record.claimId,
         evidenceId: record.evidenceId,
@@ -1684,7 +1689,7 @@ export class EvidenceVerificationEngine {
     };
   }
 
-  private recordAuditBestEffort(caller: CallerContext, details: Record<string, unknown>): void {
+  private async recordAuditBestEffortAsync(caller: CallerContext, details: Record<string, unknown>): Promise<void> {
     if (!this.auditRepo) {
       return;
     }
@@ -1693,7 +1698,7 @@ export class EvidenceVerificationEngine {
       return;
     }
     try {
-      this.auditRepo.appendEvent({
+      await this.auditRepo.appendEventAsync({
         taskId,
         eventType: 'CLAIM_EVIDENCE_VERIFIED',
         actor: caller.actor,
