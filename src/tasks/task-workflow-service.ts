@@ -224,7 +224,7 @@ export class TaskWorkflowService {
 
     let publicTask = this.toPublicTask(task, verified.scope);
 
-    this.eventBus?.emit({
+    await this.eventBus?.emitAsync({
       type: 'task.created',
       scope: verified.scope,
       taskId: task.id,
@@ -252,7 +252,7 @@ export class TaskWorkflowService {
     const updated = await this.coordinator.runToCompletion(task.id);
     const publicTask = this.toPublicTask(updated, scope);
 
-    this.eventBus?.emit({
+    await this.eventBus?.emitAsync({
       type: 'task.updated',
       scope,
       taskId: updated.id,
@@ -263,7 +263,7 @@ export class TaskWorkflowService {
       const pending = (await this.taskRepo.getApprovalRequestsByTaskIdAsync(updated.id))
         .filter((a) => a.decision === 'PENDING')
         .map((a) => this.toPublicApproval(a));
-      this.eventBus?.emit({
+      await this.eventBus?.emitAsync({
         type: 'approval.requested',
         scope,
         taskId: updated.id,

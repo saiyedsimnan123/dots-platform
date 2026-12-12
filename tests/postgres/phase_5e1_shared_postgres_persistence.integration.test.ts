@@ -146,9 +146,9 @@ describe('Phase 5E.1: Shared PostgreSQL Persistence Foundation (Real PostgreSQL 
   });
 
   it('1. verifies advisory-locked PostgreSQL migrations, DDL parity, and credential-free health checks', async () => {
-    // Verify SQL migration files on disk parse/execute cleanly and match POSTGRES_MIGRATIONS versions
+    // Verify SQL migration files on disk parse/execute cleanly and match POSTGRES_MIGRATIONS ordering
     assert.deepEqual(
-      POSTGRES_MIGRATIONS.map((m) => m.version),
+      POSTGRES_MIGRATIONS.slice(0, 3).map((m) => m.version),
       ['001_worker_leases', '002_tasks', '003_background_jobs']
     );
 
@@ -166,7 +166,9 @@ describe('Phase 5E.1: Shared PostgreSQL Persistence Foundation (Real PostgreSQL 
     const health = await pgB.checkHealth();
     assert.equal(health.connected, true);
     assert.equal(health.initialized, true);
-    assert.deepEqual(health.appliedMigrations, ['001_worker_leases', '002_tasks', '003_background_jobs']);
+    for (const v of ['001_worker_leases', '002_tasks', '003_background_jobs']) {
+      assert.ok(health.appliedMigrations.includes(v));
+    }
     assert.ok(health.sanitizedTarget && !health.sanitizedTarget.includes('dots_test_pw'));
     await Promise.all([pgB.close(), pgC.close()]);
   });

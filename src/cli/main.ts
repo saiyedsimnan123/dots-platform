@@ -714,11 +714,11 @@ async function executeLocalCommand(
       const category = getStringFlag(flags, 'category') as MemoryCategory | undefined;
       const status = getStringFlag(flags, 'status') as MemoryStatus | undefined;
       const limit = getIntFlag(flags, 'limit');
-      return { memories: runtime.memoryService.listMemories(caller, { category, status, limit }) };
+      return { memories: await runtime.memoryService.listMemoriesAsync(caller, { category, status, limit }) };
     }
     if (sub === 'get') {
       const id = requireArg(positionals[2], 'memoryId');
-      return { memory: runtime.memoryService.getMemoryById(caller, id) };
+      return { memory: await runtime.memoryService.getMemoryByIdAsync(caller, id) };
     }
     if (sub === 'create') {
       const category = requireArg(getStringFlag(flags, 'category'), '--category') as MemoryCategory;
@@ -727,7 +727,7 @@ async function executeLocalCommand(
       const tagsRaw = getStringFlag(flags, 'tags');
       const priority = getIntFlag(flags, 'priority');
       return {
-        memory: runtime.memoryService.createMemory(caller, {
+        memory: await runtime.memoryService.createMemoryAsync(caller, {
           category,
           key,
           content,
@@ -745,7 +745,7 @@ async function executeLocalCommand(
       const tagsRaw = getStringFlag(flags, 'tags');
       const priority = getIntFlag(flags, 'priority');
       return {
-        memory: runtime.memoryService.updateMemory(caller, id, {
+        memory: await runtime.memoryService.updateMemoryAsync(caller, id, {
           ...(content !== undefined ? { content } : {}),
           ...(category !== undefined ? { category } : {}),
           ...(tagsRaw !== undefined ? { tags: tagsRaw.split(',').map((t) => t.trim()).filter(Boolean) } : {}),
@@ -755,11 +755,11 @@ async function executeLocalCommand(
     }
     if (sub === 'archive') {
       const id = requireArg(positionals[2], 'memoryId');
-      return { memory: runtime.memoryService.archiveMemory(caller, id) };
+      return { memory: await runtime.memoryService.archiveMemoryAsync(caller, id) };
     }
     if (sub === 'delete') {
       const id = requireArg(positionals[2], 'memoryId');
-      return { deleted: runtime.memoryService.deleteMemory(caller, id) };
+      return { deleted: await runtime.memoryService.deleteMemoryAsync(caller, id) };
     }
     if (sub === 'approve' || sub === 'reject') {
       const id = requireArg(positionals[2], 'memoryId');
@@ -774,7 +774,7 @@ async function executeLocalCommand(
         decision = 'APPROVE_NEW';
       }
       return {
-        memory: runtime.memoryService.decideProposal(caller, {
+        memory: await runtime.memoryService.decideProposalAsync(caller, {
           memoryId: id,
           decision,
           reason
@@ -785,7 +785,7 @@ async function executeLocalCommand(
       const category = getStringFlag(flags, 'category') as MemoryCategory | undefined;
       const includeArchived = flags.get('include-archived') === true;
       return {
-        bundle: runtime.memoryService.exportMemories(caller, { category, includeArchived })
+        bundle: await runtime.memoryService.exportMemoriesAsync(caller, { category, includeArchived })
       };
     }
     if (sub === 'import') {
@@ -794,7 +794,7 @@ async function executeLocalCommand(
       const parsed = JSON.parse(raw) as { bundle?: MemoryExportBundle } | MemoryExportBundle;
       const bundle = ('bundle' in parsed && parsed.bundle ? parsed.bundle : parsed) as MemoryExportBundle;
       const conflictStrategy = getStringFlag(flags, 'strategy') as ImportConflictStrategy | undefined;
-      return { result: runtime.memoryService.importMemories(caller, bundle, { conflictStrategy }) };
+      return { result: await runtime.memoryService.importMemoriesAsync(caller, bundle, { conflictStrategy }) };
     }
     if (sub === 'purge') {
       const idsRaw = getStringFlag(flags, 'ids');
@@ -802,7 +802,7 @@ async function executeLocalCommand(
       const dryRun = flags.get('dry-run') === true;
       const maxBatchSize = getIntFlag(flags, 'max-batch');
       return {
-        result: runtime.memoryService.purgeArchivedMemories(caller, {
+        result: await runtime.memoryService.purgeArchivedMemoriesAsync(caller, {
           memoryIds: idsRaw ? idsRaw.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
           olderThan,
           dryRun,
@@ -813,7 +813,7 @@ async function executeLocalCommand(
     if (sub === 'conflicts') {
       const parsed = parseConflictFlags(flags);
       if (parsed.memoryId !== undefined) {
-        const result = runtime.memoryService.getConflictsByMemoryId(caller, parsed.memoryId, {
+        const result = await runtime.memoryService.getConflictsByMemoryIdAsync(caller, parsed.memoryId, {
           claimId: parsed.claimId,
           conflictType: parsed.conflictType,
           includeHistorical: parsed.includeHistorical,
@@ -822,7 +822,7 @@ async function executeLocalCommand(
         });
         return { memoryId: parsed.memoryId, ...result };
       }
-      return runtime.memoryService.listClaimConflicts(caller, {
+      return await runtime.memoryService.listClaimConflictsAsync(caller, {
         claimId: parsed.claimId,
         conflictType: parsed.conflictType,
         includeHistorical: parsed.includeHistorical,

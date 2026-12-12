@@ -9,6 +9,7 @@
  * - Credential-free diagnostics, health checks, and typed persistence errors.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   DomainError,
   PersistenceInitializationError,
@@ -72,7 +73,7 @@ export function sanitizePostgresUrl(rawUrl: string | undefined): string | null {
   }
 }
 
-function sanitizeDatabaseErrorMessage(err: unknown, rawUrl?: string): string {
+export function sanitizeDatabaseErrorMessage(err: unknown, rawUrl?: string): string {
   const msg = err instanceof Error ? err.message : String(err);
   let cleaned = msg.replace(/\/\/([^:@/\s]+):([^@/\s]+)@/g, '//***:***@');
   if (rawUrl && rawUrl.trim() !== '') {
@@ -115,6 +116,8 @@ export class PostgresDatabaseManager implements PostgresQueryExecutor {
   private initialized: boolean = false;
   private closed: boolean = false;
   private appliedMigrations: string[] = [];
+  private readonly txStorage = new AsyncLocalStorage<PostgresQueryClient>();
+  private savepointCounter = 0;
 
   constructor(options: PostgresDatabaseOptions) {
     if (!options || (!options.executor && (!options.connectionString || options.connectionString.trim() === ''))) {
@@ -152,6 +155,18 @@ export class PostgresDatabaseManager implements PostgresQueryExecutor {
 
   public get isClosed(): boolean {
     return this.closed;
+  }
+
+  public getConnectionString(): string | undefined {
+    return this.options.connectionString;
+  }
+
+  public getSslOption(): boolean | Record<string, unknown> | undefined {
+    return this.options.ssl;
+  }
+
+  public isInTransaction(): boolean {
+    return this.txStorage.getStore() !== undefined;
   }
 
   public getExecutor(): PostgresQueryExecutor {
@@ -268,6 +283,21 @@ export class PostgresDatabaseManager implements PostgresQueryExecutor {
     sql: string,
     params: readonly unknown[] = []
   ): Promise<PostgresQueryResult<R>> {
+    const activeTx = this.txStorage.getStore();
+    if (activeTx) {
+      try {
+        return await activeTx.query<R>(sql, params);
+      } catch (err) {
+        if (err instanceof DomainError) {
+          throw err;
+        }
+        throw new PersistenceQueryError(
+          'postgres',
+          sanitizeDatabaseErrorMessage(err, this.options.connectionString)
+        );
+      }
+    }
+
     const exec = this.getExecutor();
     try {
       return await exec.query<R>(sql, params);
@@ -283,9 +313,34 @@ export class PostgresDatabaseManager implements PostgresQueryExecutor {
   }
 
   public async withTransaction<T>(fn: (tx: PostgresQueryClient) => Promise<T>): Promise<T> {
+    const activeTx = this.txStorage.getStore();
+    if (activeTx) {
+      this.savepointCounter += 1;
+      const spName = `dots_sp_${this.savepointCounter}`;
+      try {
+        await activeTx.query(`SAVEPOINT ${spName}`);
+        const result = await fn(activeTx);
+        await activeTx.query(`RELEASE SAVEPOINT ${spName}`);
+        return result;
+      } catch (err) {
+        try {
+          await activeTx.query(`ROLLBACK TO SAVEPOINT ${spName}`);
+        } catch {
+          // Outer transaction rollback will clean up if savepoint rollback fails.
+        }
+        if (err instanceof DomainError) {
+          throw err;
+        }
+        throw new PersistenceQueryError(
+          'postgres',
+          sanitizeDatabaseErrorMessage(err, this.options.connectionString)
+        );
+      }
+    }
+
     const exec = this.getExecutor();
     try {
-      return await exec.withTransaction(fn);
+      return await exec.withTransaction(async (tx) => this.txStorage.run(tx, () => fn(tx)));
     } catch (err) {
       if (err instanceof DomainError) {
         throw err;

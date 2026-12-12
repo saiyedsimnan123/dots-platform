@@ -14,6 +14,14 @@
 
 import { randomUUID, createHash } from 'node:crypto';
 import type { DatabaseManager } from './db.ts';
+import type { PostgresDatabaseManager, StorageBackendMode } from './postgres-database.ts';
+import {
+  buildConflictQueryPlan,
+  hydrateClaimConflicts,
+  parseContextualMemoryAssumptions,
+  type ConflictAssocHydrationRow
+} from './conflict-engine.ts';
+import { PostgresMemoryStore } from './postgres-memory-store.ts';
 import type {
   Memory,
   MemoryCategory,
@@ -277,17 +285,66 @@ const VALID_CLAIM_CONFLICT_TYPES: ReadonlySet<ClaimConflictType> = new Set([
 ]);
 
 export class MemoryRepository {
-  public readonly db: DatabaseManager;
+  public readonly backend: StorageBackendMode;
+  public readonly isPostgres: boolean;
+  public readonly pgDb: PostgresDatabaseManager | null;
+  private readonly sqliteDb: DatabaseManager | null;
+  private readonly pgStore: PostgresMemoryStore | null;
 
-  constructor(db: DatabaseManager) {
-    this.db = db;
+  constructor(db: DatabaseManager | null, postgresDb?: PostgresDatabaseManager) {
+    if (postgresDb && db) {
+      throw new ValidationError(
+        'MemoryRepository must be initialized with either SQLite DatabaseManager OR PostgresDatabaseManager, not both.'
+      );
+    }
+    if (!postgresDb && !db) {
+      throw new ValidationError(
+        'MemoryRepository requires either SQLite DatabaseManager or PostgresDatabaseManager.'
+      );
+    }
+    if (postgresDb) {
+      this.backend = 'postgres';
+      this.isPostgres = true;
+      this.pgDb = postgresDb;
+      this.sqliteDb = null;
+      this.pgStore = new PostgresMemoryStore(postgresDb);
+    } else {
+      this.backend = 'sqlite';
+      this.isPostgres = false;
+      this.pgDb = null;
+      this.sqliteDb = db;
+      this.pgStore = null;
+    }
+  }
+
+  public get db(): DatabaseManager {
+    if (!this.sqliteDb) {
+      throw new ValidationError("MemoryRepository.db is unavailable when backend='postgres'.");
+    }
+    return this.sqliteDb;
+  }
+
+  private requireSqlite(methodName: string): DatabaseManager {
+    if (!this.sqliteDb) {
+      throw new ValidationError(
+        `Synchronous MemoryRepository.${methodName}() is unavailable when backend='postgres'; use ${methodName}Async().`
+      );
+    }
+    return this.sqliteDb;
   }
 
   /**
    * Executes a callback within an immediate database transaction.
    */
   public transaction<T>(callback: () => T): T {
-    return this.db.transaction(callback);
+    return this.requireSqlite('transaction').transaction(callback);
+  }
+
+  public async transactionAsync<T>(callback: () => Promise<T>): Promise<T> {
+    if (this.pgStore) {
+      return this.pgStore.transaction(callback);
+    }
+    return this.requireSqlite('transactionAsync').transactionAsync(callback);
   }
 
   /**
@@ -2166,495 +2223,17 @@ export class MemoryRepository {
       }
     }
 
-    const memCond = (alias: string): string =>
-      includeHistorical ? '' : ` AND ${alias}.status IN ('ACTIVE', 'PENDING_APPROVAL')`;
-    const linkCond = (alias: string): string =>
-      includeHistorical ? '' : ` AND ${alias}.status = 'ACTIVE'`;
-    const assocCond = (alias: string): string =>
-      includeHistorical ? '' : ` AND ${alias}.status = 'ACTIVE'`;
-    const verifCond = (alias: string): string =>
-      includeHistorical ? '' : ` AND ${alias}.status = 'CURRENT'`;
-
-    const hasOpposingExpr = `
-      EXISTS (
-        SELECT 1
-        FROM claim_evidence_verifications cev_s
-        INNER JOIN claim_evidence_associations cea_s
-          ON cea_s.claim_id = cev_s.claim_id
-         AND cea_s.evidence_id = cev_s.evidence_id
-         AND cea_s.scope_type = cev_s.scope_type
-         AND cea_s.scope_id = cev_s.scope_id${assocCond('cea_s')}
-        INNER JOIN memory_claim_links mcl_s
-          ON mcl_s.claim_id = cea_s.claim_id
-         AND mcl_s.memory_id = cea_s.memory_id
-         AND mcl_s.scope_type = cea_s.scope_type
-         AND mcl_s.scope_id = cea_s.scope_id${linkCond('mcl_s')}
-        INNER JOIN memories m_s
-          ON m_s.id = cea_s.memory_id
-         AND m_s.scope_type = cea_s.scope_type
-         AND m_s.scope_id = cea_s.scope_id${memCond('m_s')}
-        INNER JOIN claim_evidence_verifications cev_c
-          ON cev_c.claim_id = cev_s.claim_id
-         AND cev_c.scope_type = cev_s.scope_type
-         AND cev_c.scope_id = cev_s.scope_id
-         AND cev_c.evidence_id <> cev_s.evidence_id
-         AND cev_c.assumptions_hash = cev_s.assumptions_hash
-         AND cev_c.assumptions_hash <> ''
-         AND cev_c.proposed_relationship = 'CONTRADICTS'
-         AND cev_c.verification_outcome = 'PROPOSED'${verifCond('cev_c')}
-        INNER JOIN claim_evidence_associations cea_c
-          ON cea_c.claim_id = cev_c.claim_id
-         AND cea_c.evidence_id = cev_c.evidence_id
-         AND cea_c.scope_type = cev_c.scope_type
-         AND cea_c.scope_id = cev_c.scope_id${assocCond('cea_c')}
-        INNER JOIN memory_claim_links mcl_c
-          ON mcl_c.claim_id = cea_c.claim_id
-         AND mcl_c.memory_id = cea_c.memory_id
-         AND mcl_c.scope_type = cea_c.scope_type
-         AND mcl_c.scope_id = cea_c.scope_id${linkCond('mcl_c')}
-        INNER JOIN memories m_c
-          ON m_c.id = cea_c.memory_id
-         AND m_c.scope_type = cea_c.scope_type
-         AND m_c.scope_id = cea_c.scope_id${memCond('m_c')}
-        WHERE cev_s.claim_id = c.id
-          AND cev_s.scope_type = c.scope_type
-          AND cev_s.scope_id = c.scope_id
-          AND cev_s.assumptions_hash <> ''
-          AND cev_s.proposed_relationship = 'SUPPORTS'
-          AND cev_s.verification_outcome = 'PROPOSED'${verifCond('cev_s')}
-          AND NOT EXISTS (
-            SELECT 1
-            FROM claim_evidence_verifications cev_s_tie
-            WHERE cev_s_tie.claim_id = cev_s.claim_id
-              AND cev_s_tie.evidence_id = cev_s.evidence_id
-              AND cev_s_tie.scope_type = cev_s.scope_type
-              AND cev_s_tie.scope_id = cev_s.scope_id
-              AND cev_s_tie.assumptions_hash = cev_s.assumptions_hash
-              AND cev_s_tie.proposed_relationship = 'CONTRADICTS'
-              AND cev_s_tie.verification_outcome = 'PROPOSED'${verifCond('cev_s_tie')}
-          )
-          AND NOT EXISTS (
-            SELECT 1
-            FROM claim_evidence_verifications cev_c_tie
-            WHERE cev_c_tie.claim_id = cev_c.claim_id
-              AND cev_c_tie.evidence_id = cev_c.evidence_id
-              AND cev_c_tie.scope_type = cev_c.scope_type
-              AND cev_c_tie.scope_id = cev_c.scope_id
-              AND cev_c_tie.assumptions_hash = cev_c.assumptions_hash
-              AND cev_c_tie.proposed_relationship = 'SUPPORTS'
-              AND cev_c_tie.verification_outcome = 'PROPOSED'${verifCond('cev_c_tie')}
-          )
-      )
-    `;
-
-    const hasVerifiedContradictExpr = `
-      EXISTS (
-        SELECT 1
-        FROM claim_evidence_verifications cev_vc
-        INNER JOIN claim_evidence_associations cea_vc
-          ON cea_vc.claim_id = cev_vc.claim_id
-         AND cea_vc.evidence_id = cev_vc.evidence_id
-         AND cea_vc.scope_type = cev_vc.scope_type
-         AND cea_vc.scope_id = cev_vc.scope_id${assocCond('cea_vc')}
-        INNER JOIN memory_claim_links mcl_vc
-          ON mcl_vc.claim_id = cea_vc.claim_id
-         AND mcl_vc.memory_id = cea_vc.memory_id
-         AND mcl_vc.scope_type = cea_vc.scope_type
-         AND mcl_vc.scope_id = cea_vc.scope_id${linkCond('mcl_vc')}
-        INNER JOIN memories m_vc
-          ON m_vc.id = cea_vc.memory_id
-         AND m_vc.scope_type = cea_vc.scope_type
-         AND m_vc.scope_id = cea_vc.scope_id${memCond('m_vc')}
-        INNER JOIN memory_evidence ev_vc
-          ON ev_vc.id = cea_vc.evidence_id
-         AND ev_vc.memory_id = cea_vc.memory_id
-        WHERE cev_vc.claim_id = c.id
-          AND cev_vc.scope_type = c.scope_type
-          AND cev_vc.scope_id = c.scope_id
-          AND cev_vc.proposed_relationship = 'CONTRADICTS'
-          AND cev_vc.verification_outcome = 'PROPOSED'${verifCond('cev_vc')}
-          AND ev_vc.relationship <> 'LIMITATION'
-          AND NOT EXISTS (
-            SELECT 1
-            FROM claim_evidence_verifications cev_peer
-            WHERE cev_peer.claim_id = cev_vc.claim_id
-              AND cev_peer.evidence_id = cev_vc.evidence_id
-              AND cev_peer.scope_type = cev_vc.scope_type
-              AND cev_peer.scope_id = cev_vc.scope_id
-              AND cev_peer.assumptions_hash = cev_vc.assumptions_hash
-              AND cev_peer.proposed_relationship = 'SUPPORTS'
-              AND cev_peer.verification_outcome = 'PROPOSED'${verifCond('cev_peer')}
-          )
-          AND NOT EXISTS (
-            SELECT 1
-            FROM claim_evidence_verifications cev_sup
-            INNER JOIN claim_evidence_associations cea_sup
-              ON cea_sup.claim_id = cev_sup.claim_id
-             AND cea_sup.evidence_id = cev_sup.evidence_id
-             AND cea_sup.scope_type = cev_sup.scope_type
-             AND cea_sup.scope_id = cev_sup.scope_id${assocCond('cea_sup')}
-            INNER JOIN memory_claim_links mcl_sup
-              ON mcl_sup.claim_id = cea_sup.claim_id
-             AND mcl_sup.memory_id = cea_sup.memory_id
-             AND mcl_sup.scope_type = cea_sup.scope_type
-             AND mcl_sup.scope_id = cea_sup.scope_id${linkCond('mcl_sup')}
-            INNER JOIN memories m_sup
-              ON m_sup.id = cea_sup.memory_id
-             AND m_sup.scope_type = cea_sup.scope_type
-             AND m_sup.scope_id = cea_sup.scope_id${memCond('m_sup')}
-            WHERE cev_sup.claim_id = c.id
-              AND cev_sup.scope_type = c.scope_type
-              AND cev_sup.scope_id = c.scope_id
-              AND cev_sup.proposed_relationship = 'SUPPORTS'
-              AND cev_sup.verification_outcome = 'PROPOSED'${verifCond('cev_sup')}
-              AND NOT EXISTS (
-                SELECT 1
-                FROM claim_evidence_verifications cev_sup_tie
-                WHERE cev_sup_tie.claim_id = cev_sup.claim_id
-                  AND cev_sup_tie.evidence_id = cev_sup.evidence_id
-                  AND cev_sup_tie.scope_type = cev_sup.scope_type
-                  AND cev_sup_tie.scope_id = cev_sup.scope_id
-                  AND cev_sup_tie.assumptions_hash = cev_sup.assumptions_hash
-                  AND cev_sup_tie.proposed_relationship = 'CONTRADICTS'
-                  AND cev_sup_tie.verification_outcome = 'PROPOSED'${verifCond('cev_sup_tie')}
-              )
-          )
-      )
-    `;
-
-    const hasExplicitContradictExpr = `
-      EXISTS (
-        SELECT 1
-        FROM claim_evidence_associations cea_ec
-        INNER JOIN memory_claim_links mcl_ec
-          ON mcl_ec.claim_id = cea_ec.claim_id
-         AND mcl_ec.memory_id = cea_ec.memory_id
-         AND mcl_ec.scope_type = cea_ec.scope_type
-         AND mcl_ec.scope_id = cea_ec.scope_id${linkCond('mcl_ec')}
-        INNER JOIN memories m_ec
-          ON m_ec.id = cea_ec.memory_id
-         AND m_ec.scope_type = cea_ec.scope_type
-         AND m_ec.scope_id = cea_ec.scope_id${memCond('m_ec')}
-        WHERE cea_ec.claim_id = c.id
-          AND cea_ec.scope_type = c.scope_type
-          AND cea_ec.scope_id = c.scope_id
-          AND cea_ec.relationship = 'CONTRADICTS'${assocCond('cea_ec')}
-          AND NOT EXISTS (
-            SELECT 1
-            FROM claim_evidence_verifications cev_t1
-            INNER JOIN claim_evidence_verifications cev_t2
-              ON cev_t2.claim_id = cev_t1.claim_id
-             AND cev_t2.evidence_id = cev_t1.evidence_id
-             AND cev_t2.scope_type = cev_t1.scope_type
-             AND cev_t2.scope_id = cev_t1.scope_id
-             AND cev_t2.assumptions_hash = cev_t1.assumptions_hash
-             AND cev_t2.proposed_relationship = 'CONTRADICTS'
-             AND cev_t2.verification_outcome = 'PROPOSED'${verifCond('cev_t2')}
-            WHERE cev_t1.claim_id = cea_ec.claim_id
-              AND cev_t1.evidence_id = cea_ec.evidence_id
-              AND cev_t1.scope_type = cea_ec.scope_type
-              AND cev_t1.scope_id = cea_ec.scope_id
-              AND cev_t1.proposed_relationship = 'SUPPORTS'
-              AND cev_t1.verification_outcome = 'PROPOSED'${verifCond('cev_t1')}
-          )
-          AND (
-            NOT EXISTS (
-              SELECT 1
-              FROM claim_evidence_verifications cev_any
-              WHERE cev_any.claim_id = cea_ec.claim_id
-                AND cev_any.evidence_id = cea_ec.evidence_id
-                AND cev_any.scope_type = cea_ec.scope_type
-                AND cev_any.scope_id = cea_ec.scope_id${verifCond('cev_any')}
-            )
-            OR (
-              EXISTS (
-                SELECT 1
-                FROM claim_evidence_verifications cev_unres
-                WHERE cev_unres.claim_id = cea_ec.claim_id
-                  AND cev_unres.evidence_id = cea_ec.evidence_id
-                  AND cev_unres.scope_type = cea_ec.scope_type
-                  AND cev_unres.scope_id = cea_ec.scope_id${verifCond('cev_unres')}
-                  AND cev_unres.verification_outcome IN ('INSUFFICIENT', 'AMBIGUOUS')
-              )
-              AND NOT EXISTS (
-                SELECT 1
-                FROM claim_evidence_verifications cev_pc
-                WHERE cev_pc.claim_id = cea_ec.claim_id
-                  AND cev_pc.evidence_id = cea_ec.evidence_id
-                  AND cev_pc.scope_type = cea_ec.scope_type
-                  AND cev_pc.scope_id = cea_ec.scope_id${verifCond('cev_pc')}
-                  AND cev_pc.proposed_relationship = 'CONTRADICTS'
-                  AND cev_pc.verification_outcome = 'PROPOSED'
-              )
-            )
-          )
-      )
-    `;
-
-    const hasVerifierDisagreementExpr = `
-      EXISTS (
-        SELECT 1
-        FROM claim_evidence_verifications cev_d1
-        INNER JOIN claim_evidence_associations cea_vd
-          ON cea_vd.claim_id = cev_d1.claim_id
-         AND cea_vd.evidence_id = cev_d1.evidence_id
-         AND cea_vd.scope_type = cev_d1.scope_type
-         AND cea_vd.scope_id = cev_d1.scope_id${assocCond('cea_vd')}
-        INNER JOIN memory_claim_links mcl_vd
-          ON mcl_vd.claim_id = cea_vd.claim_id
-         AND mcl_vd.memory_id = cea_vd.memory_id
-         AND mcl_vd.scope_type = cea_vd.scope_type
-         AND mcl_vd.scope_id = cea_vd.scope_id${linkCond('mcl_vd')}
-        INNER JOIN memories m_vd
-          ON m_vd.id = cea_vd.memory_id
-         AND m_vd.scope_type = cea_vd.scope_type
-         AND m_vd.scope_id = cea_vd.scope_id${memCond('m_vd')}
-        INNER JOIN claim_evidence_verifications cev_d2
-          ON cev_d2.claim_id = cev_d1.claim_id
-         AND cev_d2.evidence_id = cev_d1.evidence_id
-         AND cev_d2.scope_type = cev_d1.scope_type
-         AND cev_d2.scope_id = cev_d1.scope_id
-         AND cev_d2.assumptions_hash = cev_d1.assumptions_hash
-         AND (
-           cev_d2.verification_outcome <> cev_d1.verification_outcome
-           OR cev_d2.proposed_relationship <> cev_d1.proposed_relationship
-         )${verifCond('cev_d2')}
-        WHERE cev_d1.claim_id = c.id
-          AND cev_d1.scope_type = c.scope_type
-          AND cev_d1.scope_id = c.scope_id${verifCond('cev_d1')}
-      )
-    `;
-
-    const hasIncomparableExpr = `
-      EXISTS (
-        SELECT 1
-        FROM claim_evidence_verifications cev_is
-        INNER JOIN claim_evidence_associations cea_is
-          ON cea_is.claim_id = cev_is.claim_id
-         AND cea_is.evidence_id = cev_is.evidence_id
-         AND cea_is.scope_type = cev_is.scope_type
-         AND cea_is.scope_id = cev_is.scope_id${assocCond('cea_is')}
-        INNER JOIN memory_claim_links mcl_is
-          ON mcl_is.claim_id = cea_is.claim_id
-         AND mcl_is.memory_id = cea_is.memory_id
-         AND mcl_is.scope_type = cea_is.scope_type
-         AND mcl_is.scope_id = cea_is.scope_id${linkCond('mcl_is')}
-        INNER JOIN memories m_is
-          ON m_is.id = cea_is.memory_id
-         AND m_is.scope_type = cea_is.scope_type
-         AND m_is.scope_id = cea_is.scope_id${memCond('m_is')}
-        INNER JOIN claim_evidence_verifications cev_ic
-          ON cev_ic.claim_id = cev_is.claim_id
-         AND cev_ic.scope_type = cev_is.scope_type
-         AND cev_ic.scope_id = cev_is.scope_id
-         AND cev_ic.proposed_relationship = 'CONTRADICTS'
-         AND cev_ic.verification_outcome = 'PROPOSED'${verifCond('cev_ic')}
-        INNER JOIN claim_evidence_associations cea_ic
-          ON cea_ic.claim_id = cev_ic.claim_id
-         AND cea_ic.evidence_id = cev_ic.evidence_id
-         AND cea_ic.scope_type = cev_ic.scope_type
-         AND cea_ic.scope_id = cev_ic.scope_id${assocCond('cea_ic')}
-        INNER JOIN memory_claim_links mcl_ic
-          ON mcl_ic.claim_id = cea_ic.claim_id
-         AND mcl_ic.memory_id = cea_ic.memory_id
-         AND mcl_ic.scope_type = cea_ic.scope_type
-         AND mcl_ic.scope_id = cea_ic.scope_id${linkCond('mcl_ic')}
-        INNER JOIN memories m_ic
-          ON m_ic.id = cea_ic.memory_id
-         AND m_ic.scope_type = cea_ic.scope_type
-         AND m_ic.scope_id = cea_ic.scope_id${memCond('m_ic')}
-        WHERE cev_is.claim_id = c.id
-          AND cev_is.scope_type = c.scope_type
-          AND cev_is.scope_id = c.scope_id
-          AND cev_is.proposed_relationship = 'SUPPORTS'
-          AND cev_is.verification_outcome = 'PROPOSED'${verifCond('cev_is')}
-          AND NOT EXISTS (
-            SELECT 1
-            FROM claim_evidence_verifications cev_is_tie
-            WHERE cev_is_tie.claim_id = cev_is.claim_id
-              AND cev_is_tie.evidence_id = cev_is.evidence_id
-              AND cev_is_tie.scope_type = cev_is.scope_type
-              AND cev_is_tie.scope_id = cev_is.scope_id
-              AND cev_is_tie.assumptions_hash = cev_is.assumptions_hash
-              AND cev_is_tie.proposed_relationship = 'CONTRADICTS'
-              AND cev_is_tie.verification_outcome = 'PROPOSED'${verifCond('cev_is_tie')}
-          )
-          AND NOT EXISTS (
-            SELECT 1
-            FROM claim_evidence_verifications cev_ic_tie
-            WHERE cev_ic_tie.claim_id = cev_ic.claim_id
-              AND cev_ic_tie.evidence_id = cev_ic.evidence_id
-              AND cev_ic_tie.scope_type = cev_ic.scope_type
-              AND cev_ic_tie.scope_id = cev_ic.scope_id
-              AND cev_ic_tie.assumptions_hash = cev_ic.assumptions_hash
-              AND cev_ic_tie.proposed_relationship = 'SUPPORTS'
-              AND cev_ic_tie.verification_outcome = 'PROPOSED'${verifCond('cev_ic_tie')}
-          )
-          AND (
-            cev_ic.assumptions_hash <> cev_is.assumptions_hash
-            OR cev_is.assumptions_hash = ''
-          )
-      )
-    `;
-
-    const detectedAtExpr = `
-      MAX(
-        c.created_at,
-        COALESCE((
-          SELECT MAX(ev_d.created_at)
-          FROM claim_evidence_associations cea_d
-          INNER JOIN memory_claim_links mcl_d
-            ON mcl_d.claim_id = cea_d.claim_id
-           AND mcl_d.memory_id = cea_d.memory_id
-           AND mcl_d.scope_type = cea_d.scope_type
-           AND mcl_d.scope_id = cea_d.scope_id${linkCond('mcl_d')}
-          INNER JOIN memories m_d
-            ON m_d.id = cea_d.memory_id
-           AND m_d.scope_type = cea_d.scope_type
-           AND m_d.scope_id = cea_d.scope_id${memCond('m_d')}
-          INNER JOIN memory_evidence ev_d
-            ON ev_d.id = cea_d.evidence_id
-           AND ev_d.memory_id = cea_d.memory_id
-          WHERE cea_d.claim_id = c.id
-            AND cea_d.scope_type = c.scope_type
-            AND cea_d.scope_id = c.scope_id${assocCond('cea_d')}
-        ), ''),
-        COALESCE((
-          SELECT MAX(cev_d.created_at)
-          FROM claim_evidence_verifications cev_d
-          INNER JOIN claim_evidence_associations cea_dv
-            ON cea_dv.claim_id = cev_d.claim_id
-           AND cea_dv.evidence_id = cev_d.evidence_id
-           AND cea_dv.scope_type = cev_d.scope_type
-           AND cea_dv.scope_id = cev_d.scope_id${assocCond('cea_dv')}
-          INNER JOIN memory_claim_links mcl_dv
-            ON mcl_dv.claim_id = cea_dv.claim_id
-           AND mcl_dv.memory_id = cea_dv.memory_id
-           AND mcl_dv.scope_type = cea_dv.scope_type
-           AND mcl_dv.scope_id = cea_dv.scope_id${linkCond('mcl_dv')}
-          INNER JOIN memories m_dv
-            ON m_dv.id = cea_dv.memory_id
-           AND m_dv.scope_type = cea_dv.scope_type
-           AND m_dv.scope_id = cea_dv.scope_id${memCond('m_dv')}
-          WHERE cev_d.claim_id = c.id
-            AND cev_d.scope_type = c.scope_type
-            AND cev_d.scope_id = c.scope_id${verifCond('cev_d')}
-        ), '')
-      )
-    `;
-
-    const claimConditions: string[] = ['c.scope_type = ?', 'c.scope_id = ?'];
-    const claimParams: SqlParam[] = [filter.scopeType, filter.scopeId];
-
-    if (targetClaimId) {
-      claimConditions.push('c.id = ?');
-      claimParams.push(targetClaimId);
-    }
-
-    if (targetMemoryId) {
-      claimConditions.push(`
-        EXISTS (
-          SELECT 1
-          FROM memory_claim_links mcl_t
-          INNER JOIN memories m_t
-            ON m_t.id = mcl_t.memory_id
-            AND m_t.scope_type = mcl_t.scope_type
-            AND m_t.scope_id = mcl_t.scope_id${memCond('m_t')}
-          WHERE mcl_t.claim_id = c.id
-            AND mcl_t.memory_id = ?
-            AND mcl_t.scope_type = c.scope_type
-            AND mcl_t.scope_id = c.scope_id${linkCond('mcl_t')}
-        )
-      `);
-      claimParams.push(targetMemoryId);
-    }
-
-    if (filter.conflictType === 'OPPOSING_VERIFICATIONS') {
-      claimConditions.push(hasOpposingExpr);
-    } else if (filter.conflictType === 'VERIFIED_CONTRADICTION') {
-      claimConditions.push(`(NOT (${hasOpposingExpr})) AND (${hasVerifiedContradictExpr})`);
-    } else if (filter.conflictType === 'EXPLICIT_CONTRADICTION') {
-      claimConditions.push(
-        `(NOT (${hasOpposingExpr})) AND (NOT (${hasVerifiedContradictExpr})) AND (${hasExplicitContradictExpr})`
-      );
-    } else if (filter.conflictType === 'VERIFIER_DISAGREEMENT') {
-      claimConditions.push(
-        `(NOT (${hasOpposingExpr})) AND (NOT (${hasVerifiedContradictExpr})) AND (NOT (${hasExplicitContradictExpr})) AND (${hasVerifierDisagreementExpr})`
-      );
-    } else if (filter.conflictType === 'INCOMPARABLE_CONDITIONS') {
-      claimConditions.push(
-        `(NOT (${hasOpposingExpr})) AND (NOT (${hasVerifiedContradictExpr})) AND (NOT (${hasExplicitContradictExpr})) AND (NOT (${hasVerifierDisagreementExpr})) AND (${hasIncomparableExpr})`
-      );
-    } else {
-      claimConditions.push(
-        `(${hasOpposingExpr} OR ${hasVerifiedContradictExpr} OR ${hasExplicitContradictExpr} OR ${hasVerifierDisagreementExpr} OR ${hasIncomparableExpr})`
-      );
-    }
-
-    const candidateSeedParts: { readonly sql: string; readonly params: SqlParam[] } = (() => {
-      if (targetClaimId) {
-        return {
-          sql: 'SELECT c.id AS claim_id FROM memory_claims c WHERE c.id = ? AND c.scope_type = ? AND c.scope_id = ?',
-          params: [targetClaimId, filter.scopeType, filter.scopeId]
-        };
-      }
-      if (targetMemoryId) {
-        return {
-          sql: `
-            SELECT DISTINCT mcl_seed.claim_id AS claim_id
-            FROM memory_claim_links mcl_seed
-            INNER JOIN memories m_seed
-              ON m_seed.id = mcl_seed.memory_id
-             AND m_seed.scope_type = mcl_seed.scope_type
-             AND m_seed.scope_id = mcl_seed.scope_id${memCond('m_seed')}
-            WHERE mcl_seed.memory_id = ?
-              AND mcl_seed.scope_type = ?
-              AND mcl_seed.scope_id = ?${linkCond('mcl_seed')}
-          `,
-          params: [targetMemoryId, filter.scopeType, filter.scopeId]
-        };
-      }
-      if (filter.conflictType === 'EXPLICIT_CONTRADICTION') {
-        return {
-          sql: `
-            SELECT DISTINCT cea_seed.claim_id AS claim_id
-            FROM claim_evidence_associations cea_seed
-            WHERE cea_seed.scope_type = ?
-              AND cea_seed.scope_id = ?
-              AND cea_seed.relationship = 'CONTRADICTS'${assocCond('cea_seed')}
-          `,
-          params: [filter.scopeType, filter.scopeId]
-        };
-      }
-      if (filter.conflictType !== undefined) {
-        return {
-          sql: `
-            SELECT DISTINCT cev_seed.claim_id AS claim_id
-            FROM claim_evidence_verifications cev_seed
-            WHERE cev_seed.scope_type = ?
-              AND cev_seed.scope_id = ?${verifCond('cev_seed')}
-          `,
-          params: [filter.scopeType, filter.scopeId]
-        };
-      }
-      return {
-        sql: `
-          SELECT cea_seed.claim_id AS claim_id
-          FROM claim_evidence_associations cea_seed
-          WHERE cea_seed.scope_type = ?
-            AND cea_seed.scope_id = ?
-            AND cea_seed.relationship = 'CONTRADICTS'${assocCond('cea_seed')}
-          UNION
-          SELECT cev_seed.claim_id AS claim_id
-          FROM claim_evidence_verifications cev_seed
-          WHERE cev_seed.scope_type = ?
-            AND cev_seed.scope_id = ?${verifCond('cev_seed')}
-        `,
-        params: [filter.scopeType, filter.scopeId, filter.scopeType, filter.scopeId]
-      };
-    })();
-
-    const whereClause = claimConditions.join(' AND ');
+    const plan = buildConflictQueryPlan({
+      dialect: 'sqlite',
+      scopeType: filter.scopeType,
+      scopeId: filter.scopeId,
+      includeHistorical,
+      targetClaimId,
+      targetMemoryId,
+      conflictType: filter.conflictType,
+      limit,
+      offset
+    });
 
     type RankedClaimRow = ClaimDbRow & {
       detected_at: string;
@@ -2663,35 +2242,7 @@ export class MemoryRepository {
       _total: number;
     };
 
-    const rawPageRows = this.db.prepare(`
-      WITH seeded_claim_ids AS (
-        ${candidateSeedParts.sql}
-      ),
-      filtered_claims AS MATERIALIZED (
-        SELECT c.*
-        FROM seeded_claim_ids s
-        CROSS JOIN memory_claims c
-        WHERE c.id = s.claim_id
-          AND ${whereClause}
-      ),
-      total_cte AS (
-        SELECT COUNT(*) AS total FROM filtered_claims
-      ),
-      page_cte AS (
-        SELECT
-          c.*,
-          ${detectedAtExpr} AS detected_at
-        FROM filtered_claims c
-        ORDER BY detected_at DESC, c.id ASC
-        LIMIT ? OFFSET ?
-      )
-      SELECT
-        t.total AS _total,
-        p.*
-      FROM total_cte t
-      LEFT JOIN page_cte p ON 1 = 1
-      ORDER BY p.detected_at DESC, p.id ASC
-    `).all(...candidateSeedParts.params, ...claimParams, limit, offset) as unknown as PagedQueryRow[];
+    const rawPageRows = this.db.prepare(plan.mainSql).all(...(plan.mainParams as SqlParam[])) as unknown as PagedQueryRow[];
 
     const total = Number(rawPageRows[0]?._total ?? 0);
     const pageRows = rawPageRows.filter(
@@ -2728,7 +2279,7 @@ export class MemoryRepository {
         AND m.scope_id = mcl.scope_id
       WHERE mcl.claim_id IN (${inPlaceholders})
         AND mcl.scope_type = ?
-        AND mcl.scope_id = ?${linkCond('mcl')}${memCond('m')}
+        AND mcl.scope_id = ?${plan.linkCond('mcl')}${plan.memCond('m')}
       ORDER BY mcl.claim_id ASC, m.id ASC
     `).all(...pageClaimIds, filter.scopeType, filter.scopeId) as Array<{
       claim_id: string;
@@ -2769,7 +2320,7 @@ export class MemoryRepository {
         AND ev.memory_id = cea.memory_id
       WHERE cea.claim_id IN (${inPlaceholders})
         AND cea.scope_type = ?
-        AND cea.scope_id = ?${assocCond('cea')}
+        AND cea.scope_id = ?${plan.assocCond('cea')}
       ORDER BY cea.claim_id ASC, ev.created_at ASC, ev.rowid ASC, ev.id ASC
     `).all(...pageClaimIds, filter.scopeType, filter.scopeId) as Array<{
       association_id: string;
@@ -2797,25 +2348,12 @@ export class MemoryRepository {
       FROM claim_evidence_verifications
       WHERE claim_id IN (${inPlaceholders})
         AND scope_type = ?
-        AND scope_id = ?${verifCond('claim_evidence_verifications')}
+        AND scope_id = ?${plan.verifCond('claim_evidence_verifications')}
       ORDER BY claim_id ASC, created_at ASC, rowid ASC, id ASC
     `).all(...pageClaimIds, filter.scopeType, filter.scopeId) as unknown as ClaimVerificationDbRow[];
 
     const linksByClaimId = new Map<string, Map<string, ConflictMemoryOrigin>>();
     for (const lr of linkRows) {
-      let verificationAssumptions: string[] = [];
-      if (lr.memory_metadata_json) {
-        try {
-          const parsedMeta = JSON.parse(lr.memory_metadata_json) as Record<string, unknown>;
-          if (Array.isArray(parsedMeta.verificationAssumptions)) {
-            verificationAssumptions = normalizeVerificationAssumptions(
-              parsedMeta.verificationAssumptions.filter((v): v is string => typeof v === 'string')
-            );
-          }
-        } catch {
-          verificationAssumptions = [];
-        }
-      }
       let memMap = linksByClaimId.get(lr.claim_id);
       if (!memMap) {
         memMap = new Map<string, ConflictMemoryOrigin>();
@@ -2830,14 +2368,32 @@ export class MemoryRepository {
         linkStatus: (lr.link_status as ClaimAssociationStatus) ?? 'ACTIVE',
         invalidatedAt: lr.invalidated_at ?? null,
         invalidationReason: lr.invalidation_reason ?? null,
-        verificationAssumptions
+        verificationAssumptions: parseContextualMemoryAssumptions(lr.memory_metadata_json)
       });
     }
 
-    const assocsByClaimId = new Map<string, typeof assocRows>();
+    const assocsByClaimId = new Map<string, ConflictAssocHydrationRow[]>();
     for (const ar of assocRows) {
       const list = assocsByClaimId.get(ar.claim_id) ?? [];
-      list.push(ar);
+      list.push({
+        claimId: ar.claim_id,
+        evidenceId: ar.evidence_id,
+        memoryId: ar.memory_id,
+        associationId: ar.association_id,
+        associationStatus: ar.association_status,
+        invalidatedAt: ar.invalidated_at,
+        invalidationReason: ar.invalidation_reason,
+        sourceType: ar.source_type,
+        sourceUrl: ar.source_url,
+        sourceDomain: ar.source_domain,
+        sourceTitle: ar.source_title,
+        snippet: ar.snippet,
+        snippetHash: ar.snippet_hash,
+        evidenceRelationship: ar.evidence_relationship,
+        taskId: ar.task_id,
+        agentId: ar.agent_id,
+        evidenceCreatedAt: ar.evidence_created_at
+      });
       assocsByClaimId.set(ar.claim_id, list);
     }
 
@@ -2859,308 +2415,16 @@ export class MemoryRepository {
       evMap.set(mapped.evidenceId, list);
     }
 
-    const conflicts: ClaimConflictSummary[] = [];
-    for (const cRow of pageRows) {
-      const claim = this.mapClaimRow(cRow);
-      const memoryOriginsById = linksByClaimId.get(claim.id);
-      if (!memoryOriginsById || memoryOriginsById.size === 0) {
-        continue;
-      }
-
-      const rawAssocs = assocsByClaimId.get(claim.id) ?? [];
-      const claimVerifMap = verifsByClaimAndEvidenceId.get(claim.id) ?? new Map<string, ClaimEvidenceVerification[]>();
-
-      const rawEvidenceById = new Map<string, Omit<ConflictEvidenceReference, 'hasVerifierDisagreement'>>();
-      for (const ar of rawAssocs) {
-        const origin = memoryOriginsById.get(ar.memory_id);
-        if (!origin) {
-          continue;
-        }
-        const existingRef = rawEvidenceById.get(ar.evidence_id);
-        if (existingRef && (existingRef.associationStatus === 'ACTIVE' || ar.association_status !== 'ACTIVE')) {
-          continue;
-        }
-        const verifications = claimVerifMap.get(ar.evidence_id) ?? [];
-        rawEvidenceById.set(ar.evidence_id, {
-          evidenceId: ar.evidence_id,
-          memoryId: ar.memory_id,
-          memoryKey: origin.key,
-          memoryStatus: origin.status,
-          memoryVersion: origin.version,
-          sourceType: ar.source_type as EvidenceSourceType,
-          sourceUrl: ar.source_url,
-          sourceDomain: ar.source_domain,
-          sourceTitle: ar.source_title,
-          snippet: ar.snippet,
-          snippetHash: ar.snippet_hash,
-          relationship: ar.evidence_relationship as EvidenceRelationship,
-          associationId: ar.association_id,
-          associationStatus: (ar.association_status as ClaimAssociationStatus) ?? 'ACTIVE',
-          invalidatedAt: ar.invalidated_at ?? null,
-          invalidationReason: ar.invalidation_reason ?? null,
-          taskId: ar.task_id,
-          agentId: ar.agent_id,
-          createdAt: ar.evidence_created_at,
-          verifications
-        });
-      }
-
-      const rawEvidenceRefs = Array.from(rawEvidenceById.values());
-      if (rawEvidenceRefs.length === 0) {
-        continue;
-      }
-
-      const verifierDisagreements: ConflictVerifierDisagreement[] = [];
-      const evidenceIdsWithDisagreement = new Set<string>();
-      const opposingDisagreementHashesByEvidenceId = new Map<string, Set<string>>();
-      const undisputedSupportsEntries: Array<{ readonly evidenceId: string; readonly assumptionsHash: string }> = [];
-      const undisputedContradictsEntries: Array<{
-        readonly evidenceId: string;
-        readonly assumptionsHash: string;
-        readonly evidenceRelationship: EvidenceRelationship;
-      }> = [];
-
-      for (const evRef of rawEvidenceRefs) {
-        const verifsByHash = new Map<string, ClaimEvidenceVerification[]>();
-        for (const v of evRef.verifications) {
-          const group = verifsByHash.get(v.assumptionsHash) ?? [];
-          group.push(v);
-          verifsByHash.set(v.assumptionsHash, group);
-        }
-
-        for (const [assumptionsHash, group] of verifsByHash.entries()) {
-          const hasPeerSupports = group.some(
-            (v) => v.proposedRelationship === 'SUPPORTS' && v.verificationOutcome === 'PROPOSED'
-          );
-          const hasPeerContradicts = group.some(
-            (v) => v.proposedRelationship === 'CONTRADICTS' && v.verificationOutcome === 'PROPOSED'
-          );
-          if (hasPeerSupports && hasPeerContradicts) {
-            const tieHashes = opposingDisagreementHashesByEvidenceId.get(evRef.evidenceId) ?? new Set<string>();
-            tieHashes.add(assumptionsHash);
-            opposingDisagreementHashesByEvidenceId.set(evRef.evidenceId, tieHashes);
-          } else if (hasPeerSupports) {
-            undisputedSupportsEntries.push({ evidenceId: evRef.evidenceId, assumptionsHash });
-          } else if (hasPeerContradicts) {
-            undisputedContradictsEntries.push({
-              evidenceId: evRef.evidenceId,
-              assumptionsHash,
-              evidenceRelationship: evRef.relationship
-            });
-          }
-
-          if (group.length < 2) {
-            continue;
-          }
-          const distinctOutcomes = new Set(group.map((v) => `${v.verificationOutcome}:${v.proposedRelationship}`));
-          if (distinctOutcomes.size > 1) {
-            evidenceIdsWithDisagreement.add(evRef.evidenceId);
-            verifierDisagreements.push({
-              evidenceId: evRef.evidenceId,
-              assumptionsHash,
-              assumptions: normalizeVerificationAssumptions(group.flatMap((v) => v.assumptions)),
-              positions: group.map((v): ConflictVerifierPosition => ({
-                verificationId: v.id,
-                verifierId: v.verifierId,
-                verifierVersion: v.verifierVersion,
-                promptPolicyVersion: v.promptPolicyVersion,
-                promptPolicyHash: v.promptPolicyHash,
-                proposedRelationship: v.proposedRelationship,
-                verificationOutcome: v.verificationOutcome,
-                confidence: v.confidence,
-                status: v.status,
-                createdAt: v.createdAt
-              }))
-            });
-          }
-        }
-      }
-
-      const evidenceRefs: ConflictEvidenceReference[] = rawEvidenceRefs.map((evRef) => ({
-        ...evRef,
-        hasVerifierDisagreement: evidenceIdsWithDisagreement.has(evRef.evidenceId)
-      }));
-
-      // Evaluate comparability strictly across undisputed verification findings
-      const comparableContradictsIds = new Set<string>();
-      const comparableSupportsIds = new Set<string>();
-      const comparableOpposingIds = new Set<string>();
-      const incomparablePairIds = new Set<string>();
-      let hasOpposingDistinctEvidenceVerifications = false;
-      let hasIncomparableConditions = false;
-
-      for (const cEntry of undisputedContradictsEntries) {
-        for (const sEntry of undisputedSupportsEntries) {
-          if (
-            cEntry.evidenceId !== sEntry.evidenceId &&
-            sEntry.assumptionsHash !== '' &&
-            cEntry.assumptionsHash === sEntry.assumptionsHash
-          ) {
-            hasOpposingDistinctEvidenceVerifications = true;
-            comparableContradictsIds.add(cEntry.evidenceId);
-            comparableSupportsIds.add(sEntry.evidenceId);
-            comparableOpposingIds.add(cEntry.evidenceId);
-            comparableOpposingIds.add(sEntry.evidenceId);
-          } else {
-            hasIncomparableConditions = true;
-            incomparablePairIds.add(cEntry.evidenceId);
-            incomparablePairIds.add(sEntry.evidenceId);
-          }
-        }
-      }
-
-      const hasAnyUndisputedSupports = undisputedSupportsEntries.length > 0;
-      const supportingEvidence: ConflictEvidenceReference[] = [];
-      const contradictingEvidence: ConflictEvidenceReference[] = [];
-      const limitationEvidence: ConflictEvidenceReference[] = [];
-      const disputedEvidence: ConflictEvidenceReference[] = [];
-      const incomparableEvidence: ConflictEvidenceReference[] = [];
-
-      let hasExplicitContradiction = false;
-      let hasVerifiedContradiction = false;
-      const hasSameEvidenceVerifierDisagreement = verifierDisagreements.length > 0;
-
-      for (const evRef of evidenceRefs) {
-        const tieHashes = opposingDisagreementHashesByEvidenceId.get(evRef.evidenceId);
-        const hasSameEvidenceOpposingTie = tieHashes !== undefined && tieHashes.size > 0;
-        const hasAnySameHashDisagreement = evidenceIdsWithDisagreement.has(evRef.evidenceId);
-
-        const proposesContradicts = evRef.verifications.some(
-          (v) => v.proposedRelationship === 'CONTRADICTS' && v.verificationOutcome === 'PROPOSED'
-        );
-        const proposesSupports = evRef.verifications.some(
-          (v) => v.proposedRelationship === 'SUPPORTS' && v.verificationOutcome === 'PROPOSED'
-        );
-        const hasUnresolvedVerif = evRef.verifications.some(
-          (v) => v.verificationOutcome === 'INSUFFICIENT' || v.verificationOutcome === 'AMBIGUOUS'
-        );
-        const isUncontestedContradiction = evRef.verifications.some(
-          (v) =>
-            v.proposedRelationship === 'CONTRADICTS' &&
-            v.verificationOutcome === 'PROPOSED' &&
-            !tieHashes?.has(v.assumptionsHash)
-        );
-        const isUnresolvedExplicitContradiction =
-          evRef.relationship === 'CONTRADICTS' &&
-          !hasSameEvidenceOpposingTie &&
-          (evRef.verifications.length === 0 || (hasUnresolvedVerif && !proposesContradicts));
-
-        // Strict mutually-exclusive bucket assignment aligned with SQL classification precedence
-        if (comparableContradictsIds.has(evRef.evidenceId)) {
-          contradictingEvidence.push(evRef);
-        } else if (comparableSupportsIds.has(evRef.evidenceId)) {
-          supportingEvidence.push(evRef);
-        } else if (
-          isUncontestedContradiction &&
-          evRef.relationship !== 'LIMITATION' &&
-          !hasAnyUndisputedSupports
-        ) {
-          hasVerifiedContradiction = true;
-          contradictingEvidence.push(evRef);
-        } else if (isUnresolvedExplicitContradiction) {
-          hasExplicitContradiction = true;
-          contradictingEvidence.push(evRef);
-        } else if (hasAnySameHashDisagreement) {
-          disputedEvidence.push(evRef);
-        } else if (
-          incomparablePairIds.has(evRef.evidenceId) &&
-          !comparableOpposingIds.has(evRef.evidenceId)
-        ) {
-          incomparableEvidence.push(evRef);
-        } else if (proposesContradicts) {
-          limitationEvidence.push(evRef);
-        } else if (evRef.verifications.length === 0) {
-          if (evRef.relationship === 'SUPPORTS') {
-            supportingEvidence.push(evRef);
-          } else {
-            limitationEvidence.push(evRef);
-          }
-        } else if (evRef.relationship === 'CONTRADICTS') {
-          if (proposesSupports) {
-            supportingEvidence.push(evRef);
-          } else {
-            limitationEvidence.push(evRef);
-          }
-        } else if (proposesSupports && !hasUnresolvedVerif) {
-          supportingEvidence.push(evRef);
-        } else {
-          limitationEvidence.push(evRef);
-        }
-      }
-
-      let conflictType: ClaimConflictType | null = null;
-      if (hasOpposingDistinctEvidenceVerifications) {
-        conflictType = 'OPPOSING_VERIFICATIONS';
-      } else if (hasVerifiedContradiction) {
-        conflictType = 'VERIFIED_CONTRADICTION';
-      } else if (hasExplicitContradiction) {
-        conflictType = 'EXPLICIT_CONTRADICTION';
-      } else if (hasSameEvidenceVerifierDisagreement) {
-        conflictType = 'VERIFIER_DISAGREEMENT';
-      } else if (hasIncomparableConditions) {
-        conflictType = 'INCOMPARABLE_CONDITIONS';
-      }
-
-      if (
-        !conflictType ||
-        ((conflictType === 'OPPOSING_VERIFICATIONS' ||
-          conflictType === 'VERIFIED_CONTRADICTION' ||
-          conflictType === 'EXPLICIT_CONTRADICTION') &&
-          contradictingEvidence.length === 0) ||
-        (conflictType === 'VERIFIER_DISAGREEMENT' && disputedEvidence.length === 0) ||
-        (conflictType === 'INCOMPARABLE_CONDITIONS' && incomparableEvidence.length === 0)
-      ) {
-        continue;
-      }
-
-      const memories = Array.from(memoryOriginsById.values());
-      const isHistorical =
-        memories.some(
-          (m) =>
-            m.linkStatus === 'INVALIDATED' ||
-            m.status === 'ARCHIVED' ||
-            m.status === 'SUPERSEDED'
-        ) ||
-        evidenceRefs.some(
-          (e) =>
-            e.associationStatus === 'INVALIDATED' ||
-            e.verifications.some((v) => v.status === 'STALE')
-        );
-
-      const verifierAssumptions: string[] = [];
-      for (const e of evidenceRefs) {
-        for (const v of e.verifications) {
-          verifierAssumptions.push(...v.assumptions);
-        }
-      }
-      const contextualMemoryAssumptions: string[] = [];
-      for (const m of memories) {
-        contextualMemoryAssumptions.push(...m.verificationAssumptions);
-      }
-
-      const conflictId = createHash('sha256')
-        .update(`conflict:${claim.id}:${includeHistorical ? 'historical' : 'current'}`, 'utf8')
-        .digest('hex');
-
-      conflicts.push({
-        conflictId,
-        scopeType: claim.scopeType,
-        scopeId: claim.scopeId,
-        conflictType,
-        isHistorical,
-        claim,
-        memories,
-        supportingEvidence,
-        contradictingEvidence,
-        limitationEvidence,
-        disputedEvidence,
-        incomparableEvidence,
-        verifierDisagreements,
-        assumptions: normalizeVerificationAssumptions(verifierAssumptions),
-        contextualAssumptions: normalizeVerificationAssumptions(contextualMemoryAssumptions),
+    const conflicts: ClaimConflictSummary[] = hydrateClaimConflicts({
+      candidates: pageRows.map((cRow) => ({
+        claim: this.mapClaimRow(cRow),
         detectedAt: cRow.detected_at
-      });
-    }
+      })),
+      linksByClaimId,
+      assocsByClaimId,
+      verifsByClaimAndEvidenceId,
+      includeHistorical
+    });
 
     return {
       conflicts,
@@ -3654,5 +2918,373 @@ export class MemoryRepository {
     if (!input.agentId || typeof input.agentId !== 'string' || input.agentId.trim() === '') {
       throw new ValidationError('Evidence agentId must be a non-empty string.');
     }
+  }
+
+  // --- Asynchronous Dual-Backend Repository API (Phase 5E.3) ---
+
+  public async createMemoryAsync(input: CreateMemoryInput): Promise<Memory> {
+    if (this.pgStore) {
+      return this.pgStore.createMemory(input);
+    }
+    return this.createMemory(input);
+  }
+
+  public async getMemoryByIdAsync(id: string, scope: ScopeIdentifier): Promise<Memory | null> {
+    if (this.pgStore) {
+      return this.pgStore.getMemoryById(id, scope);
+    }
+    return this.getMemoryById(id, scope);
+  }
+
+  public async getMemoryByKeyAsync(
+    key: string,
+    scope: ScopeIdentifier,
+    status: MemoryStatus = 'ACTIVE'
+  ): Promise<Memory | null> {
+    if (this.pgStore) {
+      return this.pgStore.getMemoryByKey(key, scope, status);
+    }
+    return this.getMemoryByKey(key, scope, status);
+  }
+
+  public async getPendingProposalsByKeyAsync(key: string, scope: ScopeIdentifier): Promise<Memory[]> {
+    if (this.pgStore) {
+      return this.pgStore.getPendingProposalsByKey(key, scope);
+    }
+    return this.getPendingProposalsByKey(key, scope);
+  }
+
+  public async listMemoriesAsync(filter: ListMemoriesFilter): Promise<Memory[]> {
+    if (this.pgStore) {
+      return this.pgStore.listMemories(filter);
+    }
+    return this.listMemories(filter);
+  }
+
+  public async getArchivedMemoriesOlderThanAsync(
+    scope: ScopeIdentifier,
+    cutoffTimestamp: string,
+    limit?: number
+  ): Promise<Memory[]> {
+    if (this.pgStore) {
+      return this.pgStore.getArchivedMemoriesOlderThan(scope, cutoffTimestamp, limit);
+    }
+    return this.getArchivedMemoriesOlderThan(scope, cutoffTimestamp, limit);
+  }
+
+  public async countArchivedMemoriesOlderThanAsync(
+    scope: ScopeIdentifier,
+    cutoffTimestamp: string
+  ): Promise<number> {
+    if (this.pgStore) {
+      return this.pgStore.countArchivedMemoriesOlderThan(scope, cutoffTimestamp);
+    }
+    return this.countArchivedMemoriesOlderThan(scope, cutoffTimestamp);
+  }
+
+  public async getMemoriesMissingEmbeddingsAsync(
+    filter: ListMissingEmbeddingsFilter
+  ): Promise<MissingEmbeddingMemoryRecord[]> {
+    if (this.pgStore) {
+      return this.pgStore.getMemoriesMissingEmbeddings(filter);
+    }
+    return this.getMemoriesMissingEmbeddings(filter);
+  }
+
+  public async countMemoriesMissingEmbeddingsAsync(
+    scopeType: MemoryScopeType,
+    scopeId: string,
+    modelId: string,
+    modelRevision = 'main'
+  ): Promise<number> {
+    if (this.pgStore) {
+      return this.pgStore.countMemoriesMissingEmbeddings(scopeType, scopeId, modelId, modelRevision);
+    }
+    return this.countMemoriesMissingEmbeddings(scopeType, scopeId, modelId, modelRevision);
+  }
+
+  public async updateMemoryAsync(id: string, scope: ScopeIdentifier, input: UpdateMemoryInput): Promise<Memory> {
+    if (this.pgStore) {
+      return this.pgStore.updateMemory(id, scope, input);
+    }
+    return this.updateMemory(id, scope, input);
+  }
+
+  public async archiveMemoryAsync(id: string, scope: ScopeIdentifier): Promise<Memory> {
+    if (this.pgStore) {
+      return this.pgStore.archiveMemory(id, scope);
+    }
+    return this.archiveMemory(id, scope);
+  }
+
+  public async invalidateMemoryVerificationLifecycleAsync(
+    memoryId: string,
+    scope: ScopeIdentifier,
+    reason: string = 'MEMORY_CONTENT_UPDATED',
+    now: string = new Date().toISOString()
+  ): Promise<{
+    readonly invalidatedClaimLinks: number;
+    readonly invalidatedAssociations: number;
+    readonly staledVerifications: number;
+  }> {
+    if (this.pgStore) {
+      return this.pgStore.invalidateMemoryVerificationLifecycle(memoryId, scope, reason, now);
+    }
+    return this.invalidateMemoryVerificationLifecycle(memoryId, scope, reason, now);
+  }
+
+  public async markMemoryVerificationsStaleAsync(
+    memoryId: string,
+    scope: ScopeIdentifier,
+    reason: string = 'MEMORY_CONTENT_UPDATED',
+    now: string = new Date().toISOString()
+  ): Promise<number> {
+    if (this.pgStore) {
+      return this.pgStore.markMemoryVerificationsStale(memoryId, scope, reason, now);
+    }
+    return this.markMemoryVerificationsStale(memoryId, scope, reason, now);
+  }
+
+  public async deleteMemoryAsync(id: string, scope: ScopeIdentifier): Promise<boolean> {
+    if (this.pgStore) {
+      return this.pgStore.deleteMemory(id, scope);
+    }
+    return this.deleteMemory(id, scope);
+  }
+
+  public async deleteArchivedMemoryAsync(id: string, scope: ScopeIdentifier): Promise<boolean> {
+    if (this.pgStore) {
+      return this.pgStore.deleteArchivedMemory(id, scope);
+    }
+    return this.deleteArchivedMemory(id, scope);
+  }
+
+  public async recordAccessAsync(id: string, scope: ScopeIdentifier): Promise<Memory> {
+    if (this.pgStore) {
+      return this.pgStore.recordAccess(id, scope);
+    }
+    return this.recordAccess(id, scope);
+  }
+
+  public async recordInjectionAsync(input: RecordMemoryInjectionInput): Promise<MemoryTaskInjection> {
+    if (this.pgStore) {
+      return this.pgStore.recordInjection(input);
+    }
+    return this.recordInjection(input);
+  }
+
+  public async getInjectionsByTaskIdAsync(taskId: string): Promise<MemoryTaskInjection[]> {
+    if (this.pgStore) {
+      return this.pgStore.getInjectionsByTaskId(taskId);
+    }
+    return this.getInjectionsByTaskId(taskId);
+  }
+
+  public async getInjectionsByMemoryIdAsync(memoryId: string): Promise<MemoryTaskInjection[]> {
+    if (this.pgStore) {
+      return this.pgStore.getInjectionsByMemoryId(memoryId);
+    }
+    return this.getInjectionsByMemoryId(memoryId);
+  }
+
+  public async addEvidenceAsync(input: CreateEvidenceInput): Promise<MemoryEvidence> {
+    if (this.pgStore) {
+      return this.pgStore.addEvidence(input);
+    }
+    return this.addEvidence(input);
+  }
+
+  public async getEvidenceByIdAsync(id: string, scope?: ScopeIdentifier): Promise<MemoryEvidence | null> {
+    if (this.pgStore) {
+      return this.pgStore.getEvidenceById(id, scope);
+    }
+    return this.getEvidenceById(id, scope);
+  }
+
+  public async getEvidenceByMemoryIdAsync(memoryId: string, scope?: ScopeIdentifier): Promise<MemoryEvidence[]> {
+    if (this.pgStore) {
+      return this.pgStore.getEvidenceByMemoryId(memoryId, scope);
+    }
+    return this.getEvidenceByMemoryId(memoryId, scope);
+  }
+
+  public async addClaimAsync(input: CreateClaimInput): Promise<MemoryClaim> {
+    if (this.pgStore) {
+      return this.pgStore.addClaim(input);
+    }
+    return this.addClaim(input);
+  }
+
+  public async getClaimByIdAsync(id: string, scope?: ScopeIdentifier): Promise<MemoryClaim | null> {
+    if (this.pgStore) {
+      return this.pgStore.getClaimById(id, scope);
+    }
+    return this.getClaimById(id, scope);
+  }
+
+  public async getClaimByHashAsync(claimHash: string, scope: ScopeIdentifier): Promise<MemoryClaim | null> {
+    if (this.pgStore) {
+      return this.pgStore.getClaimByHash(claimHash, scope);
+    }
+    return this.getClaimByHash(claimHash, scope);
+  }
+
+  public async getClaimsByMemoryIdAsync(
+    memoryId: string,
+    scope?: ScopeIdentifier,
+    options?: { readonly includeInvalidated?: boolean }
+  ): Promise<MemoryClaim[]> {
+    if (this.pgStore) {
+      return this.pgStore.getClaimsByMemoryId(memoryId, scope, options);
+    }
+    return this.getClaimsByMemoryId(memoryId, scope, options);
+  }
+
+  public async listClaimsAsync(filter: ListClaimsFilter): Promise<MemoryClaim[]> {
+    if (this.pgStore) {
+      return this.pgStore.listClaims(filter);
+    }
+    return this.listClaims(filter);
+  }
+
+  public async addClaimVerificationAsync(
+    input: CreateClaimVerificationInput
+  ): Promise<ClaimEvidenceVerification> {
+    if (this.pgStore) {
+      return this.pgStore.addClaimVerification(input);
+    }
+    return this.addClaimVerification(input);
+  }
+
+  public async getClaimVerificationByIdAsync(
+    id: string,
+    scope?: ScopeIdentifier
+  ): Promise<ClaimEvidenceVerification | null> {
+    if (this.pgStore) {
+      return this.pgStore.getClaimVerificationById(id, scope);
+    }
+    return this.getClaimVerificationById(id, scope);
+  }
+
+  public async findClaimVerificationAsync(params: {
+    readonly claimId: string;
+    readonly evidenceId: string;
+    readonly verifierId: string;
+    readonly verifierVersion: string;
+    readonly promptPolicyHash: string;
+    readonly assumptionsHash?: string;
+    readonly scope: ScopeIdentifier;
+  }): Promise<ClaimEvidenceVerification | null> {
+    if (this.pgStore) {
+      return this.pgStore.findClaimVerification(params);
+    }
+    return this.findClaimVerification(params);
+  }
+
+  public async checkVerificationTargetStateAsync(
+    claimId: string,
+    evidenceId: string,
+    scope: ScopeIdentifier
+  ): Promise<{ readonly eligible: boolean; readonly reason?: string }> {
+    if (this.pgStore) {
+      return this.pgStore.checkVerificationTargetState(claimId, evidenceId, scope);
+    }
+    return this.checkVerificationTargetState(claimId, evidenceId, scope);
+  }
+
+  public async addClaimEvidenceAssociationAsync(
+    input: CreateClaimEvidenceAssociationInput
+  ): Promise<ClaimEvidenceAssociation> {
+    if (this.pgStore) {
+      return this.pgStore.addClaimEvidenceAssociation(input);
+    }
+    return this.addClaimEvidenceAssociation(input);
+  }
+
+  public async getClaimEvidenceAssociationsByMemoryIdAsync(
+    memoryId: string,
+    scope?: ScopeIdentifier,
+    options?: { readonly includeInvalidated?: boolean }
+  ): Promise<ClaimEvidenceAssociation[]> {
+    if (this.pgStore) {
+      return this.pgStore.getClaimEvidenceAssociationsByMemoryId(memoryId, scope, options);
+    }
+    return this.getClaimEvidenceAssociationsByMemoryId(memoryId, scope, options);
+  }
+
+  public async getClaimEvidenceAssociationsByClaimIdAsync(
+    claimId: string,
+    scope?: ScopeIdentifier,
+    options?: { readonly includeInvalidated?: boolean }
+  ): Promise<ClaimEvidenceAssociation[]> {
+    if (this.pgStore) {
+      return this.pgStore.getClaimEvidenceAssociationsByClaimId(claimId, scope, options);
+    }
+    return this.getClaimEvidenceAssociationsByClaimId(claimId, scope, options);
+  }
+
+  public async getClaimEvidenceAssociationsByEvidenceIdAsync(
+    evidenceId: string,
+    scope?: ScopeIdentifier,
+    options?: { readonly includeInvalidated?: boolean }
+  ): Promise<ClaimEvidenceAssociation[]> {
+    if (this.pgStore) {
+      return this.pgStore.getClaimEvidenceAssociationsByEvidenceId(evidenceId, scope, options);
+    }
+    return this.getClaimEvidenceAssociationsByEvidenceId(evidenceId, scope, options);
+  }
+
+  public async getVerificationsByClaimIdAsync(
+    claimId: string,
+    scope?: ScopeIdentifier,
+    options?: { readonly includeStale?: boolean; readonly status?: ClaimVerificationLifecycleStatus }
+  ): Promise<ClaimEvidenceVerification[]> {
+    if (this.pgStore) {
+      return this.pgStore.getVerificationsByClaimId(claimId, scope, options);
+    }
+    return this.getVerificationsByClaimId(claimId, scope, options);
+  }
+
+  public async getVerificationsByEvidenceIdAsync(
+    evidenceId: string,
+    scope?: ScopeIdentifier,
+    options?: { readonly includeStale?: boolean; readonly status?: ClaimVerificationLifecycleStatus }
+  ): Promise<ClaimEvidenceVerification[]> {
+    if (this.pgStore) {
+      return this.pgStore.getVerificationsByEvidenceId(evidenceId, scope, options);
+    }
+    return this.getVerificationsByEvidenceId(evidenceId, scope, options);
+  }
+
+  public async listClaimVerificationsAsync(
+    filter: ListClaimVerificationsFilter
+  ): Promise<ClaimEvidenceVerification[]> {
+    if (this.pgStore) {
+      return this.pgStore.listClaimVerifications(filter);
+    }
+    return this.listClaimVerifications(filter);
+  }
+
+  public async listClaimConflictsAsync(filter: ListClaimConflictsFilter): Promise<ClaimConflictsResult> {
+    if (this.pgStore) {
+      return this.pgStore.listClaimConflicts(filter);
+    }
+    return this.listClaimConflicts(filter);
+  }
+
+  public async getMemoryHistoryAsync(key: string, scope: ScopeIdentifier): Promise<Memory[]> {
+    if (this.pgStore) {
+      return this.pgStore.getMemoryHistory(key, scope);
+    }
+    return this.getMemoryHistory(key, scope);
+  }
+
+  public async supersedeMemoryAsync(
+    params: SupersedeMemoryParams
+  ): Promise<{ previous: Memory; replacement: Memory }> {
+    if (this.pgStore) {
+      return this.pgStore.supersedeMemory(params);
+    }
+    return this.supersedeMemory(params);
   }
 }

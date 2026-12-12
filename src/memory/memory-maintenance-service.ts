@@ -161,7 +161,7 @@ export class MemoryMaintenanceService {
       this.verifyCaller(verified, 'WRITE');
     }
 
-    const activeMemories = this.loadTargetMemories(verified, config.memoryIds, maxItems, 'ACTIVE');
+    const activeMemories = await this.loadTargetMemoriesAsync(verified, config.memoryIds, maxItems, 'ACTIVE');
     const findings: MemoryMaintenanceFinding[] = [];
     const recommendations = new Set<string>();
     const conflictsByType: Record<string, number> = {};
@@ -178,9 +178,9 @@ export class MemoryMaintenanceService {
 
     if (operations.includes('VERIFY_MEMORIES')) {
       for (const memory of activeMemories) {
-        const claims = this.memoryService.getClaimsByMemoryId(verified, memory.id);
-        const associations = this.memoryService.getClaimEvidenceAssociationsByMemoryId(verified, memory.id);
-        const existingVerifs = this.memoryService.listClaimVerifications(verified, { status: 'CURRENT' });
+        const claims = await this.memoryService.getClaimsByMemoryIdAsync(verified, memory.id);
+        const associations = await this.memoryService.getClaimEvidenceAssociationsByMemoryIdAsync(verified, memory.id);
+        const existingVerifs = await this.memoryService.listClaimVerificationsAsync(verified, { status: 'CURRENT' });
         const verifiedKeys = new Set(existingVerifs.map((v) => `${v.claimId}:${v.evidenceId}`));
 
         const pairs: Array<{ claimId: string; evidenceId: string }> = [];
@@ -191,7 +191,7 @@ export class MemoryMaintenanceService {
         }
         // Fallback: if claims exist with evidence directly tied to the memory but no association row yet
         if (pairs.length === 0 && claims.length > 0) {
-          const evidenceList = this.memoryService.getEvidenceByMemoryId(verified, memory.id);
+          const evidenceList = await this.memoryService.getEvidenceByMemoryIdAsync(verified, memory.id);
           for (const claim of claims) {
             for (const ev of evidenceList) {
               const key = `${claim.id}:${ev.id}`;
@@ -254,7 +254,7 @@ export class MemoryMaintenanceService {
 
     if (operations.includes('RETRY_VERIFICATIONS')) {
       const retryLimit = config.retryLimit ?? maxItems;
-      const staleVerifs = this.memoryService.listClaimVerifications(verified, { status: 'STALE' });
+      const staleVerifs = await this.memoryService.listClaimVerificationsAsync(verified, { status: 'STALE' });
       const activeIds = new Set(activeMemories.map((m) => m.id));
       const candidatePairs = new Map<string, { claimId: string; evidenceId: string }>();
 
@@ -262,7 +262,7 @@ export class MemoryMaintenanceService {
         if (candidatePairs.size >= retryLimit) {
           break;
         }
-        const claim = this.memoryService.getClaimById(verified, verif.claimId);
+        const claim = await this.memoryService.getClaimByIdAsync(verified, verif.claimId);
         if (!claim) {
           continue;
         }
@@ -271,7 +271,7 @@ export class MemoryMaintenanceService {
         }
         // Only retry pairs whose claim still belongs to an ACTIVE memory in scope
         if (claim.memoryId) {
-          const mem = this.memoryService.getMemoryById(verified, claim.memoryId);
+          const mem = await this.memoryService.getMemoryByIdAsync(verified, claim.memoryId);
           if (!mem || mem.status !== 'ACTIVE') {
             continue;
           }
@@ -287,8 +287,8 @@ export class MemoryMaintenanceService {
         if (candidatePairs.size >= retryLimit) {
           break;
         }
-        const associations = this.memoryService.getClaimEvidenceAssociationsByMemoryId(verified, memory.id);
-        const currentVerifs = this.memoryService.listClaimVerifications(verified, { status: 'CURRENT' });
+        const associations = await this.memoryService.getClaimEvidenceAssociationsByMemoryIdAsync(verified, memory.id);
+        const currentVerifs = await this.memoryService.listClaimVerificationsAsync(verified, { status: 'CURRENT' });
         const currentKeys = new Set(currentVerifs.map((v) => `${v.claimId}:${v.evidenceId}`));
         for (const assoc of associations) {
           if (candidatePairs.size >= retryLimit) {
@@ -351,14 +351,14 @@ export class MemoryMaintenanceService {
     if (operations.includes('DETECT_STALE')) {
       const staleCutoffMs = staleAfterDays * 86_400_000;
       const staleVerifClaimIds = new Set(
-        this.memoryService.listClaimVerifications(verified, { status: 'STALE' }).map((v) => v.claimId)
+        (await this.memoryService.listClaimVerificationsAsync(verified, { status: 'STALE' })).map((v) => v.claimId)
       );
 
       for (const memory of activeMemories) {
         const lastTouchIso = memory.lastAccessedAt ?? memory.updatedAt;
         const lastTouchMs = new Date(lastTouchIso).getTime();
         const ageMs = Number.isFinite(lastTouchMs) ? Math.max(0, nowMs - lastTouchMs) : 0;
-        const claims = this.memoryService.getClaimsByMemoryId(verified, memory.id);
+        const claims = await this.memoryService.getClaimsByMemoryIdAsync(verified, memory.id);
         const hasStaleVerif = claims.some((c) => staleVerifClaimIds.has(c.id));
 
         if (ageMs >= staleCutoffMs || hasStaleVerif) {
@@ -389,17 +389,17 @@ export class MemoryMaintenanceService {
 
     if (operations.includes('CONSISTENCY_CHECK')) {
       const inactiveMemories = [
-        ...this.memoryService.listMemories(verified, { status: 'ARCHIVED', limit: maxItems }),
-        ...this.memoryService.listMemories(verified, { status: 'SUPERSEDED', limit: maxItems })
+        ...(await this.memoryService.listMemoriesAsync(verified, { status: 'ARCHIVED', limit: maxItems })),
+        ...(await this.memoryService.listMemoriesAsync(verified, { status: 'SUPERSEDED', limit: maxItems }))
       ];
-      const currentVerifs = this.memoryService.listClaimVerifications(verified, { status: 'CURRENT' });
+      const currentVerifs = await this.memoryService.listClaimVerificationsAsync(verified, { status: 'CURRENT' });
       const currentVerifsByClaimId = new Map<string, number>();
       for (const v of currentVerifs) {
         currentVerifsByClaimId.set(v.claimId, (currentVerifsByClaimId.get(v.claimId) ?? 0) + 1);
       }
 
       for (const mem of inactiveMemories) {
-        const claims = this.memoryService.getClaimsByMemoryId(verified, mem.id);
+        const claims = await this.memoryService.getClaimsByMemoryIdAsync(verified, mem.id);
         for (const claim of claims) {
           const currentCount = currentVerifsByClaimId.get(claim.id) ?? 0;
           if (currentCount > 0) {
@@ -421,7 +421,7 @@ export class MemoryMaintenanceService {
 
       // Check active memories whose claims have associations referencing invalidated state
       for (const mem of activeMemories) {
-        const assocs = this.memoryService.getClaimEvidenceAssociationsByMemoryId(verified, mem.id, {
+        const assocs = await this.memoryService.getClaimEvidenceAssociationsByMemoryIdAsync(verified, mem.id, {
           includeInvalidated: true
         });
         const invalidatedActiveRef = assocs.filter((a) => a.status === 'INVALIDATED');
@@ -449,7 +449,7 @@ export class MemoryMaintenanceService {
       const seenConflicts: ClaimConflictSummary[] = [];
 
       while (seenConflicts.length < maxItems) {
-        const result = this.memoryService.listClaimConflicts(verified, {
+        const result = await this.memoryService.listClaimConflictsAsync(verified, {
           includeHistorical: false,
           limit: pageSize,
           offset
@@ -497,7 +497,7 @@ export class MemoryMaintenanceService {
           activeConflictsDetected,
           conflictsByType
         });
-        this.eventBus?.emit({
+        await this.eventBus?.emitAsync({
           type: 'maintenance.conflict_detected',
           scope: verified.scope,
           scheduleId: options.scheduleId ?? undefined,
@@ -555,7 +555,7 @@ export class MemoryMaintenanceService {
       summary
     });
 
-    this.eventBus?.emit({
+    await this.eventBus?.emitAsync({
       type: 'maintenance.report_created',
       scope: verified.scope,
       scheduleId: options.scheduleId ?? undefined,
@@ -618,23 +618,23 @@ export class MemoryMaintenanceService {
     });
   }
 
-  private loadTargetMemories(
+  private async loadTargetMemoriesAsync(
     caller: CallerContext,
     memoryIds: readonly string[] | undefined,
     maxItems: number,
     status: Memory['status']
-  ): Memory[] {
+  ): Promise<Memory[]> {
     if (memoryIds && memoryIds.length > 0) {
       const out: Memory[] = [];
       for (const id of memoryIds.slice(0, maxItems)) {
-        const mem = this.memoryService.getMemoryById(caller, id);
+        const mem = await this.memoryService.getMemoryByIdAsync(caller, id);
         if (mem && mem.status === status) {
           out.push(mem);
         }
       }
       return out;
     }
-    return this.memoryService.listMemories(caller, { status, limit: maxItems });
+    return this.memoryService.listMemoriesAsync(caller, { status, limit: maxItems });
   }
 
   private verifyCaller(caller: CallerContext, permission: 'READ' | 'WRITE'): CallerContext {

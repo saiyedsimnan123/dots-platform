@@ -22,6 +22,7 @@
  */
 
 import type { DatabaseManager } from '../storage/db.ts';
+import type { PostgresDatabaseManager } from '../storage/postgres-database.ts';
 import type { MemoryRepository } from '../storage/memory-repository.ts';
 import type { MemoryEmbeddingRepository } from '../storage/memory-embedding-repository.ts';
 import type { EmbeddingJobRepository } from '../storage/embedding-job-repository.ts';
@@ -32,7 +33,8 @@ import { validateVector } from './vector-utils.ts';
 import { ValidationError, MemoryScopeViolationError } from '../domain/errors.ts';
 
 export interface EmbeddingLifecycleManagerOptions {
-  readonly db: DatabaseManager;
+  readonly db?: DatabaseManager | null;
+  readonly postgresDb?: PostgresDatabaseManager | null;
   readonly jobRepo: EmbeddingJobRepository;
   readonly memoryRepo: MemoryRepository;
   readonly embeddingRepo: MemoryEmbeddingRepository;
@@ -68,7 +70,8 @@ export class EmbeddingLifecycleManager {
   public static readonly DEFAULT_MAINTENANCE_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
   public static readonly DEFAULT_MAX_PRUNE_BATCH_SIZE = 500;
 
-  public readonly db: DatabaseManager;
+  public readonly db: DatabaseManager | null;
+  public readonly postgresDb: PostgresDatabaseManager | null;
   public readonly jobRepo: EmbeddingJobRepository;
   public readonly memoryRepo: MemoryRepository;
   public readonly embeddingRepo: MemoryEmbeddingRepository;
@@ -98,11 +101,13 @@ export class EmbeddingLifecycleManager {
     if (!options || typeof options !== 'object') {
       throw new ValidationError('EmbeddingLifecycleManagerOptions must be provided.');
     }
-    if (!options.db) throw new ValidationError('DatabaseManager must be provided.');
     if (!options.jobRepo) throw new ValidationError('EmbeddingJobRepository must be provided.');
     if (!options.memoryRepo) throw new ValidationError('MemoryRepository must be provided.');
     if (!options.embeddingRepo) throw new ValidationError('MemoryEmbeddingRepository must be provided.');
     if (!options.provider) throw new ValidationError('EmbeddingProvider must be provided.');
+    if (!options.db && !options.postgresDb && !options.jobRepo.isPostgres) {
+      throw new ValidationError('DatabaseManager or PostgresDatabaseManager must be provided.');
+    }
 
     if (options.retentionMs !== undefined) {
       if (typeof options.retentionMs !== 'number' || !Number.isFinite(options.retentionMs) || options.retentionMs < 0) {
@@ -120,7 +125,8 @@ export class EmbeddingLifecycleManager {
       }
     }
 
-    this.db = options.db;
+    this.db = options.db ?? null;
+    this.postgresDb = options.postgresDb ?? options.jobRepo.pgDb ?? null;
     this.jobRepo = options.jobRepo;
     this.memoryRepo = options.memoryRepo;
     this.embeddingRepo = options.embeddingRepo;
@@ -163,7 +169,7 @@ export class EmbeddingLifecycleManager {
     this.isStopped = false;
 
     // 1. Recover any jobs left in 'RUNNING' state before starting new processing
-    this.jobRepo.recoverInterruptedJobs();
+    await this.jobRepo.recoverInterruptedJobsAsync();
 
     // 2. Schedule maintenance tick and run initial maintenance pass safely in background
     this.scheduleMaintenanceTick();
@@ -181,8 +187,16 @@ export class EmbeddingLifecycleManager {
    * (COMPLETED, FAILED, CANCELLED) older than retentionMs, bounded by maxPruneBatchSize.
    * Safe against concurrent calls (no-op if already maintaining or stopping/stopped).
    */
+  private isBackendOpen(): boolean {
+    if (this.jobRepo.isPostgres || this.postgresDb) {
+      const pg = this.postgresDb ?? this.jobRepo.pgDb;
+      return Boolean(pg && !pg.isClosed);
+    }
+    return Boolean(this.db?.isOpen);
+  }
+
   public async runMaintenance(now = Date.now()): Promise<PruneTerminalJobsResult | null> {
-    if (!this.db.isOpen || this.isStopped || this.isStopping || this.isMaintaining) {
+    if (!this.isBackendOpen() || this.isStopped || this.isStopping || this.isMaintaining) {
       return null;
     }
 
@@ -193,7 +207,7 @@ export class EmbeddingLifecycleManager {
       await Promise.resolve();
 
       try {
-        const result = this.jobRepo.pruneTerminalJobs({
+        const result = await this.jobRepo.pruneTerminalJobsAsync({
           limit: this.maxPruneBatchSize,
           olderThanMs: this.retentionMs,
           now
@@ -332,7 +346,7 @@ export class EmbeddingLifecycleManager {
    * Returns true if a job was processed; false if the queue was empty or worker is busy.
    */
   public async processNextJob(now = new Date().toISOString()): Promise<boolean> {
-    if (this.isStopped || this.isStopping || this.isProcessing || !this.db.isOpen) {
+    if (this.isStopped || this.isStopping || this.isProcessing || !this.isBackendOpen()) {
       return false;
     }
 
@@ -341,7 +355,7 @@ export class EmbeddingLifecycleManager {
 
     try {
       // Concurrency Gate: Atomically claim next eligible job under model constraint
-      claimedJob = this.jobRepo.claimNextJob(now, this.provider.modelId);
+      claimedJob = await this.jobRepo.claimNextJobAsync(now, this.provider.modelId);
       if (!claimedJob) {
         return false;
       }
@@ -379,14 +393,14 @@ export class EmbeddingLifecycleManager {
     // 1. Authoritative pre-inference retrieval: fetch memory directly from SQLite
     let memory: Memory | null = null;
     try {
-      memory = this.memoryRepo.getMemoryById(job.memoryId, {
+      memory = await this.memoryRepo.getMemoryByIdAsync(job.memoryId, {
         scopeType: job.scopeType,
         scopeId: job.scopeId
       });
     } catch (err) {
       if (err instanceof MemoryScopeViolationError) {
         // Scope violation: job's asserted scope does not match relational memory ownership
-        this.jobRepo.markJobFailed(
+        await this.jobRepo.markJobFailedAsync(
           job.id,
           job.attemptCount + 1,
           `MemoryScopeViolation: Relational scope does not match job scope: ${err.message}`
@@ -399,19 +413,19 @@ export class EmbeddingLifecycleManager {
     // 2. Lifecycle Checks:
     // If memory is deleted: skip and complete job
     if (!memory) {
-      this.jobRepo.markJobCompleted(job.id);
+      await this.jobRepo.markJobCompletedAsync(job.id);
       return;
     }
 
     // If memory is not ACTIVE (e.g. ARCHIVED or PENDING_APPROVAL proposal): skip and complete job
     if (memory.status !== 'ACTIVE') {
-      this.jobRepo.markJobCompleted(job.id);
+      await this.jobRepo.markJobCompletedAsync(job.id);
       return;
     }
 
     // Verify relational scope match
     if (memory.scopeType !== job.scopeType || memory.scopeId !== job.scopeId) {
-      this.jobRepo.markJobFailed(
+      await this.jobRepo.markJobFailedAsync(
         job.id,
         job.attemptCount + 1,
         'MemoryScopeViolation: Relational memory scope does not match job scope'
@@ -430,7 +444,7 @@ export class EmbeddingLifecycleManager {
     if (!isAvailable) {
       // Preserve job for retry without crashing runtime or consuming retry attempt budget
       const nextScheduledAt = new Date(Date.now() + this.baseRetryDelayMs).toISOString();
-      this.jobRepo.rescheduleJob(
+      await this.jobRepo.rescheduleJobAsync(
         job.id,
         job.attemptCount,
         nextScheduledAt,
@@ -453,7 +467,7 @@ export class EmbeddingLifecycleManager {
       const errorMsg = err instanceof Error ? err.message : String(err);
       const nextAttempt = job.attemptCount + 1;
       if (nextAttempt >= job.maxAttempts) {
-        this.jobRepo.markJobFailed(
+        await this.jobRepo.markJobFailedAsync(
           job.id,
           nextAttempt,
           `Inference failure (exhausted attempts): ${errorMsg}`
@@ -464,56 +478,56 @@ export class EmbeddingLifecycleManager {
           this.maxRetryDelayMs
         );
         const nextScheduledAt = new Date(Date.now() + backoff).toISOString();
-        this.jobRepo.rescheduleJob(job.id, nextAttempt, nextScheduledAt, errorMsg);
+        await this.jobRepo.rescheduleJobAsync(job.id, nextAttempt, nextScheduledAt, errorMsg);
       }
       return;
     }
 
     // 6. Post-Inference Revalidation & Atomic Persistence:
-    if (!this.db.isOpen || this.isStopped) {
+    if (!this.isBackendOpen() || this.isStopped) {
       return;
     }
 
-    this.db.transaction(() => {
+    await this.jobRepo.transactionAsync(async () => {
       // Check if job itself was cancelled or deleted during inference
-      const currentJob = this.jobRepo.getJobById(job.id);
+      const currentJob = await this.jobRepo.getJobByIdAsync(job.id);
       if (!currentJob || currentJob.status === 'CANCELLED') {
         return;
       }
 
       let postMemory: Memory | null = null;
       try {
-        postMemory = this.memoryRepo.getMemoryById(job.memoryId, {
+        postMemory = await this.memoryRepo.getMemoryByIdAsync(job.memoryId, {
           scopeType: job.scopeType,
           scopeId: job.scopeId
         });
       } catch {
         // Discard stale result if scope violated
-        this.jobRepo.markJobCompleted(job.id);
+        await this.jobRepo.markJobCompletedAsync(job.id);
         return;
       }
 
       if (!postMemory) {
         // Memory deleted concurrently during inference: discard stale result
-        this.jobRepo.markJobCompleted(job.id);
+        await this.jobRepo.markJobCompletedAsync(job.id);
         return;
       }
 
       if (postMemory.status !== 'ACTIVE') {
         // Memory archived concurrently during inference: discard stale result
-        this.jobRepo.markJobCompleted(job.id);
+        await this.jobRepo.markJobCompletedAsync(job.id);
         return;
       }
 
       if (postMemory.updatedAt !== preUpdatedAt || postMemory.content !== preContent) {
         // Memory content or timestamp updated concurrently: discard stale result!
         // A replacement job was enqueued by the updateMemory call.
-        this.jobRepo.markJobCompleted(job.id);
+        await this.jobRepo.markJobCompletedAsync(job.id);
         return;
       }
 
       // Persist valid embedding
-      this.embeddingRepo.upsertEmbedding({
+      await this.embeddingRepo.upsertEmbeddingAsync({
         memoryId: postMemory.id,
         modelId: job.modelId,
         modelRevision: job.modelRevision,
@@ -521,7 +535,7 @@ export class EmbeddingLifecycleManager {
         embedding: vector
       });
 
-      this.jobRepo.markJobCompleted(job.id);
+      await this.jobRepo.markJobCompletedAsync(job.id);
     });
   }
 

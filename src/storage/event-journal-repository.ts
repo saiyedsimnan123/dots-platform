@@ -14,6 +14,11 @@
 import type { ScopeIdentifier } from '../domain/types.ts';
 import { EventPersistenceError, ValidationError } from '../domain/errors.ts';
 import type { DatabaseManager } from './db.ts';
+import type { PostgresDatabaseManager, StorageBackendMode } from './postgres-database.ts';
+import {
+  evaluateReplayCursor,
+  PostgresEventJournalStore
+} from './postgres-event-journal-store.ts';
 
 export const EVENT_JOURNAL_SCHEMA_VERSION = 1;
 const META_KEY_HIGHEST_PRUNED_SEQ = 'highest_pruned_seq';
@@ -76,10 +81,52 @@ export function parseEventCursor(raw: string): number {
 }
 
 export class EventJournalRepository {
-  public readonly db: DatabaseManager;
+  public readonly backend: StorageBackendMode;
+  public readonly isPostgres: boolean;
+  public readonly pgDb: PostgresDatabaseManager | null;
+  private readonly sqliteDb: DatabaseManager | null;
+  private readonly pgStore: PostgresEventJournalStore | null;
 
-  constructor(db: DatabaseManager) {
-    this.db = db;
+  constructor(db: DatabaseManager | null, postgresDb?: PostgresDatabaseManager) {
+    if (postgresDb && db) {
+      throw new ValidationError(
+        'EventJournalRepository must be initialized with either SQLite DatabaseManager OR PostgresDatabaseManager, not both.'
+      );
+    }
+    if (!postgresDb && !db) {
+      throw new ValidationError(
+        'EventJournalRepository requires either SQLite DatabaseManager or PostgresDatabaseManager.'
+      );
+    }
+    if (postgresDb) {
+      this.backend = 'postgres';
+      this.isPostgres = true;
+      this.pgDb = postgresDb;
+      this.sqliteDb = null;
+      this.pgStore = new PostgresEventJournalStore(postgresDb);
+    } else {
+      this.backend = 'sqlite';
+      this.isPostgres = false;
+      this.pgDb = null;
+      this.sqliteDb = db;
+      this.pgStore = null;
+    }
+  }
+
+  public get db(): DatabaseManager {
+    if (!this.sqliteDb) {
+      throw new ValidationError("EventJournalRepository.db is unavailable when backend='postgres'.");
+    }
+    return this.sqliteDb;
+  }
+
+  private requireSqlite(methodName: string): DatabaseManager {
+    if (!this.sqliteDb) {
+      throw new ValidationError(
+        `Synchronous EventJournalRepository.${methodName}() is unavailable when backend='postgres'; use ${methodName}Async().`
+      );
+    }
+    return this.sqliteDb;
   }
 
   /**
@@ -95,12 +142,13 @@ export class EventJournalRepository {
     readonly timestamp?: string;
     readonly schemaVersion?: number;
   }): PersistedJournalEvent {
+    const db = this.requireSqlite('append');
     const timestamp = params.timestamp ?? new Date().toISOString();
     const schemaVersion = params.schemaVersion ?? EVENT_JOURNAL_SCHEMA_VERSION;
 
     try {
       const payloadJson = JSON.stringify(params.sanitizedData);
-      const res = this.db.prepare(`
+      const res = db.prepare(`
         INSERT INTO runtime_event_journal (
           schema_version, event_type, scope_type, scope_id,
           task_id, schedule_id, payload_json, timestamp
@@ -151,16 +199,17 @@ export class EventJournalRepository {
   }
 
   public getStats(): EventJournalStats {
-    const agg = this.db.prepare(`
+    const db = this.requireSqlite('getStats');
+    const agg = db.prepare(`
       SELECT COUNT(*) AS cnt, MIN(seq) AS min_seq, MAX(seq) AS max_seq
       FROM runtime_event_journal
     `).get() as { cnt: number; min_seq: number | null; max_seq: number | null };
 
-    const seqRow = this.db.prepare(`
+    const seqRow = db.prepare(`
       SELECT seq FROM sqlite_sequence WHERE name = 'runtime_event_journal' LIMIT 1
     `).get() as { seq: number } | undefined;
 
-    const metaRow = this.db.prepare(`
+    const metaRow = db.prepare(`
       SELECT value FROM runtime_event_journal_meta WHERE key = ? LIMIT 1
     `).get(META_KEY_HIGHEST_PRUNED_SEQ) as { value: string } | undefined;
 
@@ -185,57 +234,7 @@ export class EventJournalRepository {
    * (`EXPIRED`), or exceeds any allocated sequence (`UNKNOWN`).
    */
   public checkReplayCursor(requestedCursor: number): ReplayCursorCheck {
-    const stats = this.getStats();
-
-    if (requestedCursor > stats.highWaterSeq) {
-      return {
-        status: 'UNKNOWN',
-        requestedCursor,
-        earliestAvailableSeq: stats.earliestAvailableSeq,
-        latestAvailableSeq: stats.latestAvailableSeq,
-        highWaterSeq: stats.highWaterSeq,
-        highestPrunedSeq: stats.highestPrunedSeq
-      };
-    }
-
-    if (
-      stats.highestPrunedSeq > 0 &&
-      requestedCursor < stats.highestPrunedSeq
-    ) {
-      // Cursor precedes pruned events, so events in (requestedCursor, highestPrunedSeq] are permanently gone.
-      return {
-        status: 'EXPIRED',
-        requestedCursor,
-        earliestAvailableSeq: stats.earliestAvailableSeq,
-        latestAvailableSeq: stats.latestAvailableSeq,
-        highWaterSeq: stats.highWaterSeq,
-        highestPrunedSeq: stats.highestPrunedSeq
-      };
-    }
-
-    if (
-      stats.earliestAvailableSeq !== null &&
-      requestedCursor + 1 < stats.earliestAvailableSeq &&
-      stats.highestPrunedSeq >= requestedCursor + 1
-    ) {
-      return {
-        status: 'EXPIRED',
-        requestedCursor,
-        earliestAvailableSeq: stats.earliestAvailableSeq,
-        latestAvailableSeq: stats.latestAvailableSeq,
-        highWaterSeq: stats.highWaterSeq,
-        highestPrunedSeq: stats.highestPrunedSeq
-      };
-    }
-
-    return {
-      status: 'OK',
-      requestedCursor,
-      earliestAvailableSeq: stats.earliestAvailableSeq,
-      latestAvailableSeq: stats.latestAvailableSeq,
-      highWaterSeq: stats.highWaterSeq,
-      highestPrunedSeq: stats.highestPrunedSeq
-    };
+    return evaluateReplayCursor(this.getStats(), requestedCursor);
   }
 
   /**
@@ -249,6 +248,7 @@ export class EventJournalRepository {
     readonly types?: ReadonlySet<string> | null;
     readonly limit?: number;
   }): PersistedJournalEvent[] {
+    const db = this.requireSqlite('listEventsAfter');
     const limit = Math.min(1000, Math.max(1, params.limit ?? 200));
     const clauses = ['scope_type = ?', 'scope_id = ?', 'seq > ?'];
     const args: Array<string | number> = [
@@ -271,7 +271,7 @@ export class EventJournalRepository {
       args.push(...list);
     }
 
-    const rows = this.db.prepare(`
+    const rows = db.prepare(`
       SELECT * FROM runtime_event_journal
       WHERE ${clauses.join(' AND ')}
       ORDER BY seq ASC
@@ -290,7 +290,8 @@ export class EventJournalRepository {
     readonly maxRetainedRows?: number;
     readonly nowIso?: string;
   }): { readonly deletedCount: number; readonly highestPrunedSeq: number } {
-    return this.db.transaction(() => {
+    const db = this.requireSqlite('prune');
+    return db.transaction(() => {
       const toDeleteSeqs = new Set<number>();
 
       if (params.olderThanIso) {
@@ -358,6 +359,75 @@ export class EventJournalRepository {
 
       return { deletedCount, highestPrunedSeq: nextPrunedSeq };
     });
+  }
+
+  public async appendAsync(params: {
+    readonly type: string;
+    readonly scope: ScopeIdentifier;
+    readonly taskId?: string;
+    readonly scheduleId?: string;
+    readonly sanitizedData: Record<string, unknown>;
+    readonly timestamp?: string;
+    readonly schemaVersion?: number;
+  }): Promise<PersistedJournalEvent> {
+    if (this.pgStore) {
+      return this.pgStore.append(params);
+    }
+    return this.append(params);
+  }
+
+  public async getStatsAsync(): Promise<EventJournalStats> {
+    if (this.pgStore) {
+      return this.pgStore.getStats();
+    }
+    return this.getStats();
+  }
+
+  public async checkReplayCursorAsync(requestedCursor: number): Promise<ReplayCursorCheck> {
+    if (this.pgStore) {
+      return this.pgStore.checkReplayCursor(requestedCursor);
+    }
+    return this.checkReplayCursor(requestedCursor);
+  }
+
+  public async listEventsAfterAsync(params: {
+    readonly scope: ScopeIdentifier;
+    readonly afterSeq: number;
+    readonly taskId?: string;
+    readonly scheduleId?: string;
+    readonly types?: ReadonlySet<string> | null;
+    readonly limit?: number;
+  }): Promise<PersistedJournalEvent[]> {
+    if (this.pgStore) {
+      return this.pgStore.listEventsAfter(params);
+    }
+    return this.listEventsAfter(params);
+  }
+
+  public async listEventsAfterGlobalAsync(afterSeq: number, limit?: number): Promise<PersistedJournalEvent[]> {
+    if (this.pgStore) {
+      return this.pgStore.listEventsAfterGlobal(afterSeq, limit);
+    }
+    const safeLimit = Math.min(1000, Math.max(1, limit ?? 500));
+    const db = this.requireSqlite('listEventsAfterGlobal');
+    const rows = db.prepare(`
+      SELECT * FROM runtime_event_journal
+      WHERE seq > ?
+      ORDER BY seq ASC
+      LIMIT ?
+    `).all(afterSeq, safeLimit) as unknown as EventJournalDbRow[];
+    return rows.map((r) => this.mapRow(r));
+  }
+
+  public async pruneAsync(params: {
+    readonly olderThanIso?: string;
+    readonly maxRetainedRows?: number;
+    readonly nowIso?: string;
+  }): Promise<{ readonly deletedCount: number; readonly highestPrunedSeq: number }> {
+    if (this.pgStore) {
+      return this.pgStore.prune(params);
+    }
+    return this.prune(params);
   }
 
   private mapRow(row: EventJournalDbRow): PersistedJournalEvent {

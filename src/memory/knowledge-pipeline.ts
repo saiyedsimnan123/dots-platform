@@ -1122,7 +1122,7 @@ export class KnowledgeProposalPipeline {
       // 2. Targeted lookup: check if an ACTIVE memory exists for this key in scope
       let activeExisting: Memory | null = null;
       try {
-        activeExisting = memoryService.getMemoryByKey(caller, scrubbedKey, 'ACTIVE');
+        activeExisting = await memoryService.getMemoryByKeyAsync(caller, scrubbedKey, 'ACTIVE');
       } catch {
         // Authorization or lookup failure fail-safes without aborting the loop
       }
@@ -1154,7 +1154,7 @@ export class KnowledgeProposalPipeline {
 
       // 3. Targeted lookup: check matching PENDING_APPROVAL proposals for this key
       try {
-        const pendingProposals = memoryService.getPendingProposalsByKey(caller, scrubbedKey);
+        const pendingProposals = await memoryService.getPendingProposalsByKeyAsync(caller, scrubbedKey);
         if (isUpdateProposal && activeExisting) {
           // For update proposals: suppress duplicate pending updates targeting the same memory with identical content
           let isDuplicatePendingUpdate = false;
@@ -1215,7 +1215,7 @@ export class KnowledgeProposalPipeline {
       }
 
       try {
-        const memory = memoryService.createMemory(caller, {
+        const memory = await memoryService.createMemoryAsync(caller, {
           key: scrubbedKey,
           content: boundedContent,
           category: candidate.category,

@@ -471,7 +471,7 @@ export function createMemoryProposeTool(
 
       // 4. Submit proposal via trusted MemoryService
       // Forces status to 'PENDING_APPROVAL' through agent caller context verification
-      const memory = memoryService.createMemory(caller, {
+      const memory = await memoryService.createMemoryAsync(caller, {
         key,
         content,
         category: category as MemoryCategory,
@@ -627,7 +627,7 @@ export function createMemorySearchTool(
       }
 
       // 4. Perform search via MemoryService
-      const scoredMemories = await memoryService.searchMemories(caller, {
+      const scoredMemories = await memoryService.searchMemoriesAsync(caller, {
         query,
         limit,
         category,

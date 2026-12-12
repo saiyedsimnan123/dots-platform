@@ -847,11 +847,16 @@ export class EvidenceVerificationEngine {
     if (!options.authorizer) {
       throw new ValidationError('MemoryAuthorizer is required for EvidenceVerificationEngine.');
     }
-    if (options.auditRepo && options.auditRepo.db !== options.memoryRepo.db) {
+    if (options.auditRepo && !options.memoryRepo.isPostgres && options.auditRepo.db !== options.memoryRepo.db) {
       throw new ValidationError('AuditRepository and MemoryRepository must share the same DatabaseManager.');
     }
-    if (options.taskRepo && !options.taskRepo.isPostgres && options.taskRepo.db !== options.memoryRepo.db) {
-      throw new ValidationError('TaskRepository and MemoryRepository must share the same DatabaseManager.');
+    if (options.taskRepo) {
+      if (options.taskRepo.isPostgres !== options.memoryRepo.isPostgres) {
+        throw new ValidationError('TaskRepository and MemoryRepository must use the same storage backend.');
+      }
+      if (!options.taskRepo.isPostgres && !options.memoryRepo.isPostgres && options.taskRepo.db !== options.memoryRepo.db) {
+        throw new ValidationError('TaskRepository and MemoryRepository must share the same DatabaseManager.');
+      }
     }
 
     this.memoryRepo = options.memoryRepo;
@@ -1012,11 +1017,11 @@ export class EvidenceVerificationEngine {
     const evidenceId = request.evidenceId.trim();
 
     // 1. Scope-authorized lookup for BOTH claim and evidence before any model invocation
-    const claim = this.memoryRepo.getClaimById(claimId, verifiedCaller.scope);
+    const claim = await this.memoryRepo.getClaimByIdAsync(claimId, verifiedCaller.scope);
     if (!claim) {
       throw new MemoryNotFoundError(claimId, { entity: 'claim' });
     }
-    const evidence = this.memoryRepo.getEvidenceById(evidenceId, verifiedCaller.scope);
+    const evidence = await this.memoryRepo.getEvidenceByIdAsync(evidenceId, verifiedCaller.scope);
     if (!evidence) {
       throw new MemoryNotFoundError(evidenceId, { entity: 'evidence' });
     }
@@ -1028,7 +1033,7 @@ export class EvidenceVerificationEngine {
     const now = new Date().toISOString();
 
     // 1b. Lifecycle guard: prevent verifying archived, superseded, or invalidated associations
-    const targetState = this.memoryRepo.checkVerificationTargetState(claim.id, evidence.id, verifiedCaller.scope);
+    const targetState = await this.memoryRepo.checkVerificationTargetStateAsync(claim.id, evidence.id, verifiedCaller.scope);
     if (!targetState.eligible) {
       return this.buildFailureResult({
         claimId,
@@ -1080,7 +1085,7 @@ export class EvidenceVerificationEngine {
     const assumptionsHash = computeVerificationAssumptionsHash(normalizedAssumptions);
 
     // 4. Persistent deduplication check BEFORE any model call
-    const existing = this.memoryRepo.findClaimVerification({
+    const existing = await this.memoryRepo.findClaimVerificationAsync({
       claimId: claim.id,
       evidenceId: evidence.id,
       verifierId,
@@ -1234,12 +1239,12 @@ export class EvidenceVerificationEngine {
       throw new ValidationError('Memory ID must be a non-empty string.');
     }
 
-    const memory = this.memoryRepo.getMemoryById(memoryId.trim(), verifiedCaller.scope);
+    const memory = await this.memoryRepo.getMemoryByIdAsync(memoryId.trim(), verifiedCaller.scope);
     if (!memory) {
       throw new MemoryNotFoundError(memoryId);
     }
 
-    const associations = this.memoryRepo.getClaimEvidenceAssociationsByMemoryId(
+    const associations = await this.memoryRepo.getClaimEvidenceAssociationsByMemoryIdAsync(
       memory.id,
       verifiedCaller.scope
     );
@@ -1268,10 +1273,10 @@ export class EvidenceVerificationEngine {
     ]);
 
     const claimsById = new Map(
-      this.memoryRepo.getClaimsByMemoryId(memory.id, verifiedCaller.scope).map((c) => [c.id, c])
+      (await this.memoryRepo.getClaimsByMemoryIdAsync(memory.id, verifiedCaller.scope)).map((c) => [c.id, c])
     );
     const evidenceById = new Map(
-      this.memoryRepo.getEvidenceByMemoryId(memory.id, verifiedCaller.scope).map((e) => [e.id, e])
+      (await this.memoryRepo.getEvidenceByMemoryIdAsync(memory.id, verifiedCaller.scope)).map((e) => [e.id, e])
     );
 
     const seenPairs = new Set<string>();
@@ -1522,18 +1527,19 @@ export class EvidenceVerificationEngine {
     }
 
     // 4. Transactional Persistence (revalidating claim, evidence, and active lifecycle inside transaction)
-    const txOutcome = this.memoryRepo.transaction(():
+    const txOutcome = await this.memoryRepo.transactionAsync(async (): Promise<
       | { readonly kind: 'persisted'; readonly record: ClaimEvidenceVerification }
-      | { readonly kind: 'invalidated'; readonly reason: string } => {
-      const currentClaim = this.memoryRepo.getClaimById(claim.id, caller.scope);
+      | { readonly kind: 'invalidated'; readonly reason: string }
+    > => {
+      const currentClaim = await this.memoryRepo.getClaimByIdAsync(claim.id, caller.scope);
       if (!currentClaim) {
         throw new MemoryNotFoundError(claim.id, { entity: 'claim' });
       }
-      const currentEvidence = this.memoryRepo.getEvidenceById(evidence.id, caller.scope);
+      const currentEvidence = await this.memoryRepo.getEvidenceByIdAsync(evidence.id, caller.scope);
       if (!currentEvidence) {
         throw new MemoryNotFoundError(evidence.id, { entity: 'evidence' });
       }
-      const targetState = this.memoryRepo.checkVerificationTargetState(
+      const targetState = await this.memoryRepo.checkVerificationTargetStateAsync(
         currentClaim.id,
         currentEvidence.id,
         caller.scope
@@ -1545,7 +1551,7 @@ export class EvidenceVerificationEngine {
         };
       }
 
-      const record = this.memoryRepo.addClaimVerification({
+      const record = await this.memoryRepo.addClaimVerificationAsync({
         claimId: currentClaim.id,
         evidenceId: currentEvidence.id,
         scopeType: caller.scope.scopeType,

@@ -252,32 +252,65 @@ export class MemoryService {
     }
 
     // Transaction boundary invariant: AuditRepository must share the exact same DatabaseManager
-    // instance as MemoryRepository to guarantee two-way atomic rollback for memory audit events.
-    if (options.auditRepo && options.auditRepo.db !== options.memoryRepo.db) {
+    // instance as MemoryRepository when using SQLite.
+    if (options.auditRepo && !options.memoryRepo.isPostgres && options.auditRepo.db !== options.memoryRepo.db) {
       throw new ValidationError(
         'MemoryRepository and AuditRepository must share the exact same DatabaseManager instance to guarantee transactional atomicity.'
       );
     }
 
-    // TaskRepository must also share the same DatabaseManager if using SQLite.
-    if (options.taskRepo && !options.taskRepo.isPostgres && options.taskRepo.db !== options.memoryRepo.db) {
-      throw new ValidationError(
-        'MemoryRepository and TaskRepository must share the exact same DatabaseManager instance.'
-      );
+    // TaskRepository must share backend parity with MemoryRepository.
+    if (options.taskRepo) {
+      if (options.taskRepo.isPostgres !== options.memoryRepo.isPostgres) {
+        throw new ValidationError(
+          'MemoryRepository and TaskRepository must use the same storage backend.'
+        );
+      }
+      if (!options.taskRepo.isPostgres && !options.memoryRepo.isPostgres && options.taskRepo.db !== options.memoryRepo.db) {
+        throw new ValidationError(
+          'MemoryRepository and TaskRepository must share the exact same DatabaseManager instance.'
+        );
+      }
     }
 
-    // EmbeddingRepository must also share the same DatabaseManager if provided.
-    if (options.embeddingRepo && options.embeddingRepo.db !== options.memoryRepo.db) {
-      throw new ValidationError(
-        'MemoryRepository and MemoryEmbeddingRepository must share the exact same DatabaseManager instance.'
-      );
+    // EmbeddingRepository must share the same backend & database handle as MemoryRepository.
+    if (options.embeddingRepo) {
+      if (options.embeddingRepo.isPostgres !== options.memoryRepo.isPostgres) {
+        throw new ValidationError(
+          'MemoryRepository and MemoryEmbeddingRepository must use the same storage backend.'
+        );
+      }
+      if (options.embeddingRepo.isPostgres) {
+        if (options.embeddingRepo.pgDb !== options.memoryRepo.pgDb) {
+          throw new ValidationError(
+            'MemoryRepository and MemoryEmbeddingRepository must share the exact same PostgresDatabaseManager instance.'
+          );
+        }
+      } else if (options.embeddingRepo.db !== options.memoryRepo.db) {
+        throw new ValidationError(
+          'MemoryRepository and MemoryEmbeddingRepository must share the exact same DatabaseManager instance.'
+        );
+      }
     }
 
-    // EmbeddingJobRepository must also share the same DatabaseManager if provided.
-    if (options.embeddingJobRepo && options.embeddingJobRepo.db !== options.memoryRepo.db) {
-      throw new ValidationError(
-        'MemoryRepository and EmbeddingJobRepository must share the exact same DatabaseManager instance.'
-      );
+    // EmbeddingJobRepository must share the same backend & database handle as MemoryRepository.
+    if (options.embeddingJobRepo) {
+      if (options.embeddingJobRepo.isPostgres !== options.memoryRepo.isPostgres) {
+        throw new ValidationError(
+          'MemoryRepository and EmbeddingJobRepository must use the same storage backend.'
+        );
+      }
+      if (options.embeddingJobRepo.isPostgres) {
+        if (options.embeddingJobRepo.pgDb !== options.memoryRepo.pgDb) {
+          throw new ValidationError(
+            'MemoryRepository and EmbeddingJobRepository must share the exact same PostgresDatabaseManager instance.'
+          );
+        }
+      } else if (options.embeddingJobRepo.db !== options.memoryRepo.db) {
+        throw new ValidationError(
+          'MemoryRepository and EmbeddingJobRepository must share the exact same DatabaseManager instance.'
+        );
+      }
     }
 
     // Authorization boundary consistency: if both authorizer and hostAuthority are supplied,
@@ -1434,7 +1467,7 @@ export class MemoryService {
     memoryId: string,
     provider?: IEmbeddingProvider
   ): Promise<MemoryEmbedding> {
-    this.validateCaller(caller, 'WRITE');
+    await this.validateCallerAsync(caller, 'WRITE');
     if (!memoryId || typeof memoryId !== 'string' || memoryId.trim() === '') {
       throw new ValidationError('Memory ID must be a non-empty string.');
     }
@@ -1454,10 +1487,10 @@ export class MemoryService {
     // 1. Authoritative lookup of memory within caller scope
     let memory: Memory | null;
     try {
-      memory = this.memoryRepo.getMemoryById(memoryId, caller.scope);
+      memory = await this.memoryRepo.getMemoryByIdAsync(memoryId, caller.scope);
     } catch (err) {
       if (err instanceof MemoryScopeViolationError) {
-        this.audit(caller, 'MEMORY_ACCESS_DENIED', {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
           reason: 'CROSS_SCOPE_EMBEDDING_GENERATE_ATTEMPT',
           memoryId,
           expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
@@ -1486,11 +1519,11 @@ export class MemoryService {
     // 3. Format text for embedding: combine key and content
     const textToEmbed = `${memory.key}: ${memory.content}`;
 
-    // 4. Model inference executed strictly outside any SQLite transaction!
+    // 4. Model inference executed strictly outside any DB transaction!
     const vector = await effectiveProvider.embed(textToEmbed);
 
     // 5. Persist into embedding repository
-    const embedding = this.embeddingRepo.upsertEmbedding({
+    const embedding = await this.embeddingRepo.upsertEmbeddingAsync({
       memoryId: memory.id,
       modelId: effectiveProvider.modelId,
       modelRevision: 'main',
@@ -1597,7 +1630,7 @@ export class MemoryService {
       };
     }
 
-    const candidates = this.embeddingRepo.getMemoriesMissingEmbeddings({
+    const candidates = await this.embeddingRepo.getMemoriesMissingEmbeddingsAsync({
       scopeType: targetScopeType,
       scopeId: targetScopeId,
       modelId,
@@ -1606,7 +1639,7 @@ export class MemoryService {
     });
 
     if (candidates.length === 0) {
-      const remaining = this.memoryRepo.countMemoriesMissingEmbeddings(
+      const remaining = await this.memoryRepo.countMemoriesMissingEmbeddingsAsync(
         targetScopeType,
         targetScopeId,
         modelId,
@@ -1668,10 +1701,10 @@ export class MemoryService {
         }
 
         try {
-          this.embeddingRepo.transaction(() => {
+          await this.embeddingRepo.transactionAsync(async () => {
             let currentMemory: Memory | null = null;
             try {
-              currentMemory = this.memoryRepo.getMemoryById(candidate.id, {
+              currentMemory = await this.memoryRepo.getMemoryByIdAsync(candidate.id, {
                 scopeType: targetScopeType,
                 scopeId: targetScopeId
               });
@@ -1698,13 +1731,13 @@ export class MemoryService {
               return;
             }
 
-            const existing = this.embeddingRepo!.getEmbedding(candidate.id, modelId, modelRevision);
+            const existing = await this.embeddingRepo!.getEmbeddingAsync(candidate.id, modelId, modelRevision);
             if (existing) {
               alreadyEmbeddedOrSkipped++;
               return;
             }
 
-            this.embeddingRepo!.insertEmbedding({
+            await this.embeddingRepo!.insertEmbeddingAsync({
               memoryId: candidate.id,
               modelId,
               modelRevision,
@@ -1721,7 +1754,7 @@ export class MemoryService {
       }
     }
 
-    this.audit(caller, 'MEMORY_EMBEDDINGS_SYNCED', {
+    await this.auditAsync(caller, 'MEMORY_EMBEDDINGS_SYNCED', {
       scopeType: targetScopeType,
       scopeId: targetScopeId,
       modelId,
@@ -1733,7 +1766,7 @@ export class MemoryService {
       failed
     }, false);
 
-    const remaining = this.memoryRepo.countMemoriesMissingEmbeddings(
+    const remaining = await this.memoryRepo.countMemoriesMissingEmbeddingsAsync(
       targetScopeType,
       targetScopeId,
       modelId,
@@ -1901,7 +1934,7 @@ export class MemoryService {
     caller: CallerContext,
     input: RecordMemoryInjectionInput
   ): Promise<MemoryTaskInjection> {
-    this.validateCaller(caller, 'WRITE');
+    await this.validateCallerAsync(caller, 'WRITE');
     if (!input || typeof input !== 'object') {
       throw new ValidationError('RecordMemoryInjectionInput must be provided.');
     }
@@ -1913,8 +1946,8 @@ export class MemoryService {
     }
 
     const task = await this.taskRepo.getTaskByIdAsync(input.taskId);
-    const taskScope = this.assertLoadedTaskScopeMatch(caller, input.taskId, task);
-    return this.persistValidatedInjection(caller, input, taskScope);
+    const taskScope = await this.assertLoadedTaskScopeMatchAsync(caller, input.taskId, task);
+    return this.persistValidatedInjectionAsync(caller, input, taskScope);
   }
 
   private assertLoadedTaskScopeMatch(
@@ -1933,6 +1966,38 @@ export class MemoryService {
     ) {
       if (logDenial) {
         this.audit(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'TASK_CALLER_SCOPE_MISMATCH',
+          taskId,
+          callerScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`,
+          taskScope: `${taskScope.scopeType}:${taskScope.scopeId}`
+        }, false);
+      }
+      throw new MemoryScopeViolationError(
+        `${caller.scope.scopeType}:${caller.scope.scopeId}`,
+        `${taskScope.scopeType}:${taskScope.scopeId}`,
+        undefined,
+        { taskId }
+      );
+    }
+    return taskScope;
+  }
+
+  private async assertLoadedTaskScopeMatchAsync(
+    caller: CallerContext,
+    taskId: string,
+    task: Task | null,
+    logDenial: boolean = true
+  ): Promise<ScopeIdentifier> {
+    if (!task) {
+      throw new TaskNotFoundError(taskId);
+    }
+    const taskScope = this.extractAuthoritativeTaskScope(task);
+    if (
+      taskScope.scopeType !== caller.scope.scopeType ||
+      taskScope.scopeId !== caller.scope.scopeId
+    ) {
+      if (logDenial) {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
           reason: 'TASK_CALLER_SCOPE_MISMATCH',
           taskId,
           callerScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`,
@@ -2014,6 +2079,69 @@ export class MemoryService {
     return this.memoryRepo.recordInjection(input);
   }
 
+  private async persistValidatedInjectionAsync(
+    caller: CallerContext,
+    input: RecordMemoryInjectionInput,
+    taskScope: ScopeIdentifier
+  ): Promise<MemoryTaskInjection> {
+    if (input.memoryId) {
+      let memory: Memory | null = null;
+      try {
+        memory = await this.memoryRepo.getMemoryByIdAsync(input.memoryId, caller.scope);
+      } catch (err) {
+        if (!(err instanceof MemoryScopeViolationError)) {
+          throw err;
+        }
+      }
+
+      if (!memory && caller.scope.scopeType === 'WORKSPACE') {
+        try {
+          const globalMemory = await this.memoryRepo.getMemoryByIdAsync(input.memoryId, {
+            scopeType: 'GLOBAL',
+            scopeId: 'default'
+          });
+          if (globalMemory && this.isMemoryEligibleForCaller(globalMemory, caller)) {
+            memory = globalMemory;
+          }
+        } catch {
+          // not found or cross scope
+        }
+      }
+
+      if (!memory) {
+        throw new MemoryNotFoundError(input.memoryId);
+      }
+
+      if (memory.status !== 'ACTIVE') {
+        throw new ValidationError(
+          `Cannot record injection provenance for inactive memory '${input.memoryId}' (status: '${memory.status}').`
+        );
+      }
+
+      const isAllowedScope =
+        (memory.scopeType === taskScope.scopeType && memory.scopeId === taskScope.scopeId) ||
+        (memory.scopeType === 'GLOBAL' && taskScope.scopeType === 'WORKSPACE' && this.isMemoryEligibleForCaller(memory, caller));
+
+      if (!isAllowedScope) {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'TASK_MEMORY_SCOPE_MISMATCH',
+          taskId: input.taskId,
+          memoryId: input.memoryId,
+          taskScope: `${taskScope.scopeType}:${taskScope.scopeId}`,
+          memoryScope: `${memory.scopeType}:${memory.scopeId}`
+        }, false);
+        throw new MemoryScopeViolationError(
+          `${taskScope.scopeType}:${taskScope.scopeId}`,
+          `${memory.scopeType}:${memory.scopeId}`,
+          input.memoryId,
+          { taskId: input.taskId }
+        );
+      }
+    }
+
+    return this.memoryRepo.recordInjectionAsync(input);
+  }
+
   /**
    * Records a batch of injection provenance records atomically.
    * Uses an immediate database transaction to guarantee zero partial writes if any
@@ -2049,7 +2177,7 @@ export class MemoryService {
     caller: CallerContext,
     inputs: readonly RecordMemoryInjectionInput[]
   ): Promise<MemoryTaskInjection[]> {
-    this.validateCaller(caller, 'WRITE');
+    await this.validateCallerAsync(caller, 'WRITE');
     if (!Array.isArray(inputs)) {
       throw new ValidationError('Inputs must be an array of RecordMemoryInjectionInput.');
     }
@@ -2070,14 +2198,14 @@ export class MemoryService {
       }
       if (!scopeCache.has(input.taskId)) {
         const task = await this.taskRepo.getTaskByIdAsync(input.taskId);
-        scopeCache.set(input.taskId, this.assertLoadedTaskScopeMatch(caller, input.taskId, task));
+        scopeCache.set(input.taskId, await this.assertLoadedTaskScopeMatchAsync(caller, input.taskId, task));
       }
     }
 
-    return this.memoryRepo.transaction(() => {
+    return this.memoryRepo.transactionAsync(async () => {
       const results: MemoryTaskInjection[] = [];
       for (const input of inputs) {
-        results.push(this.persistValidatedInjection(caller, input, scopeCache.get(input.taskId)!));
+        results.push(await this.persistValidatedInjectionAsync(caller, input, scopeCache.get(input.taskId)!));
       }
       return results;
     });
@@ -2256,7 +2384,7 @@ export class MemoryService {
     caller: CallerContext,
     options: BuildTaskMemoryContextOptions
   ): Promise<BuiltMemoryContext> {
-    this.validateCaller(caller, 'READ');
+    await this.validateCallerAsync(caller, 'READ');
     if (!options || typeof options !== 'object') {
       throw new ValidationError('BuildTaskMemoryContextOptions must be provided.');
     }
@@ -2270,10 +2398,10 @@ export class MemoryService {
         throw new ValidationError('TaskRepository is required for authoritative task lookup.');
       }
       const task = await this.taskRepo.getTaskByIdAsync(options.taskId);
-      this.assertLoadedTaskScopeMatch(caller, options.taskId, task);
+      await this.assertLoadedTaskScopeMatchAsync(caller, options.taskId, task);
     }
 
-    const candidates = this.getEligibleCandidateMemories(caller, options.category);
+    const candidates = await this.getEligibleCandidateMemoriesAsync(caller, options.category);
     let builder = this.contextBuilder;
     if (options.maxBudgetChars !== undefined || options.relevanceThreshold !== undefined) {
       builder = new MemoryContextBuilder({
@@ -2300,7 +2428,7 @@ export class MemoryService {
       );
     }
     if (syncContext.included.length > 0) {
-      this.audit(caller, 'MEMORY_RETRIEVED', {
+      await this.auditAsync(caller, 'MEMORY_RETRIEVED', {
         memoryIds: syncContext.included.map((m) => m.id),
         count: syncContext.included.length,
         inheritedCount: syncContext.included.filter((m) => m.isInherited).length,
@@ -2359,7 +2487,7 @@ export class MemoryService {
             // CRITICAL SECURITY INVARIANT:
             // Fetch embeddings ONLY for the authorized candidates' IDs!
             const candidateIds = candidates.map((c) => c.id);
-            const storedEmbeddings = this.embeddingRepo.getEmbeddingsForMemories(
+            const storedEmbeddings = await this.embeddingRepo.getEmbeddingsForMemoriesAsync(
               candidateIds,
               this.embeddingProvider.modelId,
               (this.embeddingProvider as any).modelRevision ?? 'main'
@@ -2399,7 +2527,7 @@ export class MemoryService {
     }
 
     if (context.included.length > 0) {
-      this.audit(caller, 'MEMORY_RETRIEVED', {
+      await this.auditAsync(caller, 'MEMORY_RETRIEVED', {
         memoryIds: context.included.map((m) => m.id),
         count: context.included.length,
         inheritedCount: context.included.filter((m) => m.isInherited).length,
@@ -2546,7 +2674,7 @@ export class MemoryService {
     caller: CallerContext,
     options: SearchMemoriesOptions
   ): Promise<HybridScoredMemory[]> {
-    this.validateCaller(caller, 'READ');
+    await this.validateCallerAsync(caller, 'READ');
     if (!options || typeof options !== 'object') {
       throw new ValidationError('SearchMemoriesOptions must be provided.');
     }
@@ -2585,7 +2713,7 @@ export class MemoryService {
       if (!this.taskRepo) {
         throw new ValidationError('TaskRepository is required for authoritative task lookup.');
       }
-      const task = this.taskRepo.getTaskById(options.taskId);
+      const task = await this.taskRepo.getTaskByIdAsync(options.taskId);
       if (!task) {
         throw new TaskNotFoundError(options.taskId);
       }
@@ -2594,7 +2722,7 @@ export class MemoryService {
         taskScope.scopeType !== caller.scope.scopeType ||
         taskScope.scopeId !== caller.scope.scopeId
       ) {
-        this.audit(caller, 'MEMORY_ACCESS_DENIED', {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
           reason: 'TASK_CALLER_SCOPE_MISMATCH',
           taskId: options.taskId,
           callerScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`,
@@ -2610,14 +2738,14 @@ export class MemoryService {
     }
 
     // Query active memories eligible for caller (with inheritance and conflict resolution)
-    const candidates = this.getEligibleCandidateMemories(caller, options.category);
+    const candidates = await this.getEligibleCandidateMemoriesAsync(caller, options.category);
     const query = options.query.trim();
 
     if (!query || candidates.length === 0) {
       return [];
     }
 
-    // If no embedding provider/repo configured, execute single synchronous pass and return
+    // If no embedding provider/repo configured, execute single pass and return
     if (!this.embeddingProvider || !this.embeddingRepo) {
       const ranked = this.hybridRetriever.rank(query, candidates, null, null, {
         fallbackProvenance: 'LEXICAL_ONLY'
@@ -2631,7 +2759,7 @@ export class MemoryService {
         )
       }));
       if (results.length > 0) {
-        this.audit(caller, 'MEMORY_RETRIEVED', {
+        await this.auditAsync(caller, 'MEMORY_RETRIEVED', {
           memoryIds: results.map((m) => m.memory.id),
           count: results.length,
           inheritedCount: results.filter((m) => m.isInherited).length,
@@ -2698,7 +2826,7 @@ export class MemoryService {
           // CRITICAL SECURITY INVARIANT:
           // Fetch embeddings ONLY for the authorized candidates' IDs!
           const candidateIds = candidates.map((c) => c.id);
-          const storedEmbeddings = this.embeddingRepo.getEmbeddingsForMemories(
+          const storedEmbeddings = await this.embeddingRepo.getEmbeddingsForMemoriesAsync(
             candidateIds,
             this.embeddingProvider.modelId,
             (this.embeddingProvider as any).modelRevision ?? 'main'
@@ -2733,7 +2861,7 @@ export class MemoryService {
     }));
 
     if (results.length > 0) {
-      this.audit(caller, 'MEMORY_RETRIEVED', {
+      await this.auditAsync(caller, 'MEMORY_RETRIEVED', {
         memoryIds: results.map((m) => m.memory.id),
         count: results.length,
         inheritedCount: results.filter((m) => m.isInherited).length,
@@ -4306,6 +4434,2316 @@ export class MemoryService {
     }
   }
 
+    // --- Asynchronous Dual-Backend Service API (Phase 5E.3) ---
+
+  public async getMemoryByIdAsync(caller: CallerContext, id: string): Promise<Memory | null> {
+    await this.validateCallerAsync(caller, 'READ');
+    if (!id || typeof id !== 'string' || id.trim() === '') {
+      throw new ValidationError('Memory ID must be a non-empty string.');
+    }
+
+    try {
+      const memory = await this.memoryRepo.getMemoryByIdAsync(id, caller.scope);
+      if (memory) {
+        await this.auditAsync(caller, 'MEMORY_RETRIEVED', {
+          memoryId: memory.id,
+          category: memory.category,
+          scopeType: memory.scopeType,
+          scopeId: memory.scopeId
+        }, false);
+      }
+      return memory;
+    } catch (err) {
+      if (err instanceof MemoryScopeViolationError && caller.scope.scopeType === 'WORKSPACE') {
+        try {
+          const globalMemory = await this.memoryRepo.getMemoryByIdAsync(id, { scopeType: 'GLOBAL', scopeId: 'default' });
+          if (globalMemory && this.isMemoryEligibleForCaller(globalMemory, caller)) {
+            await this.auditAsync(caller, 'MEMORY_RETRIEVED', {
+              memoryId: globalMemory.id,
+              category: globalMemory.category,
+              scopeType: globalMemory.scopeType,
+              scopeId: globalMemory.scopeId,
+              inherited: true
+            }, false);
+            return globalMemory;
+          }
+        } catch {
+          // not found or not in global
+        }
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'CROSS_SCOPE_READ_ATTEMPT',
+          memoryId: id,
+          expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+        }, false);
+      } else if (err instanceof MemoryScopeViolationError) {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'CROSS_SCOPE_READ_ATTEMPT',
+          memoryId: id,
+          expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+        }, false);
+      }
+      throw err;
+    }
+  }
+
+  public async getMemoryByKeyAsync(
+    caller: CallerContext,
+    key: string,
+    status: MemoryStatus = 'ACTIVE'
+  ): Promise<Memory | null> {
+    if (!this.memoryRepo.isPostgres) {
+      return this.getMemoryByKey(caller, key, status);
+    }
+    await this.validateCallerAsync(caller, 'READ');
+    let memory = await this.memoryRepo.getMemoryByKeyAsync(key, caller.scope, status);
+    let isInherited = false;
+    if (!memory && caller.scope.scopeType === 'WORKSPACE') {
+      const globalMem = await this.memoryRepo.getMemoryByKeyAsync(key, { scopeType: 'GLOBAL', scopeId: 'default' }, status);
+      if (globalMem && this.isMemoryEligibleForCaller(globalMem, caller)) {
+        memory = globalMem;
+        isInherited = true;
+      }
+    }
+    if (memory) {
+      await this.auditAsync(caller, 'MEMORY_RETRIEVED', {
+        memoryId: memory.id,
+        category: memory.category,
+        scopeType: memory.scopeType,
+        scopeId: memory.scopeId,
+        inherited: isInherited
+      }, false);
+    }
+    return memory;
+  }
+
+  public async getPendingProposalsByKeyAsync(caller: CallerContext, key: string): Promise<Memory[]> {
+    if (!this.memoryRepo.isPostgres) {
+      return this.getPendingProposalsByKey(caller, key);
+    }
+    await this.validateCallerAsync(caller, 'READ');
+    return this.memoryRepo.getPendingProposalsByKeyAsync(key, caller.scope);
+  }
+
+  public async listMemoriesAsync(
+    caller: CallerContext,
+    filter: Omit<ListMemoriesFilter, 'scopeType' | 'scopeId'> & {
+      scopeType?: MemoryScopeType;
+      scopeId?: string;
+    } = {}
+  ): Promise<Memory[]> {
+    await this.validateCallerAsync(caller, 'READ');
+    await this.assertCallerScopeMatchAsync(caller, filter.scopeType, filter.scopeId, 'listMemories');
+    return this.memoryRepo.listMemoriesAsync({
+      ...filter,
+      scopeType: caller.scope.scopeType,
+      scopeId: caller.scope.scopeId
+    });
+  }
+
+  public async createMemoryAsync(caller: CallerContext, input: CreateMemoryInput): Promise<Memory> {
+    await this.validateCallerAsync(caller, 'WRITE');
+    if (!input || typeof input !== 'object') {
+      throw new ValidationError('CreateMemoryInput must be provided.');
+    }
+    await this.assertCallerScopeMatchAsync(caller, input.scopeType, input.scopeId, 'createMemory');
+
+    let status = (input.status ?? 'ACTIVE') as MemoryStatus;
+    if (caller.actor === 'AGENT') {
+      if (input.status === 'ACTIVE') {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'AGENT_DIRECT_ACTIVE_CREATION_DENIED',
+          operation: 'createMemory',
+          category: input.category
+        }, false);
+        throw new SecurityViolationError(
+          'Agents cannot directly create active memories; proposals must be created with status PENDING_APPROVAL.',
+          'AGENT_PROPOSAL_REQUIRED',
+          { category: input.category }
+        );
+      }
+      status = 'PENDING_APPROVAL';
+    }
+
+    if ((status as string) === 'SUPERSEDED') {
+      throw new ValidationError("Direct creation of memories with status 'SUPERSEDED' is not permitted.");
+    }
+
+    if (!caller.taskId && this.auditRepo) {
+      await this.getOrCreateSystemTaskIdAsync();
+    }
+
+    const metadataWithOwnership = {
+      ...(input.metadata ?? {}),
+      ...(caller.scope.scopeType === 'GLOBAL' && caller.principalId && !input.metadata?.principalId
+        ? { principalId: caller.principalId, ownerId: caller.principalId }
+        : {})
+    };
+
+    const createdMemory = await this.memoryRepo.transactionAsync(async () => {
+      const memory = await this.memoryRepo.createMemoryAsync({
+        id: input.id,
+        key: input.key,
+        content: input.content,
+        category: input.category,
+        scopeType: caller.scope.scopeType,
+        scopeId: caller.scope.scopeId,
+        metadata: metadataWithOwnership,
+        status: status as WritableMemoryStatus,
+        priority: input.priority,
+        tags: input.tags
+      });
+
+      const persistedClaims: MemoryClaim[] = [];
+      const trustedTaskId = caller.taskId ?? (caller.actor === 'SYSTEM' ? ((input.metadata?.taskId as string) ?? 'system-task') : 'task-unspecified');
+      if (input.claims && input.claims.length > 0) {
+        for (const c of input.claims) {
+          const claim = await this.memoryRepo.addClaimAsync({
+            memoryId: memory.id,
+            originalText: c.originalText,
+            canonicalText: c.canonicalText,
+            claimHash: c.claimHash,
+            subject: c.subject,
+            predicate: c.predicate,
+            qualifier: c.qualifier,
+            scopeType: caller.scope.scopeType,
+            scopeId: caller.scope.scopeId,
+            taskId: trustedTaskId
+          });
+          persistedClaims.push(claim);
+        }
+      }
+
+      if (input.evidence && input.evidence.length > 0) {
+        let trustedAgentId: string;
+        if (caller.actor === 'AGENT') {
+          if (!caller.agentId || typeof caller.agentId !== 'string' || caller.agentId.trim() === '') {
+            throw new SecurityViolationError(
+              'Agent caller lacks authenticated agent identity attestation required for evidence persistence.',
+              'MISSING_AGENT_IDENTITY'
+            );
+          }
+          trustedAgentId = caller.agentId.trim();
+        } else {
+          trustedAgentId = caller.actor === 'SYSTEM'
+            ? (caller.agentId ?? 'system')
+            : (caller.actor === 'USER' ? 'user' : caller.actor.toLowerCase());
+        }
+
+        for (const ev of input.evidence) {
+          const persistedEvidence = await this.memoryRepo.addEvidenceAsync({
+            memoryId: memory.id,
+            sourceType: ev.sourceType,
+            sourceUrl: ev.sourceUrl,
+            sourceDomain: ev.sourceDomain,
+            sourceTitle: ev.sourceTitle,
+            snippet: ev.snippet,
+            snippetHash: ev.snippetHash,
+            relationship: ev.relationship,
+            taskId: trustedTaskId,
+            agentId: trustedAgentId
+          });
+
+          const targetClaimIds = await this.resolveExplicitEvidenceTargetClaimIdsAsync(
+            caller.scope,
+            persistedClaims,
+            ev
+          );
+
+          for (const targetClaimId of targetClaimIds) {
+            await this.memoryRepo.addClaimEvidenceAssociationAsync({
+              claimId: targetClaimId,
+              evidenceId: persistedEvidence.id,
+              memoryId: memory.id,
+              scopeType: caller.scope.scopeType,
+              scopeId: caller.scope.scopeId,
+              relationship: ev.relationship
+            });
+          }
+        }
+      }
+
+      if (status === 'ACTIVE') {
+        await this.auditAsync(caller, 'MEMORY_CREATED', {
+          memoryId: memory.id,
+          category: memory.category,
+          scopeType: memory.scopeType,
+          scopeId: memory.scopeId,
+          status: 'ACTIVE'
+        }, true);
+
+        if (this.embeddingJobRepo) {
+          const modelId = this.embeddingProvider?.modelId ?? this.lifecycleManager?.provider.modelId ?? 'default';
+          const modelRevision = (this.embeddingProvider as any)?.modelRevision ?? (this.lifecycleManager?.provider as any)?.modelRevision ?? 'main';
+          await this.embeddingJobRepo.enqueueJobAsync({
+            memoryId: memory.id,
+            scopeType: memory.scopeType,
+            scopeId: memory.scopeId,
+            modelId,
+            modelRevision
+          });
+        }
+      } else {
+        await this.auditAsync(caller, 'MEMORY_PROPOSAL_SUBMITTED', {
+          memoryId: memory.id,
+          category: memory.category,
+          scopeType: memory.scopeType,
+          scopeId: memory.scopeId,
+          status: 'PENDING_APPROVAL',
+          proposedBy: caller.actor
+        }, true);
+      }
+
+      if (this._testPostAuditHook) {
+        this._testPostAuditHook();
+      }
+
+      return memory;
+    });
+
+    if (createdMemory.status === 'ACTIVE') {
+      this.lifecycleManager?.trigger();
+    }
+
+    return createdMemory;
+  }
+
+  public async updateMemoryAsync(caller: CallerContext, id: string, input: UpdateMemoryInput): Promise<Memory> {
+    await this.validateCallerAsync(caller, 'WRITE');
+    if (!id || typeof id !== 'string' || id.trim() === '') {
+      throw new ValidationError('Memory ID must be a non-empty string.');
+    }
+    if (!input || typeof input !== 'object') {
+      throw new ValidationError('UpdateMemoryInput must be provided.');
+    }
+    if (!caller.taskId && this.auditRepo) {
+      await this.getOrCreateSystemTaskIdAsync();
+    }
+
+    type UpdateOutcome =
+      | { ok: true; memory: Memory }
+      | { ok: false; error: Error };
+
+    const outcome = await this.memoryRepo.transactionAsync(async (): Promise<UpdateOutcome> => {
+      let existing: Memory | null;
+      try {
+        existing = await this.memoryRepo.getMemoryByIdAsync(id, caller.scope);
+      } catch (err) {
+        if (err instanceof MemoryScopeViolationError) {
+          await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+            reason: 'CROSS_SCOPE_UPDATE_ATTEMPT',
+            memoryId: id,
+            expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+          }, false);
+          return { ok: false, error: err };
+        }
+        throw err;
+      }
+
+      if (!existing) {
+        return { ok: false, error: new MemoryNotFoundError(id) };
+      }
+
+      if (input.status !== undefined && input.status !== existing.status) {
+        if (existing.status === 'PENDING_APPROVAL') {
+          await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+            reason: 'APPROVAL_BYPASS_ATTEMPT',
+            operation: 'updateMemory',
+            memoryId: id,
+            attemptedStatus: input.status
+          }, false);
+          return {
+            ok: false,
+            error: new SecurityViolationError(
+              'Cannot transition status of a pending proposal via updateMemory. Only the trusted decideProposal path with APPROVE permission may decide proposals.',
+              'UNAUTHORIZED_APPROVAL',
+              { memoryId: id, attemptedStatus: input.status }
+            )
+          };
+        }
+
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'UNAUTHORIZED_STATUS_TRANSITION',
+          operation: 'updateMemory',
+          memoryId: id,
+          currentStatus: existing.status,
+          attemptedStatus: input.status
+        }, false);
+        return {
+          ok: false,
+          error: new SecurityViolationError(
+            `Direct status transitions from '${existing.status}' to '${input.status}' cannot be performed via updateMemory. Use decideProposal for proposals, or archiveMemory to archive.`,
+            'UNAUTHORIZED_STATUS_TRANSITION',
+            { memoryId: id, currentStatus: existing.status, attemptedStatus: input.status }
+          )
+        };
+      }
+
+      if (caller.actor === 'AGENT') {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'AGENT_MUTATION_DENIED',
+          operation: 'updateMemory',
+          memoryId: id
+        }, false);
+        return {
+          ok: false,
+          error: new SecurityViolationError(
+            'Agents cannot directly modify memories.',
+            'AGENT_MUTATION_RESTRICTED',
+            { memoryId: id }
+          )
+        };
+      }
+
+      if (existing.status === 'PENDING_APPROVAL') {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'APPROVAL_BYPASS_ATTEMPT',
+          operation: 'updateMemory',
+          memoryId: id
+        }, false);
+        return {
+          ok: false,
+          error: new SecurityViolationError(
+            'Cannot modify a pending proposal via updateMemory. Only the trusted decideProposal path with APPROVE permission may decide proposals.',
+            'UNAUTHORIZED_APPROVAL',
+            { memoryId: id }
+          )
+        };
+      }
+
+      if (existing.status === 'ARCHIVED') {
+        return {
+          ok: false,
+          error: new ValidationError(`Cannot update memory '${id}': record is archived.`)
+        };
+      }
+
+      if (existing.status === 'SUPERSEDED') {
+        return {
+          ok: false,
+          error: new ValidationError(
+            `Cannot update memory '${id}': record is superseded. Superseded memories are immutable historical records.`
+          )
+        };
+      }
+
+      const sanitizedInput: UpdateMemoryInput = {
+        ...(input.content !== undefined ? { content: input.content } : {}),
+        ...(input.category !== undefined ? { category: input.category } : {}),
+        ...(input.priority !== undefined ? { priority: input.priority } : {}),
+        ...(input.tags !== undefined ? { tags: input.tags } : {}),
+        ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+        ...(input.status !== undefined ? { status: input.status } : {})
+      };
+
+      const contentChanged = input.content !== undefined && input.content.trim() !== existing.content.trim();
+      const updated = await this.memoryRepo.updateMemoryAsync(id, caller.scope, sanitizedInput);
+
+      let lifecycleInvalidation:
+        | { readonly invalidatedClaimLinks: number; readonly invalidatedAssociations: number; readonly staledVerifications: number }
+        | undefined;
+      if (input.content !== undefined) {
+        if (contentChanged) {
+          lifecycleInvalidation = await this.memoryRepo.invalidateMemoryVerificationLifecycleAsync(
+            id,
+            caller.scope,
+            'MEMORY_CONTENT_UPDATED',
+            updated.updatedAt
+          );
+        }
+        if (this.embeddingRepo) {
+          await this.embeddingRepo.deleteEmbeddingsByMemoryIdAsync(id);
+        }
+        if (this.embeddingJobRepo) {
+          const modelId = this.embeddingProvider?.modelId ?? this.lifecycleManager?.provider.modelId ?? 'default';
+          const modelRevision = (this.embeddingProvider as any)?.modelRevision ?? (this.lifecycleManager?.provider as any)?.modelRevision ?? 'main';
+          await this.embeddingJobRepo.enqueueJobAsync({
+            memoryId: updated.id,
+            scopeType: updated.scopeType,
+            scopeId: updated.scopeId,
+            modelId,
+            modelRevision
+          });
+        }
+      }
+
+      await this.auditAsync(caller, 'MEMORY_UPDATED', {
+        memoryId: updated.id,
+        category: updated.category,
+        scopeType: updated.scopeType,
+        scopeId: updated.scopeId,
+        updatedFields: Object.keys(input),
+        ...(lifecycleInvalidation ? {
+          verificationLifecycleInvalidated:
+            lifecycleInvalidation.invalidatedClaimLinks > 0 ||
+            lifecycleInvalidation.invalidatedAssociations > 0 ||
+            lifecycleInvalidation.staledVerifications > 0,
+          invalidatedClaimLinksCount: lifecycleInvalidation.invalidatedClaimLinks,
+          invalidatedAssociationsCount: lifecycleInvalidation.invalidatedAssociations,
+          staledVerificationsCount: lifecycleInvalidation.staledVerifications
+        } : {})
+      }, true);
+
+      if (this._testPostAuditHook) {
+        this._testPostAuditHook();
+      }
+
+      return { ok: true, memory: updated };
+    });
+
+    if (!outcome.ok) {
+      throw outcome.error;
+    }
+
+    if (input.content !== undefined) {
+      this.lifecycleManager?.trigger();
+    }
+
+    return outcome.memory;
+  }
+
+  public async archiveMemoryAsync(caller: CallerContext, id: string): Promise<Memory> {
+    await this.validateCallerAsync(caller, 'DELETE');
+    if (!id || typeof id !== 'string' || id.trim() === '') {
+      throw new ValidationError('Memory ID must be a non-empty string.');
+    }
+    if (!caller.taskId && this.auditRepo) {
+      await this.getOrCreateSystemTaskIdAsync();
+    }
+
+    type ArchiveOutcome =
+      | { ok: true; memory: Memory }
+      | { ok: false; error: Error };
+
+    const outcome = await this.memoryRepo.transactionAsync(async (): Promise<ArchiveOutcome> => {
+      let existing: Memory | null;
+      try {
+        existing = await this.memoryRepo.getMemoryByIdAsync(id, caller.scope);
+      } catch (err) {
+        if (err instanceof MemoryScopeViolationError) {
+          await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+            reason: 'CROSS_SCOPE_ARCHIVE_ATTEMPT',
+            memoryId: id,
+            expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+          }, false);
+          return { ok: false, error: err };
+        }
+        throw err;
+      }
+
+      if (!existing) {
+        return { ok: false, error: new MemoryNotFoundError(id) };
+      }
+
+      if (existing.status === 'PENDING_APPROVAL') {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'APPROVAL_BYPASS_ATTEMPT',
+          operation: 'archiveMemory',
+          memoryId: id,
+          attemptedStatus: 'ARCHIVED'
+        }, false);
+        return {
+          ok: false,
+          error: new SecurityViolationError(
+            'Cannot archive a pending proposal via archiveMemory. Only the trusted decideProposal path with APPROVE permission may decide proposals.',
+            'UNAUTHORIZED_APPROVAL',
+            { memoryId: id, attemptedStatus: 'ARCHIVED' }
+          )
+        };
+      }
+
+      if (existing.status === 'ARCHIVED') {
+        return {
+          ok: false,
+          error: new ValidationError(`Cannot archive memory '${id}': record is already archived.`)
+        };
+      }
+
+      if (existing.status === 'SUPERSEDED') {
+        return {
+          ok: false,
+          error: new ValidationError(
+            `Cannot archive memory '${id}': record is superseded. Superseded memories are immutable historical records.`
+          )
+        };
+      }
+
+      const archived = await this.memoryRepo.archiveMemoryAsync(id, caller.scope);
+
+      if (this.embeddingRepo) {
+        await this.embeddingRepo.deleteEmbeddingsByMemoryIdAsync(id);
+      }
+      if (this.embeddingJobRepo) {
+        await this.embeddingJobRepo.cancelPendingJobsByMemoryIdAsync(id);
+      }
+
+      await this.auditAsync(caller, 'MEMORY_ARCHIVED', {
+        memoryId: archived.id,
+        category: archived.category,
+        scopeType: archived.scopeType,
+        scopeId: archived.scopeId
+      }, true);
+
+      return { ok: true, memory: archived };
+    });
+
+    if (!outcome.ok) {
+      throw outcome.error;
+    }
+
+    return outcome.memory;
+  }
+
+  public async deleteMemoryAsync(caller: CallerContext, id: string): Promise<boolean> {
+    await this.validateCallerAsync(caller, 'DELETE');
+    if (!id || typeof id !== 'string' || id.trim() === '') {
+      throw new ValidationError('Memory ID must be a non-empty string.');
+    }
+    if (!caller.taskId && this.auditRepo) {
+      await this.getOrCreateSystemTaskIdAsync();
+    }
+
+    type DeleteOutcome =
+      | { ok: true; deleted: boolean }
+      | { ok: false; error: Error };
+
+    const outcome = await this.memoryRepo.transactionAsync(async (): Promise<DeleteOutcome> => {
+      let existing: Memory | null;
+      try {
+        existing = await this.memoryRepo.getMemoryByIdAsync(id, caller.scope);
+      } catch (err) {
+        if (err instanceof MemoryScopeViolationError) {
+          await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+            reason: 'CROSS_SCOPE_DELETE_ATTEMPT',
+            memoryId: id,
+            expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+          }, false);
+          return { ok: false, error: err };
+        }
+        throw err;
+      }
+
+      if (!existing) {
+        return { ok: false, error: new MemoryNotFoundError(id) };
+      }
+
+      if (existing.status === 'PENDING_APPROVAL') {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'APPROVAL_BYPASS_ATTEMPT',
+          operation: 'deleteMemory',
+          memoryId: id
+        }, false);
+        return {
+          ok: false,
+          error: new SecurityViolationError(
+            'Cannot delete a pending proposal via deleteMemory. Only the trusted decideProposal path with APPROVE permission may decide proposals.',
+            'UNAUTHORIZED_APPROVAL',
+            { memoryId: id }
+          )
+        };
+      }
+
+      if (existing.status === 'SUPERSEDED' || existing.supersedesId !== null || existing.supersededBy !== null) {
+        return {
+          ok: false,
+          error: new ValidationError(`Cannot delete memory '${id}': record is part of a supersession history chain.`)
+        };
+      }
+
+      const deleted = await this.memoryRepo.deleteMemoryAsync(id, caller.scope);
+
+      await this.auditAsync(caller, 'MEMORY_DELETED', {
+        memoryId: existing.id,
+        category: existing.category,
+        scopeType: existing.scopeType,
+        scopeId: existing.scopeId
+      }, true);
+
+      if (this._testPostAuditHook) {
+        this._testPostAuditHook();
+      }
+
+      return { ok: true, deleted };
+    });
+
+    if (!outcome.ok) {
+      throw outcome.error;
+    }
+
+    return outcome.deleted;
+  }
+
+  public async decideProposalAsync(caller: CallerContext, input: ProposalDecisionInput): Promise<Memory> {
+    if (!input || typeof input !== 'object') {
+      throw new ValidationError('ProposalDecisionInput must be provided.');
+    }
+    if (!input.memoryId || typeof input.memoryId !== 'string' || input.memoryId.trim() === '') {
+      throw new ValidationError('Memory ID must be a non-empty string.');
+    }
+    const VALID_DECISIONS: ReadonlySet<ProposalDecision> = new Set([
+      'APPROVE_NEW',
+      'APPROVE_AND_SUPERSEDE',
+      'REJECT',
+      'APPROVED',
+      'REJECTED'
+    ]);
+    if (!VALID_DECISIONS.has(input.decision)) {
+      throw new ValidationError(
+        `Invalid proposal decision '${String(input.decision)}'. Must be 'APPROVE_NEW', 'APPROVE_AND_SUPERSEDE', 'REJECT', 'APPROVED', or 'REJECTED'.`
+      );
+    }
+
+    await this.validateCallerAsync(caller);
+
+    if (caller.actor === 'AGENT') {
+      await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+        reason: 'AGENT_SELF_APPROVAL_ATTEMPT',
+        operation: 'decideProposal',
+        memoryId: input.memoryId
+      }, false);
+      throw new SecurityViolationError(
+        'Agents are strictly forbidden from approving memory proposals.',
+        'UNAUTHORIZED_APPROVAL',
+        { actor: caller.actor, memoryId: input.memoryId }
+      );
+    }
+
+    if (caller.actor !== 'USER') {
+      await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+        reason: 'NON_USER_APPROVAL_ATTEMPT',
+        operation: 'decideProposal',
+        memoryId: input.memoryId
+      }, false);
+      throw new SecurityViolationError(
+        'Only human users can decide memory proposals.',
+        'UNAUTHORIZED_APPROVAL',
+        { actor: caller.actor, memoryId: input.memoryId }
+      );
+    }
+
+    await this.validateCallerAsync(caller, 'APPROVE');
+
+    if (!caller.taskId && this.auditRepo) {
+      await this.getOrCreateSystemTaskIdAsync();
+    }
+
+    type DecisionOutcome =
+      | { ok: true; memory: Memory }
+      | { ok: false; error: Error };
+
+    const outcome = await this.memoryRepo.transactionAsync(async (): Promise<DecisionOutcome> => {
+      let existing: Memory | null;
+      try {
+        existing = await this.memoryRepo.getMemoryByIdAsync(input.memoryId, caller.scope);
+      } catch (err) {
+        if (err instanceof MemoryScopeViolationError) {
+          await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+            reason: 'CROSS_SCOPE_DECISION_ATTEMPT',
+            memoryId: input.memoryId,
+            expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+          }, false);
+          return { ok: false, error: err };
+        }
+        throw err;
+      }
+
+      if (!existing) {
+        return { ok: false, error: new MemoryNotFoundError(input.memoryId) };
+      }
+
+      if (existing.status !== 'PENDING_APPROVAL') {
+        return {
+          ok: false,
+          error: new ValidationError(
+            `Cannot decide memory proposal: memory '${input.memoryId}' is not pending approval (current status: '${existing.status}').`
+          )
+        };
+      }
+
+      let proposalMeta: Record<string, unknown> | undefined;
+      if (existing.metadataJson !== null && existing.metadataJson !== undefined && existing.metadataJson.trim() !== '') {
+        try {
+          proposalMeta = JSON.parse(existing.metadataJson);
+        } catch {
+          return {
+            ok: false,
+            error: new ValidationError(
+              `Cannot decide memory proposal '${input.memoryId}': proposal metadata contains invalid JSON.`
+            )
+          };
+        }
+        if (typeof proposalMeta !== 'object' || proposalMeta === null || Array.isArray(proposalMeta)) {
+          return {
+            ok: false,
+            error: new ValidationError(
+              `Cannot decide memory proposal '${input.memoryId}': proposal metadata must be a JSON object.`
+            )
+          };
+        }
+      }
+
+      const isUpdateProposal = Boolean(
+        proposalMeta &&
+        (proposalMeta.proposalType === 'UPDATE' ||
+          'targetMemoryId' in proposalMeta ||
+          'targetVersion' in proposalMeta)
+      );
+
+      if (proposalMeta && 'proposalType' in proposalMeta && proposalMeta.proposalType !== 'UPDATE') {
+        return {
+          ok: false,
+          error: new ValidationError(
+            `Cannot decide memory proposal: invalid proposalType '${String(proposalMeta.proposalType)}'.`
+          )
+        };
+      }
+
+      const activeExisting = await this.memoryRepo.getMemoryByKeyAsync(existing.key, caller.scope, 'ACTIVE');
+
+      if (input.decision === 'REJECT' || input.decision === 'REJECTED') {
+        const updated = await this.memoryRepo.updateMemoryAsync(input.memoryId, caller.scope, { status: 'ARCHIVED' });
+        await this.memoryRepo.invalidateMemoryVerificationLifecycleAsync(
+          updated.id,
+          caller.scope,
+          'PROPOSAL_REJECTED',
+          updated.updatedAt
+        );
+
+        if (this.embeddingRepo) {
+          await this.embeddingRepo.deleteEmbeddingsByMemoryIdAsync(updated.id);
+        }
+        if (this.embeddingJobRepo) {
+          await this.embeddingJobRepo.cancelPendingJobsByMemoryIdAsync(updated.id);
+        }
+
+        await this.auditAsync(caller, 'MEMORY_PROPOSAL_DECIDED', {
+          memoryId: updated.id,
+          category: updated.category,
+          decision: input.decision,
+          decidedBy: caller.actor,
+          scopeType: updated.scopeType,
+          scopeId: updated.scopeId,
+          previousStatus: 'PENDING_APPROVAL',
+          newStatus: 'ARCHIVED'
+        }, true);
+
+        if (this._testPostAuditHook) {
+          this._testPostAuditHook();
+        }
+
+        return { ok: true, memory: updated };
+      }
+
+      if (input.decision === 'APPROVE_AND_SUPERSEDE') {
+        if (!activeExisting) {
+          return {
+            ok: false,
+            error: new ValidationError(
+              `Cannot approve and supersede: no active memory exists with key '${existing.key}' in scope '${caller.scope.scopeType}:${caller.scope.scopeId}'. Use APPROVE_NEW instead.`
+            )
+          };
+        }
+
+        if (isUpdateProposal) {
+          if (!proposalMeta || proposalMeta.proposalType !== 'UPDATE') {
+            return {
+              ok: false,
+              error: new ValidationError(
+                `Cannot approve update proposal: proposalType must be 'UPDATE', received '${String(proposalMeta?.proposalType)}'.`
+              )
+            };
+          }
+          if (typeof proposalMeta.targetMemoryId !== 'string' || proposalMeta.targetMemoryId.trim() === '') {
+            return {
+              ok: false,
+              error: new ValidationError(
+                `Cannot approve update proposal: targetMemoryId must be a non-empty string, received '${String(proposalMeta.targetMemoryId)}'.`
+              )
+            };
+          }
+          if (
+            typeof proposalMeta.targetVersion !== 'number' ||
+            !Number.isInteger(proposalMeta.targetVersion) ||
+            proposalMeta.targetVersion <= 0
+          ) {
+            return {
+              ok: false,
+              error: new ValidationError(
+                `Cannot approve update proposal: targetVersion must be a positive integer, received '${String(proposalMeta.targetVersion)}'.`
+              )
+            };
+          }
+          if (proposalMeta.targetMemoryId.trim() !== activeExisting.id) {
+            return {
+              ok: false,
+              error: new ValidationError(
+                `Cannot approve update proposal: target memory '${proposalMeta.targetMemoryId}' does not match current active memory '${activeExisting.id}'.`
+              )
+            };
+          }
+          if (proposalMeta.targetVersion !== activeExisting.version) {
+            return {
+              ok: false,
+              error: new ValidationError(
+                `Cannot approve update proposal: target memory version ${proposalMeta.targetVersion} is stale (current active memory version is ${activeExisting.version}).`
+              )
+            };
+          }
+        }
+
+        const superseded = await this.memoryRepo.supersedeMemoryAsync({
+          previousId: activeExisting.id,
+          replacementId: existing.id,
+          scope: caller.scope,
+          replacementStatus: 'ACTIVE'
+        });
+
+        if (this.embeddingRepo) {
+          await this.embeddingRepo.deleteEmbeddingsByMemoryIdAsync(superseded.previous.id);
+        }
+        if (this.embeddingJobRepo) {
+          await this.embeddingJobRepo.cancelPendingJobsByMemoryIdAsync(superseded.previous.id);
+          const modelId = this.embeddingProvider?.modelId ?? this.lifecycleManager?.provider.modelId ?? 'default';
+          const modelRevision = (this.embeddingProvider as any)?.modelRevision ?? (this.lifecycleManager?.provider as any)?.modelRevision ?? 'main';
+          await this.embeddingJobRepo.enqueueJobAsync({
+            memoryId: superseded.replacement.id,
+            scopeType: superseded.replacement.scopeType,
+            scopeId: superseded.replacement.scopeId,
+            modelId,
+            modelRevision
+          });
+        }
+
+        await this.auditAsync(caller, 'MEMORY_PROPOSAL_DECIDED', {
+          memoryId: superseded.replacement.id,
+          category: superseded.replacement.category,
+          decision: input.decision,
+          decidedBy: caller.actor,
+          scopeType: superseded.replacement.scopeType,
+          scopeId: superseded.replacement.scopeId,
+          previousStatus: 'PENDING_APPROVAL',
+          newStatus: 'ACTIVE',
+          supersededMemoryId: superseded.previous.id
+        }, true);
+
+        if (this._testPostAuditHook) {
+          this._testPostAuditHook();
+        }
+
+        return { ok: true, memory: superseded.replacement };
+      }
+
+      if (activeExisting) {
+        return {
+          ok: false,
+          error: new MemoryConflictError(
+            existing.key,
+            caller.scope.scopeType,
+            caller.scope.scopeId,
+            {
+              operation: 'decideProposal',
+              reason: 'Active memory already exists with key. Use APPROVE_AND_SUPERSEDE to supersede existing memory.',
+              existingActiveId: activeExisting.id,
+              proposalId: existing.id
+            }
+          )
+        };
+      }
+
+      if (isUpdateProposal) {
+        return {
+          ok: false,
+          error: new ValidationError(
+            `Cannot approve update proposal with '${input.decision}': target memory '${String(proposalMeta?.targetMemoryId)}' is no longer active. Update proposals require APPROVE_AND_SUPERSEDE and an active target memory.`
+          )
+        };
+      }
+
+      const updated = await this.memoryRepo.updateMemoryAsync(input.memoryId, caller.scope, { status: 'ACTIVE' });
+
+      if (this.embeddingJobRepo) {
+        const modelId = this.embeddingProvider?.modelId ?? this.lifecycleManager?.provider.modelId ?? 'default';
+        const modelRevision = (this.embeddingProvider as any)?.modelRevision ?? (this.lifecycleManager?.provider as any)?.modelRevision ?? 'main';
+        await this.embeddingJobRepo.enqueueJobAsync({
+          memoryId: updated.id,
+          scopeType: updated.scopeType,
+          scopeId: updated.scopeId,
+          modelId,
+          modelRevision
+        });
+      }
+
+      await this.auditAsync(caller, 'MEMORY_PROPOSAL_DECIDED', {
+        memoryId: updated.id,
+        category: updated.category,
+        decision: input.decision,
+        decidedBy: caller.actor,
+        scopeType: updated.scopeType,
+        scopeId: updated.scopeId,
+        previousStatus: 'PENDING_APPROVAL',
+        newStatus: 'ACTIVE'
+      }, true);
+
+      if (this._testPostAuditHook) {
+        this._testPostAuditHook();
+      }
+
+      return { ok: true, memory: updated };
+    });
+
+    if (!outcome.ok) {
+      throw outcome.error;
+    }
+
+    if (outcome.memory.status === 'ACTIVE') {
+      this.lifecycleManager?.trigger();
+    }
+
+    return outcome.memory;
+  }
+
+  public async getMemoryEmbeddingAsync(
+    caller: CallerContext,
+    memoryId: string,
+    modelId: string,
+    modelRevision = 'main'
+  ): Promise<MemoryEmbedding | null> {
+    await this.validateCallerAsync(caller, 'READ');
+    if (!memoryId || typeof memoryId !== 'string' || memoryId.trim() === '') {
+      throw new ValidationError('Memory ID must be a non-empty string.');
+    }
+    if (!modelId || typeof modelId !== 'string' || modelId.trim() === '') {
+      throw new ValidationError('Model ID must be a non-empty string.');
+    }
+    if (!this.embeddingRepo) {
+      return null;
+    }
+    const memory = await this.getMemoryByIdAsync(caller, memoryId);
+    if (!memory) {
+      throw new MemoryNotFoundError(memoryId);
+    }
+    if (!this.isMemoryEligibleForCaller(memory, caller)) {
+      await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+        reason: 'UNAUTHORIZED_PRINCIPAL_EMBEDDING_ACCESS',
+        memoryId,
+        expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+      }, false);
+      throw new MemoryScopeViolationError(
+        `${caller.scope.scopeType}:${caller.scope.scopeId}`,
+        `${memory.scopeType}:${memory.scopeId}`,
+        memory.id
+      );
+    }
+    return this.embeddingRepo.getEmbeddingAsync(memory.id, modelId, modelRevision);
+  }
+
+  public async getMemoryEmbeddingsAsync(
+    caller: CallerContext,
+    memoryIds: readonly string[],
+    modelId: string,
+    modelRevision = 'main'
+  ): Promise<MemoryEmbedding[]> {
+    await this.validateCallerAsync(caller, 'READ');
+    if (!memoryIds || !Array.isArray(memoryIds) || memoryIds.length === 0 || !this.embeddingRepo) {
+      return [];
+    }
+    const authorizedMemoryIds: string[] = [];
+    for (const memId of memoryIds) {
+      if (typeof memId !== 'string' || memId.trim() === '') continue;
+      try {
+        const mem = await this.getMemoryByIdAsync(caller, memId);
+        if (mem && this.isMemoryEligibleForCaller(mem, caller)) {
+          authorizedMemoryIds.push(mem.id);
+        }
+      } catch {
+        // Unauthorized or non-existent memories are safely skipped
+      }
+    }
+    if (authorizedMemoryIds.length === 0) {
+      return [];
+    }
+    return this.embeddingRepo.getEmbeddingsForMemoriesAsync(authorizedMemoryIds, modelId, modelRevision);
+  }
+
+  public async getInjectionsByTaskIdAsync(caller: CallerContext, taskId: string): Promise<MemoryTaskInjection[]> {
+    await this.validateCallerAsync(caller, 'READ');
+    if (!taskId || typeof taskId !== 'string' || taskId.trim() === '') {
+      throw new ValidationError('Task ID must be a non-empty string.');
+    }
+    if (!this.taskRepo) {
+      throw new ValidationError('TaskRepository is required for authoritative task lookup.');
+    }
+    const task = await this.taskRepo.getTaskByIdAsync(taskId);
+    if (!task) {
+      throw new TaskNotFoundError(taskId);
+    }
+    const taskScope = this.extractAuthoritativeTaskScope(task);
+    if (taskScope.scopeType !== caller.scope.scopeType || taskScope.scopeId !== caller.scope.scopeId) {
+      await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+        reason: 'TASK_CALLER_SCOPE_MISMATCH',
+        taskId,
+        callerScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`,
+        taskScope: `${taskScope.scopeType}:${taskScope.scopeId}`
+      }, false);
+      throw new MemoryScopeViolationError(
+        `${caller.scope.scopeType}:${caller.scope.scopeId}`,
+        `${taskScope.scopeType}:${taskScope.scopeId}`,
+        undefined,
+        { taskId }
+      );
+    }
+    return this.memoryRepo.getInjectionsByTaskIdAsync(taskId);
+  }
+
+  public async recordAccessAsync(caller: CallerContext, id: string): Promise<Memory> {
+    const permissions = await this.validateCallerAsync(caller);
+    if (!permissions.has('READ') && !permissions.has('WRITE')) {
+      await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+        reason: 'INSUFFICIENT_PERMISSIONS',
+        operation: 'recordAccess',
+        actor: caller.actor
+      }, false);
+      throw new SecurityViolationError(
+        `Caller '${caller.actor}' lacks READ or WRITE permission to record memory access.`,
+        'INSUFFICIENT_PERMISSIONS',
+        { actor: caller.actor }
+      );
+    }
+    if (!id || typeof id !== 'string' || id.trim() === '') {
+      throw new ValidationError('Memory ID must be a non-empty string.');
+    }
+    return this.memoryRepo.recordAccessAsync(id, caller.scope);
+  }
+
+  public async getEligibleCandidateMemoriesAsync(
+    caller: CallerContext,
+    category?: MemoryCategory
+  ): Promise<Memory[]> {
+    if (caller.scope.scopeType === 'WORKSPACE') {
+      const workspaceCandidates = (
+        await this.memoryRepo.listMemoriesAsync({
+          scopeType: 'WORKSPACE',
+          scopeId: caller.scope.scopeId,
+          status: 'ACTIVE',
+          category
+        })
+      ).filter((m) => this.isMemoryEligibleForCaller(m, caller));
+
+      for (const m of workspaceCandidates) {
+        (m as any)._isInherited = false;
+      }
+
+      const eligibleGlobal: Memory[] = [];
+      const canAccessGlobal =
+        !caller.permittedScopes ||
+        caller.permittedScopes.length === 0 ||
+        caller.permittedScopes.some((s) => s.scopeType === 'GLOBAL' && s.scopeId === 'default');
+
+      if (canAccessGlobal) {
+        const rawGlobal = await this.memoryRepo.listMemoriesAsync({
+          scopeType: 'GLOBAL',
+          scopeId: 'default',
+          status: 'ACTIVE',
+          category
+        });
+        for (const gm of rawGlobal) {
+          if (this.isMemoryEligibleForCaller(gm, caller)) {
+            (gm as any)._isInherited = true;
+            eligibleGlobal.push(gm);
+          }
+        }
+      }
+
+      const workspaceNormalizedKeys = new Set(workspaceCandidates.map((m) => m.key.trim().toLowerCase()));
+      const nonConflictingGlobal = eligibleGlobal.filter(
+        (gm) => !workspaceNormalizedKeys.has(gm.key.trim().toLowerCase())
+      );
+      return [...workspaceCandidates, ...nonConflictingGlobal];
+    }
+
+    const rawGlobal = await this.memoryRepo.listMemoriesAsync({
+      scopeType: 'GLOBAL',
+      scopeId: 'default',
+      status: 'ACTIVE',
+      category
+    });
+    const eligibleGlobal: Memory[] = [];
+    for (const gm of rawGlobal) {
+      if (this.isMemoryEligibleForCaller(gm, caller)) {
+        (gm as any)._isInherited = false;
+        eligibleGlobal.push(gm);
+      }
+    }
+    return eligibleGlobal;
+  }
+
+  public async listEligibleGlobalMemoriesAsync(caller: CallerContext): Promise<Memory[]> {
+    await this.validateCallerAsync(caller, 'READ');
+    const canAccessGlobal =
+      !caller.permittedScopes ||
+      caller.permittedScopes.length === 0 ||
+      caller.permittedScopes.some((s) => s.scopeType === 'GLOBAL' && s.scopeId === 'default');
+
+    if (!canAccessGlobal) {
+      return [];
+    }
+
+    const rawGlobal = await this.memoryRepo.listMemoriesAsync({
+      scopeType: 'GLOBAL',
+      scopeId: 'default',
+      status: 'ACTIVE'
+    });
+    return rawGlobal.filter((gm) => this.isMemoryEligibleForCaller(gm, caller));
+  }
+
+  public async getMemoryUsageHistoryAsync(caller: CallerContext, memoryId: string): Promise<MemoryUsageHistory> {
+    await this.validateCallerAsync(caller, 'READ');
+    if (!memoryId || typeof memoryId !== 'string' || memoryId.trim() === '') {
+      throw new ValidationError('Memory ID must be a non-empty string.');
+    }
+
+    let memory: Memory | null;
+    try {
+      memory = await this.memoryRepo.getMemoryByIdAsync(memoryId, caller.scope);
+    } catch (err) {
+      if (err instanceof MemoryScopeViolationError) {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'CROSS_SCOPE_READ_ATTEMPT',
+          operation: 'getMemoryUsageHistory',
+          memoryId,
+          expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+        }, false);
+      }
+      throw err;
+    }
+
+    if (!memory) {
+      throw new MemoryNotFoundError(memoryId);
+    }
+
+    const injections = await this.memoryRepo.getInjectionsByMemoryIdAsync(memoryId);
+    const totalChars = injections.reduce((sum, inj) => sum + inj.charCount, 0);
+    const totalEstimatedTokens = injections.reduce((sum, inj) => sum + inj.estimatedTokens, 0);
+
+    await this.auditAsync(caller, 'MEMORY_RETRIEVED', {
+      memoryId: memory.id,
+      category: memory.category,
+      scopeType: memory.scopeType,
+      scopeId: memory.scopeId,
+      operation: 'getMemoryUsageHistory',
+      totalInjections: injections.length
+    }, false);
+
+    return {
+      memoryId: memory.id,
+      scope: { scopeType: memory.scopeType, scopeId: memory.scopeId },
+      totalInjections: injections.length,
+      totalChars,
+      totalEstimatedTokens,
+      injections
+    };
+  }
+
+  public async getEvidenceByMemoryIdAsync(caller: CallerContext, memoryId: string): Promise<MemoryEvidence[]> {
+    await this.validateCallerAsync(caller, 'READ');
+    if (!memoryId || typeof memoryId !== 'string' || memoryId.trim() === '') {
+      throw new ValidationError('Memory ID must be a non-empty string.');
+    }
+
+    let memory: Memory | null;
+    try {
+      memory = await this.memoryRepo.getMemoryByIdAsync(memoryId, caller.scope);
+    } catch (err) {
+      if (err instanceof MemoryScopeViolationError) {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'CROSS_SCOPE_READ_ATTEMPT',
+          operation: 'getEvidenceByMemoryId',
+          memoryId,
+          expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+        }, false);
+      }
+      throw err;
+    }
+
+    if (!memory) {
+      throw new MemoryNotFoundError(memoryId);
+    }
+
+    const evidence = await this.memoryRepo.getEvidenceByMemoryIdAsync(memoryId, caller.scope);
+
+    await this.auditAsync(caller, 'MEMORY_RETRIEVED', {
+      memoryId: memory.id,
+      category: memory.category,
+      scopeType: memory.scopeType,
+      scopeId: memory.scopeId,
+      operation: 'getEvidenceByMemoryId',
+      evidenceCount: evidence.length
+    }, false);
+
+    return evidence;
+  }
+
+  public async createClaimAsync(caller: CallerContext, input: CreateClaimInput): Promise<MemoryClaim> {
+    await this.validateCallerAsync(caller, 'WRITE');
+    if (!input || typeof input !== 'object') {
+      throw new ValidationError('CreateClaimInput must be provided.');
+    }
+    await this.assertCallerScopeMatchAsync(caller, input.scopeType, input.scopeId, 'createClaim');
+
+    const trustedTaskId = caller.taskId ?? input.taskId;
+    if (!trustedTaskId || typeof trustedTaskId !== 'string' || trustedTaskId.trim() === '') {
+      throw new ValidationError('Task ID must be provided or attested on caller context.');
+    }
+    if (!caller.taskId && this.auditRepo) {
+      await this.getOrCreateSystemTaskIdAsync();
+    }
+
+    return this.memoryRepo.transactionAsync(async () => {
+      const claim = await this.memoryRepo.addClaimAsync({
+        ...input,
+        scopeType: caller.scope.scopeType,
+        scopeId: caller.scope.scopeId,
+        taskId: trustedTaskId
+      });
+
+      await this.auditAsync(caller, 'MEMORY_CREATED', {
+        operation: 'createClaim',
+        category: 'PROJECT_FACT',
+        scopeType: caller.scope.scopeType,
+        scopeId: caller.scope.scopeId,
+        status: 'ACTIVE'
+      }, true);
+
+      return claim;
+    });
+  }
+
+  public async getClaimByIdAsync(caller: CallerContext, claimId: string): Promise<MemoryClaim | null> {
+    await this.validateCallerAsync(caller, 'READ');
+    if (!claimId || typeof claimId !== 'string' || claimId.trim() === '') {
+      throw new ValidationError('Claim ID must be a non-empty string.');
+    }
+
+    let claim: MemoryClaim | null;
+    try {
+      claim = await this.memoryRepo.getClaimByIdAsync(claimId, caller.scope);
+    } catch (err) {
+      if (err instanceof MemoryScopeViolationError) {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'CROSS_SCOPE_CLAIM_ACCESS_ATTEMPT',
+          operation: 'getClaimById',
+          expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+        }, false);
+      }
+      throw err;
+    }
+
+    await this.auditAsync(caller, 'MEMORY_RETRIEVED', {
+      operation: 'getClaimById',
+      scopeType: caller.scope.scopeType,
+      scopeId: caller.scope.scopeId
+    }, false);
+
+    return claim;
+  }
+
+  public async getClaimByHashAsync(caller: CallerContext, claimHash: string): Promise<MemoryClaim | null> {
+    await this.validateCallerAsync(caller, 'READ');
+    if (!claimHash || typeof claimHash !== 'string' || claimHash.trim() === '') {
+      throw new ValidationError('Claim hash must be a non-empty string.');
+    }
+
+    const claim = await this.memoryRepo.getClaimByHashAsync(claimHash, caller.scope);
+
+    await this.auditAsync(caller, 'MEMORY_RETRIEVED', {
+      operation: 'getClaimByHash',
+      scopeType: caller.scope.scopeType,
+      scopeId: caller.scope.scopeId
+    }, false);
+
+    return claim;
+  }
+
+  public async getClaimsByMemoryIdAsync(
+    caller: CallerContext,
+    memoryId: string,
+    options?: { readonly includeInvalidated?: boolean }
+  ): Promise<MemoryClaim[]> {
+    await this.validateCallerAsync(caller, 'READ');
+    if (!memoryId || typeof memoryId !== 'string' || memoryId.trim() === '') {
+      throw new ValidationError('Memory ID must be a non-empty string.');
+    }
+
+    let claims: MemoryClaim[];
+    try {
+      claims = await this.memoryRepo.getClaimsByMemoryIdAsync(memoryId, caller.scope, options);
+    } catch (err) {
+      if (err instanceof MemoryScopeViolationError) {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'CROSS_SCOPE_CLAIM_ACCESS_ATTEMPT',
+          operation: 'getClaimsByMemoryId',
+          memoryId,
+          expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+        }, false);
+      }
+      throw err;
+    }
+
+    await this.auditAsync(caller, 'MEMORY_RETRIEVED', {
+      operation: 'getClaimsByMemoryId',
+      memoryId,
+      scopeType: caller.scope.scopeType,
+      scopeId: caller.scope.scopeId
+    }, false);
+
+    return claims;
+  }
+
+  public async listClaimsAsync(
+    caller: CallerContext,
+    filter?: Omit<ListClaimsFilter, 'scopeType' | 'scopeId'>
+  ): Promise<MemoryClaim[]> {
+    await this.validateCallerAsync(caller, 'READ');
+    const claims = await this.memoryRepo.listClaimsAsync({
+      ...filter,
+      scopeType: caller.scope.scopeType,
+      scopeId: caller.scope.scopeId
+    });
+    await this.auditAsync(caller, 'MEMORY_RETRIEVED', {
+      operation: 'listClaims',
+      scopeType: caller.scope.scopeType,
+      scopeId: caller.scope.scopeId
+    }, false);
+    return claims;
+  }
+
+  public async getClaimVerificationsByClaimIdAsync(
+    caller: CallerContext,
+    claimId: string,
+    options?: { readonly includeStale?: boolean; readonly status?: ClaimVerificationLifecycleStatus }
+  ): Promise<ClaimEvidenceVerification[]> {
+    await this.validateCallerAsync(caller, 'READ');
+    if (!claimId || typeof claimId !== 'string' || claimId.trim() === '') {
+      throw new ValidationError('Claim ID must be a non-empty string.');
+    }
+    try {
+      return await this.memoryRepo.getVerificationsByClaimIdAsync(claimId, caller.scope, options);
+    } catch (err) {
+      if (err instanceof MemoryScopeViolationError) {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'CROSS_SCOPE_CLAIM_ACCESS_ATTEMPT',
+          operation: 'getClaimById',
+          expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+        }, false);
+      }
+      throw err;
+    }
+  }
+
+  public async getClaimVerificationsByEvidenceIdAsync(
+    caller: CallerContext,
+    evidenceId: string,
+    options?: { readonly includeStale?: boolean; readonly status?: ClaimVerificationLifecycleStatus }
+  ): Promise<ClaimEvidenceVerification[]> {
+    await this.validateCallerAsync(caller, 'READ');
+    if (!evidenceId || typeof evidenceId !== 'string' || evidenceId.trim() === '') {
+      throw new ValidationError('Evidence ID must be a non-empty string.');
+    }
+    try {
+      return await this.memoryRepo.getVerificationsByEvidenceIdAsync(evidenceId, caller.scope, options);
+    } catch (err) {
+      if (err instanceof MemoryScopeViolationError) {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'CROSS_SCOPE_READ_ATTEMPT',
+          operation: 'getEvidenceByMemoryId',
+          expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+        }, false);
+      }
+      throw err;
+    }
+  }
+
+  public async listClaimVerificationsAsync(
+    caller: CallerContext,
+    filter?: Omit<ListClaimVerificationsFilter, 'scopeType' | 'scopeId'>
+  ): Promise<ClaimEvidenceVerification[]> {
+    await this.validateCallerAsync(caller, 'READ');
+    return this.memoryRepo.listClaimVerificationsAsync({
+      ...filter,
+      scopeType: caller.scope.scopeType,
+      scopeId: caller.scope.scopeId
+    });
+  }
+
+  public async getClaimEvidenceAssociationsByMemoryIdAsync(
+    caller: CallerContext,
+    memoryId: string,
+    options?: { readonly includeInvalidated?: boolean }
+  ): Promise<ClaimEvidenceAssociation[]> {
+    await this.validateCallerAsync(caller, 'READ');
+    if (!memoryId || typeof memoryId !== 'string' || memoryId.trim() === '') {
+      throw new ValidationError('Memory ID must be a non-empty string.');
+    }
+    try {
+      return await this.memoryRepo.getClaimEvidenceAssociationsByMemoryIdAsync(memoryId, caller.scope, options);
+    } catch (err) {
+      if (err instanceof MemoryScopeViolationError) {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'CROSS_SCOPE_READ_ATTEMPT',
+          operation: 'getClaimEvidenceAssociationsByMemoryId',
+          expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+        }, false);
+      }
+      throw err;
+    }
+  }
+
+  public async getClaimEvidenceAssociationsByClaimIdAsync(
+    caller: CallerContext,
+    claimId: string,
+    options?: { readonly includeInvalidated?: boolean }
+  ): Promise<ClaimEvidenceAssociation[]> {
+    await this.validateCallerAsync(caller, 'READ');
+    if (!claimId || typeof claimId !== 'string' || claimId.trim() === '') {
+      throw new ValidationError('Claim ID must be a non-empty string.');
+    }
+    try {
+      return await this.memoryRepo.getClaimEvidenceAssociationsByClaimIdAsync(claimId, caller.scope, options);
+    } catch (err) {
+      if (err instanceof MemoryScopeViolationError) {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'CROSS_SCOPE_CLAIM_ACCESS_ATTEMPT',
+          operation: 'getClaimEvidenceAssociationsByClaimId',
+          expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+        }, false);
+      }
+      throw err;
+    }
+  }
+
+  public async getClaimEvidenceAssociationsByEvidenceIdAsync(
+    caller: CallerContext,
+    evidenceId: string,
+    options?: { readonly includeInvalidated?: boolean }
+  ): Promise<ClaimEvidenceAssociation[]> {
+    await this.validateCallerAsync(caller, 'READ');
+    if (!evidenceId || typeof evidenceId !== 'string' || evidenceId.trim() === '') {
+      throw new ValidationError('Evidence ID must be a non-empty string.');
+    }
+    try {
+      return await this.memoryRepo.getClaimEvidenceAssociationsByEvidenceIdAsync(evidenceId, caller.scope, options);
+    } catch (err) {
+      if (err instanceof MemoryScopeViolationError) {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'CROSS_SCOPE_READ_ATTEMPT',
+          operation: 'getClaimEvidenceAssociationsByEvidenceId',
+          expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+        }, false);
+      }
+      throw err;
+    }
+  }
+
+  public async listClaimConflictsAsync(
+    caller: CallerContext,
+    filter: Omit<ListClaimConflictsFilter, 'scopeType' | 'scopeId'> = {}
+  ): Promise<ClaimConflictsResult> {
+    await this.validateCallerAsync(caller, 'READ');
+    try {
+      const result = await this.memoryRepo.listClaimConflictsAsync({
+        ...filter,
+        scopeType: caller.scope.scopeType,
+        scopeId: caller.scope.scopeId
+      });
+      await this.auditAsync(caller, 'MEMORY_RETRIEVED', {
+        operation: 'listClaimConflicts',
+        scopeType: caller.scope.scopeType,
+        scopeId: caller.scope.scopeId,
+        includeHistorical: result.includeHistorical,
+        resultCount: result.conflicts.length,
+        totalCount: result.total
+      }, false);
+      return result;
+    } catch (err) {
+      if (err instanceof MemoryScopeViolationError) {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'CROSS_SCOPE_READ_ATTEMPT',
+          operation: 'listClaimConflicts',
+          expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+        }, false);
+      }
+      throw err;
+    }
+  }
+
+  public async getConflictsByMemoryIdAsync(
+    caller: CallerContext,
+    memoryId: string,
+    options: Omit<ListClaimConflictsFilter, 'scopeType' | 'scopeId' | 'memoryId'> = {}
+  ): Promise<ClaimConflictsResult> {
+    await this.validateCallerAsync(caller, 'READ');
+    if (!memoryId || typeof memoryId !== 'string' || memoryId.trim() === '') {
+      throw new ValidationError('Memory ID must be a non-empty string.');
+    }
+    const trimmedMemoryId = memoryId.trim();
+    try {
+      const existingMemory = await this.memoryRepo.getMemoryByIdAsync(trimmedMemoryId, caller.scope);
+      if (!existingMemory) {
+        throw new MemoryNotFoundError(trimmedMemoryId);
+      }
+      const result = await this.memoryRepo.listClaimConflictsAsync({
+        ...options,
+        memoryId: existingMemory.id,
+        scopeType: caller.scope.scopeType,
+        scopeId: caller.scope.scopeId
+      });
+      await this.auditAsync(caller, 'MEMORY_RETRIEVED', {
+        operation: 'getConflictsByMemoryId',
+        memoryId: existingMemory.id,
+        scopeType: caller.scope.scopeType,
+        scopeId: caller.scope.scopeId,
+        includeHistorical: result.includeHistorical,
+        resultCount: result.conflicts.length
+      }, false);
+      return result;
+    } catch (err) {
+      if (err instanceof MemoryScopeViolationError) {
+        await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+          reason: 'CROSS_SCOPE_READ_ATTEMPT',
+          operation: 'getConflictsByMemoryId',
+          memoryId: trimmedMemoryId,
+          expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+        }, false);
+      }
+      throw err;
+    }
+  }
+
+  public async getConflictByClaimIdAsync(
+    caller: CallerContext,
+    claimId: string,
+    options: { readonly includeHistorical?: boolean; readonly conflictType?: ClaimConflictType } = {}
+  ): Promise<ClaimConflictSummary | null> {
+    await this.validateCallerAsync(caller, 'READ');
+    if (!claimId || typeof claimId !== 'string' || claimId.trim() === '') {
+      throw new ValidationError('Claim ID must be a non-empty string.');
+    }
+    const result = await this.listClaimConflictsAsync(caller, {
+      claimId: claimId.trim(),
+      conflictType: options.conflictType,
+      includeHistorical: options.includeHistorical,
+      limit: 1,
+      offset: 0
+    });
+    return result.conflicts[0] ?? null;
+  }
+
+  public async exportMemoriesAsync(
+    caller: CallerContext,
+    options: ExportMemoriesOptions = {}
+  ): Promise<MemoryExportBundle> {
+    await this.validateCallerAsync(caller, 'READ');
+    if (!options || typeof options !== 'object') {
+      throw new ValidationError('ExportMemoriesOptions must be an object if provided.');
+    }
+    await this.assertCallerScopeMatchAsync(caller, options.scopeType, options.scopeId, 'exportMemories');
+
+    const memories = await this.memoryRepo.listMemoriesAsync({
+      scopeType: caller.scope.scopeType,
+      scopeId: caller.scope.scopeId,
+      category: options.category
+    });
+
+    const filtered = memories.filter((m) => {
+      if (m.status === 'ACTIVE') return true;
+      if (options.includeArchived === true && m.status === 'ARCHIVED') return true;
+      return false;
+    });
+
+    const items: MemoryExportItem[] = filtered.map((m) => {
+      let tags: string[] = [];
+      try { tags = JSON.parse(m.tagsJson || '[]'); } catch { tags = []; }
+      let metadata: Record<string, unknown> = {};
+      try { metadata = JSON.parse(m.metadataJson || '{}'); } catch { metadata = {}; }
+      return {
+        key: m.key,
+        content: m.content,
+        category: m.category,
+        tags,
+        priority: m.priority,
+        metadata,
+        status: m.status,
+        createdAt: m.createdAt,
+        updatedAt: m.updatedAt
+      };
+    });
+
+    items.sort((a, b) => {
+      if (a.category !== b.category) return a.category < b.category ? -1 : 1;
+      if (a.key !== b.key) return a.key < b.key ? -1 : 1;
+      return a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0;
+    });
+
+    const exportedAt = new Date().toISOString();
+    const sourceScope: ScopeIdentifier = {
+      scopeType: caller.scope.scopeType,
+      scopeId: caller.scope.scopeId
+    };
+    const bundlePayload = {
+      version: '1.0' as const,
+      exportedAt,
+      sourceScope,
+      count: items.length,
+      memories: items
+    };
+    const checksum = computeCanonicalSha256(bundlePayload);
+    const bundle: MemoryExportBundle = { ...bundlePayload, checksum };
+
+    await this.auditAsync(caller, 'MEMORY_EXPORTED', {
+      scopeType: caller.scope.scopeType,
+      scopeId: caller.scope.scopeId,
+      exportedCount: items.length,
+      checksum: bundle.checksum
+    }, false);
+
+    return bundle;
+  }
+
+  public async importMemoriesAsync(
+    caller: CallerContext,
+    bundle: MemoryExportBundle,
+    options: ImportMemoriesOptions = {}
+  ): Promise<MemoryImportResult> {
+    await this.validateCallerAsync(caller, 'WRITE');
+
+    if (caller.actor === 'AGENT') {
+      await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+        reason: 'AGENT_DIRECT_ACTIVE_CREATION_DENIED',
+        operation: 'importMemories'
+      }, false);
+      throw new SecurityViolationError(
+        'Agents cannot directly import active memories; memories must be imported by a verified user.',
+        'AGENT_PROPOSAL_REQUIRED'
+      );
+    }
+
+    if (!options || typeof options !== 'object') {
+      throw new ValidationError('ImportMemoriesOptions must be an object if provided.');
+    }
+
+    const conflictStrategy: ImportConflictStrategy = options.conflictStrategy ?? 'FAIL';
+    if (!VALID_CONFLICT_STRATEGIES.has(conflictStrategy)) {
+      throw new ValidationError(
+        `Invalid conflict strategy '${String(conflictStrategy)}'. Must be 'FAIL', 'SKIP', or 'OVERWRITE'.`
+      );
+    }
+
+    if (!bundle || typeof bundle !== 'object') {
+      throw new ValidationError('MemoryExportBundle must be provided as an object.');
+    }
+    if (bundle.version !== '1.0') {
+      throw new ValidationError(
+        `Unsupported bundle version '${String((bundle as unknown as Record<string, unknown>).version)}'. Only version '1.0' is supported.`
+      );
+    }
+    if (typeof bundle.count !== 'number' || !Number.isInteger(bundle.count) || bundle.count < 0) {
+      throw new ValidationError('Bundle count must be a non-negative integer.');
+    }
+    if (!Array.isArray(bundle.memories)) {
+      throw new ValidationError('Bundle memories must be an array.');
+    }
+    if (bundle.memories.length !== bundle.count) {
+      throw new ValidationError(
+        `Bundle count mismatch: declared count is ${bundle.count}, but bundle contains ${bundle.memories.length} memories.`
+      );
+    }
+    if (typeof bundle.checksum !== 'string' || bundle.checksum.trim() === '') {
+      throw new ValidationError('Bundle checksum must be a non-empty string.');
+    }
+    if (!verifyBundleChecksum(bundle)) {
+      throw new ValidationError(
+        'Bundle checksum verification failed: bundle payload does not match checksum (corrupted or tampered).'
+      );
+    }
+
+    const seenActiveKeys = new Set<string>();
+    for (let i = 0; i < bundle.memories.length; i++) {
+      const item = bundle.memories[i];
+      if (!item || typeof item !== 'object') {
+        throw new ValidationError(`Bundle memory at index ${i} must be an object.`);
+      }
+      if (typeof item.key !== 'string' || item.key.trim() === '') {
+        throw new ValidationError(`Memory key at index ${i} must be a non-empty string.`);
+      }
+      if (item.key.length > 256) {
+        throw new ValidationError(
+          `Memory key at index ${i} exceeds limit of 256 characters (${item.key.length} > 256).`
+        );
+      }
+      if (typeof item.content !== 'string' || item.content.trim() === '') {
+        throw new ValidationError(`Memory content for key '${item.key}' must be a non-empty string.`);
+      }
+      if (!item.category || !VALID_CATEGORIES.has(item.category)) {
+        throw new ValidationError(
+          `Invalid memory category '${String(item.category)}' for key '${item.key}'. Must be one of: ${Array.from(VALID_CATEGORIES).join(', ')}.`
+        );
+      }
+      if (
+        item.priority !== undefined &&
+        (typeof item.priority !== 'number' || !Number.isInteger(item.priority) || item.priority < 0 || item.priority > 100)
+      ) {
+        throw new ValidationError(
+          `Memory priority for key '${item.key}' must be an integer between 0 and 100, received '${String(item.priority)}'.`
+        );
+      }
+      if (
+        item.tags !== undefined &&
+        (!Array.isArray(item.tags) || item.tags.some((t: unknown) => typeof t !== 'string'))
+      ) {
+        throw new ValidationError(`Memory tags for key '${item.key}' must be an array of strings.`);
+      }
+      if (
+        item.metadata !== undefined &&
+        (typeof item.metadata !== 'object' || item.metadata === null || Array.isArray(item.metadata))
+      ) {
+        throw new ValidationError(`Memory metadata for key '${item.key}' must be an object.`);
+      }
+      if (item.status === 'PENDING_APPROVAL') {
+        throw new ValidationError(
+          `Cannot import memory with status 'PENDING_APPROVAL' for key '${item.key}'. Only ACTIVE or ARCHIVED memories may be imported.`
+        );
+      }
+      if (item.status !== undefined && item.status !== 'ACTIVE' && item.status !== 'ARCHIVED') {
+        throw new ValidationError(
+          `Unsupported memory status '${String(item.status)}' for key '${item.key}'. Only ACTIVE or ARCHIVED memories may be imported.`
+        );
+      }
+
+      const itemStatus = item.status ?? 'ACTIVE';
+      if (itemStatus === 'ACTIVE') {
+        const trimmedKey = item.key.trim();
+        if (seenActiveKeys.has(trimmedKey)) {
+          throw new ValidationError(
+            `Bundle contains duplicate active memory key '${trimmedKey}'. Duplicate active keys are not permitted within an import bundle regardless of category.`
+          );
+        }
+        seenActiveKeys.add(trimmedKey);
+      }
+    }
+
+    if (conflictStrategy === 'OVERWRITE') {
+      for (const item of bundle.memories) {
+        const itemStatus = item.status ?? 'ACTIVE';
+        if (itemStatus === 'ACTIVE') {
+          const key = item.key.trim();
+          const existing = await this.memoryRepo.getMemoryByKeyAsync(key, caller.scope, 'ACTIVE');
+          if (existing && (existing.supersedesId !== null || existing.supersededBy !== null || existing.version > 1)) {
+            throw new MemoryConflictError(
+              key,
+              caller.scope.scopeType,
+              caller.scope.scopeId,
+              {
+                operation: 'importMemories',
+                conflictStrategy: 'OVERWRITE',
+                memoryId: existing.id,
+                reason: `Cannot overwrite active memory '${existing.id}' with key '${key}': record belongs to a supersession history chain (version ${existing.version}). Supersession history must be updated via explicit supersession operations.`
+              }
+            );
+          }
+        }
+      }
+    }
+
+    if (!caller.taskId && this.auditRepo) {
+      await this.getOrCreateSystemTaskIdAsync();
+    }
+
+    let enqueuedActiveCount = 0;
+
+    const importResult = await this.memoryRepo.transactionAsync(async () => {
+      let importedCount = 0;
+      let skippedCount = 0;
+      let overwrittenCount = 0;
+
+      const modelId = this.embeddingProvider?.modelId ?? this.lifecycleManager?.provider.modelId ?? 'default';
+      const modelRevision = (this.embeddingProvider as any)?.modelRevision ?? (this.lifecycleManager?.provider as any)?.modelRevision ?? 'main';
+
+      for (const item of bundle.memories) {
+        const status: 'ACTIVE' | 'ARCHIVED' = (item.status ?? 'ACTIVE') as 'ACTIVE' | 'ARCHIVED';
+        const key = item.key.trim();
+
+        if (status === 'ACTIVE') {
+          const existing = await this.memoryRepo.getMemoryByKeyAsync(key, caller.scope, 'ACTIVE');
+
+          if (existing) {
+            if (conflictStrategy === 'FAIL') {
+              throw new MemoryConflictError(
+                key,
+                caller.scope.scopeType,
+                caller.scope.scopeId,
+                { operation: 'importMemories', conflictStrategy: 'FAIL' }
+              );
+            } else if (conflictStrategy === 'SKIP') {
+              skippedCount++;
+              continue;
+            } else if (conflictStrategy === 'OVERWRITE') {
+              if (existing.supersedesId !== null || existing.supersededBy !== null || existing.version > 1) {
+                throw new MemoryConflictError(
+                  key,
+                  caller.scope.scopeType,
+                  caller.scope.scopeId,
+                  {
+                    operation: 'importMemories',
+                    conflictStrategy: 'OVERWRITE',
+                    memoryId: existing.id,
+                    reason: `Cannot overwrite active memory '${existing.id}' with key '${key}': record belongs to a supersession history chain (version ${existing.version}). Supersession history must be updated via explicit supersession operations.`
+                  }
+                );
+              }
+
+              await this.memoryRepo.archiveMemoryAsync(existing.id, caller.scope);
+
+              if (this.embeddingRepo) {
+                await this.embeddingRepo.deleteEmbeddingsByMemoryIdAsync(existing.id);
+              }
+              if (this.embeddingJobRepo) {
+                await this.embeddingJobRepo.cancelPendingJobsByMemoryIdAsync(existing.id);
+              }
+
+              const created = await this.memoryRepo.createMemoryAsync({
+                key,
+                content: item.content.trim(),
+                category: item.category,
+                scopeType: caller.scope.scopeType,
+                scopeId: caller.scope.scopeId,
+                status: 'ACTIVE',
+                priority: item.priority ?? 50,
+                tags: item.tags ?? [],
+                metadata: item.metadata ?? {}
+              });
+
+              if (this.embeddingJobRepo) {
+                await this.embeddingJobRepo.enqueueJobAsync({
+                  memoryId: created.id,
+                  scopeType: created.scopeType,
+                  scopeId: created.scopeId,
+                  modelId,
+                  modelRevision
+                });
+                enqueuedActiveCount++;
+              }
+
+              overwrittenCount++;
+              continue;
+            }
+          }
+        }
+
+        const created = await this.memoryRepo.createMemoryAsync({
+          key,
+          content: item.content.trim(),
+          category: item.category,
+          scopeType: caller.scope.scopeType,
+          scopeId: caller.scope.scopeId,
+          status,
+          priority: item.priority ?? 50,
+          tags: item.tags ?? [],
+          metadata: item.metadata ?? {}
+        });
+
+        if (status === 'ACTIVE' && this.embeddingJobRepo) {
+          await this.embeddingJobRepo.enqueueJobAsync({
+            memoryId: created.id,
+            scopeType: created.scopeType,
+            scopeId: created.scopeId,
+            modelId,
+            modelRevision
+          });
+          enqueuedActiveCount++;
+        }
+
+        importedCount++;
+      }
+
+      await this.auditAsync(caller, 'MEMORIES_IMPORTED', {
+        targetScopeType: caller.scope.scopeType,
+        targetScopeId: caller.scope.scopeId,
+        totalInBundle: bundle.count,
+        importedCount,
+        skippedCount,
+        overwrittenCount,
+        conflictStrategy,
+        checksum: bundle.checksum
+      }, true);
+
+      if (this._testPostAuditHook) {
+        this._testPostAuditHook();
+      }
+
+      return {
+        targetScope: { scopeType: caller.scope.scopeType, scopeId: caller.scope.scopeId },
+        totalInBundle: bundle.count,
+        importedCount,
+        skippedCount,
+        overwrittenCount
+      };
+    });
+
+    if (enqueuedActiveCount > 0) {
+      this.lifecycleManager?.trigger();
+    }
+
+    return importResult;
+  }
+
+  public async purgeArchivedMemoriesAsync(
+    caller: CallerContext,
+    options: PurgeArchivedMemoriesOptions
+  ): Promise<MemoryPurgeResult> {
+    await this.validateCallerAsync(caller);
+
+    if (caller.actor === 'AGENT') {
+      await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+        reason: 'AGENT_PURGE_DENIED',
+        operation: 'purgeArchivedMemories'
+      }, false);
+      throw new SecurityViolationError(
+        'Agents cannot directly purge memories; archived memories must be purged by an authorized user.',
+        'AGENT_PURGE_RESTRICTED'
+      );
+    }
+
+    await this.validateCallerAsync(caller, 'DELETE');
+
+    if (!options || typeof options !== 'object') {
+      throw new ValidationError('PurgeArchivedMemoriesOptions must be provided.');
+    }
+
+    const hasMemoryIds = options.memoryIds !== undefined;
+    const hasOlderThan = options.olderThan !== undefined;
+    if (!hasMemoryIds && !hasOlderThan) {
+      throw new ValidationError(
+        'Deliberate selection required: either memoryIds or olderThan must be specified when purging archived memories.'
+      );
+    }
+    if (hasMemoryIds && hasOlderThan) {
+      throw new ValidationError(
+        'Cannot specify both memoryIds and olderThan simultaneously in purgeArchivedMemories.'
+      );
+    }
+    if (options.maxBatchSize !== undefined) {
+      if (typeof options.maxBatchSize !== 'number' || !Number.isInteger(options.maxBatchSize) || options.maxBatchSize < 1) {
+        throw new ValidationError(
+          `maxBatchSize must be a positive integer, received '${String(options.maxBatchSize)}'.`
+        );
+      }
+    }
+
+    if (!caller.taskId && this.auditRepo) {
+      await this.getOrCreateSystemTaskIdAsync();
+    }
+
+    const isDryRun = options.dryRun === true;
+
+    if (hasMemoryIds) {
+      const memoryIds = options.memoryIds!;
+      if (!Array.isArray(memoryIds)) {
+        throw new ValidationError('memoryIds must be an array of memory ID strings.');
+      }
+      for (let i = 0; i < memoryIds.length; i++) {
+        const id = memoryIds[i];
+        if (typeof id !== 'string' || id.trim() === '') {
+          throw new ValidationError(`Memory ID at index ${i} must be a non-empty string.`);
+        }
+      }
+      const uniqueIds = Array.from(new Set(memoryIds));
+      if (uniqueIds.length === 0) {
+        return {
+          targetScope: { scopeType: caller.scope.scopeType, scopeId: caller.scope.scopeId },
+          purgeMode: 'ID_LIST',
+          eligibleCount: 0,
+          purgedCount: 0,
+          isDryRun,
+          ...(options.maxBatchSize !== undefined ? { batchSizeLimit: options.maxBatchSize } : {})
+        };
+      }
+      if (options.maxBatchSize !== undefined && uniqueIds.length > options.maxBatchSize) {
+        throw new ValidationError(
+          `Requested memory ID count (${uniqueIds.length}) exceeds maximum batch size limit of ${options.maxBatchSize}.`
+        );
+      }
+
+      if (isDryRun) {
+        for (const id of uniqueIds) {
+          let memory: Memory | null;
+          try {
+            memory = await this.memoryRepo.getMemoryByIdAsync(id, caller.scope);
+          } catch (err) {
+            if (err instanceof MemoryScopeViolationError) {
+              await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+                reason: 'CROSS_SCOPE_PURGE_ATTEMPT',
+                memoryId: id,
+                expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+              }, false);
+            }
+            throw err;
+          }
+          if (!memory) {
+            throw new MemoryNotFoundError(id);
+          }
+          if (memory.status !== 'ARCHIVED') {
+            await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+              reason: 'NON_ARCHIVED_PURGE_DENIED',
+              operation: 'purgeArchivedMemories',
+              memoryId: id,
+              status: memory.status
+            }, false);
+            throw new ValidationError(
+              `Cannot purge memory '${id}': status is '${memory.status}'. Only records with status 'ARCHIVED' can be purged.`,
+              { memoryId: id, status: memory.status }
+            );
+          }
+          if (memory.supersedesId !== null || memory.supersededBy !== null) {
+            await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+              reason: 'LINEAGE_PURGE_DENIED',
+              operation: 'purgeArchivedMemories',
+              memoryId: id
+            }, false);
+            throw new ValidationError(
+              `Cannot purge memory '${id}': record is part of a supersession history chain. Archival records in a lineage chain cannot be purged.`,
+              { memoryId: id }
+            );
+          }
+        }
+        return {
+          targetScope: { scopeType: caller.scope.scopeType, scopeId: caller.scope.scopeId },
+          purgeMode: 'ID_LIST',
+          eligibleCount: uniqueIds.length,
+          purgedCount: 0,
+          isDryRun: true,
+          ...(options.maxBatchSize !== undefined ? { batchSizeLimit: options.maxBatchSize } : {})
+        };
+      }
+
+      let lastAttemptedId: string | undefined;
+      let nonArchivedStatusCaught: { id: string; status: string } | null = null;
+      let lineageMemoryCaught: { id: string } | null = null;
+
+      try {
+        return await this.memoryRepo.transactionAsync(async () => {
+          const memoriesToDelete: Memory[] = [];
+          for (const id of uniqueIds) {
+            lastAttemptedId = id;
+            const memory = await this.memoryRepo.getMemoryByIdAsync(id, caller.scope);
+            if (!memory) {
+              throw new MemoryNotFoundError(id);
+            }
+            if (memory.status !== 'ARCHIVED') {
+              nonArchivedStatusCaught = { id, status: memory.status };
+              throw new ValidationError(
+                `Cannot purge memory '${id}': status is '${memory.status}'. Only records with status 'ARCHIVED' can be purged.`,
+                { memoryId: id, status: memory.status }
+              );
+            }
+            if (memory.supersedesId !== null || memory.supersededBy !== null) {
+              lineageMemoryCaught = { id };
+              throw new ValidationError(
+                `Cannot purge memory '${id}': record is part of a supersession history chain. Archival records in a lineage chain cannot be purged.`,
+                { memoryId: id }
+              );
+            }
+            memoriesToDelete.push(memory);
+          }
+
+          let deletedCount = 0;
+          for (const memory of memoriesToDelete) {
+            const deleted = await this.memoryRepo.deleteArchivedMemoryAsync(memory.id, caller.scope);
+            if (!deleted) {
+              throw new ValidationError(
+                `Cannot purge memory '${memory.id}': record is no longer archived or does not exist in scope.`
+              );
+            }
+            deletedCount++;
+            if (this._testMidPurgeHook) {
+              this._testMidPurgeHook(deletedCount);
+            }
+          }
+
+          const auditDetails: Record<string, unknown> = {
+            scopeType: caller.scope.scopeType,
+            scopeId: caller.scope.scopeId,
+            purgeMode: 'ID_LIST',
+            purgedCount: deletedCount
+          };
+          if (options.maxBatchSize !== undefined) {
+            auditDetails.batchSizeLimit = options.maxBatchSize;
+          }
+
+          await this.auditAsync(caller, 'MEMORIES_PURGED', auditDetails, true);
+
+          if (this._testPostPurgeAuditHook) {
+            this._testPostPurgeAuditHook();
+          }
+
+          return {
+            targetScope: { scopeType: caller.scope.scopeType, scopeId: caller.scope.scopeId },
+            purgeMode: 'ID_LIST',
+            eligibleCount: memoriesToDelete.length,
+            purgedCount: deletedCount,
+            isDryRun: false,
+            ...(options.maxBatchSize !== undefined ? { batchSizeLimit: options.maxBatchSize } : {})
+          };
+        });
+      } catch (err) {
+        if (err instanceof MemoryScopeViolationError) {
+          await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+            reason: 'CROSS_SCOPE_PURGE_ATTEMPT',
+            memoryId: lastAttemptedId,
+            expectedScope: `${caller.scope.scopeType}:${caller.scope.scopeId}`
+          }, false);
+        } else if (lineageMemoryCaught) {
+          const lineage = lineageMemoryCaught as { id: string };
+          await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+            reason: 'LINEAGE_PURGE_DENIED',
+            operation: 'purgeArchivedMemories',
+            memoryId: lineage.id
+          }, false);
+        } else {
+          const nonArchived = nonArchivedStatusCaught as { id: string; status: string } | null;
+          if (nonArchived) {
+            await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+              reason: 'NON_ARCHIVED_PURGE_DENIED',
+              operation: 'purgeArchivedMemories',
+              memoryId: nonArchived.id,
+              status: nonArchived.status
+            }, false);
+          }
+        }
+        throw err;
+      }
+    }
+
+    const cutoffIso = validateAndNormalizeUtcTimestamp(options.olderThan, 'olderThan');
+    if (isDryRun) {
+      const eligibleCount = await this.memoryRepo.countArchivedMemoriesOlderThanAsync(caller.scope, cutoffIso);
+      return {
+        targetScope: { scopeType: caller.scope.scopeType, scopeId: caller.scope.scopeId },
+        purgeMode: 'CUTOFF',
+        eligibleCount,
+        purgedCount: 0,
+        isDryRun: true,
+        cutoffTimestamp: cutoffIso,
+        ...(options.maxBatchSize !== undefined ? { batchSizeLimit: options.maxBatchSize } : {})
+      };
+    }
+
+    return this.memoryRepo.transactionAsync(async () => {
+      const eligibleCount = await this.memoryRepo.countArchivedMemoriesOlderThanAsync(caller.scope, cutoffIso);
+      const memoriesToDelete = await this.memoryRepo.getArchivedMemoriesOlderThanAsync(
+        caller.scope,
+        cutoffIso,
+        options.maxBatchSize
+      );
+
+      let deletedCount = 0;
+      for (const memory of memoriesToDelete) {
+        if (memory.supersedesId !== null || memory.supersededBy !== null) {
+          continue;
+        }
+        const deleted = await this.memoryRepo.deleteArchivedMemoryAsync(memory.id, caller.scope);
+        if (!deleted) {
+          throw new ValidationError(
+            `Cannot purge memory '${memory.id}': record is no longer archived or does not exist in scope.`
+          );
+        }
+        deletedCount++;
+        if (this._testMidPurgeHook) {
+          this._testMidPurgeHook(deletedCount);
+        }
+      }
+
+      const auditDetails: Record<string, unknown> = {
+        scopeType: caller.scope.scopeType,
+        scopeId: caller.scope.scopeId,
+        purgeMode: 'CUTOFF',
+        purgedCount: deletedCount,
+        cutoffTimestamp: cutoffIso
+      };
+      if (options.maxBatchSize !== undefined) {
+        auditDetails.batchSizeLimit = options.maxBatchSize;
+      }
+
+      await this.auditAsync(caller, 'MEMORIES_PURGED', auditDetails, true);
+
+      if (this._testPostPurgeAuditHook) {
+        this._testPostPurgeAuditHook();
+      }
+
+      return {
+        targetScope: { scopeType: caller.scope.scopeType, scopeId: caller.scope.scopeId },
+        purgeMode: 'CUTOFF',
+        eligibleCount,
+        purgedCount: deletedCount,
+        isDryRun: false,
+        cutoffTimestamp: cutoffIso,
+        ...(options.maxBatchSize !== undefined ? { batchSizeLimit: options.maxBatchSize } : {})
+      };
+    });
+  }
+
+  private async resolveExplicitEvidenceTargetClaimIdsAsync(
+    scope: ScopeIdentifier,
+    persistedClaims: readonly MemoryClaim[],
+    evidence: CandidateEvidence
+  ): Promise<string[]> {
+    const resolvedIds = new Set<string>();
+
+    if (evidence.targetClaimIndices !== undefined) {
+      if (!Array.isArray(evidence.targetClaimIndices) || evidence.targetClaimIndices.length === 0) {
+        throw new ValidationError('Evidence targetClaimIndices must be a non-empty array when provided.');
+      }
+      const seenIndices = new Set<number>();
+      for (const idx of evidence.targetClaimIndices) {
+        if (typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0) {
+          throw new ValidationError(`Invalid evidence targetClaimIndex '${String(idx)}'. Must be a non-negative integer.`);
+        }
+        if (idx >= persistedClaims.length) {
+          throw new ValidationError(
+            `Out-of-bounds evidence targetClaimIndex ${idx} for memory with ${persistedClaims.length} claims.`
+          );
+        }
+        if (seenIndices.has(idx)) {
+          throw new ValidationError(`Duplicate evidence targetClaimIndex ${idx}.`);
+        }
+        seenIndices.add(idx);
+        resolvedIds.add(persistedClaims[idx]!.id);
+      }
+    }
+
+    if (evidence.targetClaimIds !== undefined) {
+      if (!Array.isArray(evidence.targetClaimIds) || evidence.targetClaimIds.length === 0) {
+        throw new ValidationError('Evidence targetClaimIds must be a non-empty array when provided.');
+      }
+      const seenClaimIds = new Set<string>();
+      for (const rawId of evidence.targetClaimIds) {
+        if (typeof rawId !== 'string' || rawId.trim() === '') {
+          throw new ValidationError('Evidence targetClaimIds entries must be non-empty strings.');
+        }
+        const trimmedId = rawId.trim();
+        if (seenClaimIds.has(trimmedId)) {
+          throw new ValidationError(`Duplicate evidence targetClaimId '${trimmedId}'.`);
+        }
+        seenClaimIds.add(trimmedId);
+        const targetClaim = await this.memoryRepo.getClaimByIdAsync(trimmedId, scope);
+        if (!targetClaim) {
+          throw new ValidationError(`Target claim '${trimmedId}' not found in scope ${scope.scopeType}:${scope.scopeId}.`);
+        }
+        resolvedIds.add(targetClaim.id);
+      }
+    }
+
+    return Array.from(resolvedIds);
+  }
+
   // --- Private Helpers ---
 
   /**
@@ -4357,6 +6795,83 @@ export class MemoryService {
     }
 
     return permissions;
+  }
+
+  private async validateCallerAsync(
+    caller: CallerContext,
+    requiredPermission?: MemoryPermission
+  ): Promise<Set<MemoryPermission>> {
+    const verified = this.#authorizer.verify(caller);
+    this.validateScope(verified.scope.scopeType, verified.scope.scopeId);
+
+    const permissions = verified.permissions instanceof Set
+      ? (verified.permissions as Set<MemoryPermission>)
+      : new Set(verified.permissions);
+
+    if (requiredPermission && !permissions.has(requiredPermission)) {
+      await this.auditAsync(verified, 'MEMORY_ACCESS_DENIED', {
+        reason: 'INSUFFICIENT_PERMISSIONS',
+        requiredPermission,
+        actor: verified.actor,
+        scopeType: verified.scope.scopeType,
+        scopeId: verified.scope.scopeId
+      }, false);
+      throw new SecurityViolationError(
+        `Caller '${verified.actor}' lacks required '${requiredPermission}' permission.`,
+        'INSUFFICIENT_PERMISSIONS',
+        { actor: verified.actor, requiredPermission, scope: verified.scope }
+      );
+    }
+
+    if (this.taskRepo && verified.taskId) {
+      const task = await this.taskRepo.getTaskByIdAsync(verified.taskId);
+      if (!task) {
+        throw new TaskNotFoundError(verified.taskId);
+      }
+      const taskScope = this.extractAuthoritativeTaskScope(task);
+      if (
+        taskScope.scopeType !== verified.scope.scopeType ||
+        taskScope.scopeId !== verified.scope.scopeId
+      ) {
+        throw new SecurityViolationError(
+          `Caller scope '${verified.scope.scopeType}:${verified.scope.scopeId}' does not match task scope '${taskScope.scopeType}:${taskScope.scopeId}'.`,
+          'TASK_CALLER_SCOPE_MISMATCH'
+        );
+      }
+    }
+
+    return permissions;
+  }
+
+  private async assertCallerScopeMatchAsync(
+    caller: CallerContext,
+    targetScopeType?: MemoryScopeType,
+    targetScopeId?: string,
+    operation: string = 'operation'
+  ): Promise<void> {
+    if (!targetScopeType && !targetScopeId) {
+      return;
+    }
+
+    if (
+      (targetScopeType && targetScopeType !== caller.scope.scopeType) ||
+      (targetScopeId && targetScopeId !== caller.scope.scopeId)
+    ) {
+      const attemptedScope = `${targetScopeType ?? 'UNKNOWN'}:${targetScopeId ?? 'UNKNOWN'}`;
+      const callerScope = `${caller.scope.scopeType}:${caller.scope.scopeId}`;
+      await this.auditAsync(caller, 'MEMORY_ACCESS_DENIED', {
+        reason: 'SCOPE_FORGERY_ATTEMPT',
+        operation,
+        attemptedScope,
+        callerScope
+      }, false);
+      throw new MemoryScopeViolationError(
+        callerScope,
+        attemptedScope,
+        undefined,
+        { operation, actor: caller.actor }
+      );
+    }
   }
 
   /**
@@ -4468,6 +6983,81 @@ export class MemoryService {
   /**
    * Obtains or creates a system task for operations executed outside a specific task context.
    */
+  private async auditAsync(
+    caller: CallerContext,
+    eventType: AuditEventType,
+    details: Record<string, unknown>,
+    mandatory: boolean = false
+  ): Promise<void> {
+    if (!this.auditRepo) {
+      if (mandatory) {
+        throw new ValidationError(
+          `Audit repository is required to record mandatory audit event '${eventType}'.`
+        );
+      }
+      return;
+    }
+
+    const taskId = caller.taskId ?? (await this.getOrCreateSystemTaskIdAsync());
+    if (!taskId) {
+      if (mandatory) {
+        throw new ValidationError(
+          `Task ID or system task is required to record mandatory audit event '${eventType}'.`
+        );
+      }
+      return;
+    }
+
+    try {
+      this.auditRepo.appendEvent({
+        taskId,
+        eventType,
+        actor: caller.actor,
+        details: sanitizeMemoryAuditDetails(eventType, details)
+      });
+    } catch (err) {
+      if (mandatory) {
+        throw err;
+      }
+    }
+  }
+
+  private async getOrCreateSystemTaskIdAsync(): Promise<string | null> {
+    if (this.systemTaskId) {
+      return this.systemTaskId;
+    }
+    if (!this.taskRepo) {
+      return null;
+    }
+    try {
+      const existing = await this.taskRepo.getTaskByIdAsync('__system_memory__');
+      if (existing) {
+        this.systemTaskId = existing.id;
+        return this.systemTaskId;
+      }
+      if (this.#hostAuthority) {
+        try {
+          const created = await this.#hostAuthority.createTaskAsync(this.taskRepo, {
+            id: '__system_memory__',
+            goal: 'System long-term memory operations',
+            scope: { scopeType: 'GLOBAL', scopeId: 'default' }
+          });
+          this.systemTaskId = created.id;
+          return this.systemTaskId;
+        } catch {
+          const raced = await this.taskRepo.getTaskByIdAsync('__system_memory__');
+          if (raced) {
+            this.systemTaskId = raced.id;
+            return this.systemTaskId;
+          }
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   private getOrCreateSystemTaskId(): string | null {
     if (this.systemTaskId) {
       return this.systemTaskId;

@@ -9,7 +9,7 @@
   "scripts": {
     "dots": "node src/cli/main.ts",
     "test": "node --test \"tests/unit/**/*.test.ts\" \"tests/integration/**/*.test.ts\" \"tests/e2e/**/*.test.ts\"",
-    "test:postgres": "node --test \"tests/postgres/**/*.test.ts\"",
+    "test:postgres": "node --test --test-concurrency=1 \"tests/postgres/**/*.test.ts\"",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

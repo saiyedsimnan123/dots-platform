@@ -1265,7 +1265,7 @@ export class BackgroundAgentOrchestrator {
           },
           taskId
         );
-        this.eventBus?.emit({
+        await this.eventBus?.emitAsync({
           type: 'worker.lease_lost',
           scope: { scopeType: job.scopeType, scopeId: job.scopeId },
           scheduleId: job.scheduleId ?? undefined,
@@ -1362,7 +1362,7 @@ export class BackgroundAgentOrchestrator {
             },
             taskId
           );
-          this.eventBus?.emit({
+          await this.eventBus?.emitAsync({
             type: 'worker.lease_lost',
             scope: { scopeType: job.scopeType, scopeId: job.scopeId },
             scheduleId: job.scheduleId ?? undefined,
@@ -1518,7 +1518,7 @@ export class BackgroundAgentOrchestrator {
         new Date().toISOString(),
         lease
       );
-      this.eventBus?.emit({
+      await this.eventBus?.emitAsync({
         type: 'approval.requested',
         scope: { scopeType: job.scopeType, scopeId: job.scopeId },
         taskId: finalTask.id,

@@ -18,6 +18,8 @@
 
 import { randomUUID } from 'node:crypto';
 import type { DatabaseManager } from './db.ts';
+import type { PostgresDatabaseManager, StorageBackendMode } from './postgres-database.ts';
+import { PostgresEmbeddingStore } from './postgres-embedding-store.ts';
 import type {
   MemoryEmbedding,
   InsertMemoryEmbeddingInput,
@@ -71,20 +73,66 @@ export interface RepositoryEmbeddingOptions {
 }
 
 export class MemoryEmbeddingRepository {
-  public readonly db: DatabaseManager;
+  public readonly backend: StorageBackendMode;
+  public readonly isPostgres: boolean;
+  public readonly pgDb: PostgresDatabaseManager | null;
+  private readonly sqliteDb: DatabaseManager | null;
+  private readonly pgStore: PostgresEmbeddingStore | null;
 
-  constructor(db: DatabaseManager) {
-    if (!db) {
-      throw new ValidationError('DatabaseManager must be provided to MemoryEmbeddingRepository.');
+  constructor(db: DatabaseManager | null, postgresDb?: PostgresDatabaseManager) {
+    if (postgresDb && db) {
+      throw new ValidationError(
+        'MemoryEmbeddingRepository must be initialized with either SQLite DatabaseManager OR PostgresDatabaseManager, not both.'
+      );
     }
-    this.db = db;
+    if (!postgresDb && !db) {
+      throw new ValidationError(
+        'MemoryEmbeddingRepository requires either SQLite DatabaseManager or PostgresDatabaseManager.'
+      );
+    }
+    if (postgresDb) {
+      this.backend = 'postgres';
+      this.isPostgres = true;
+      this.pgDb = postgresDb;
+      this.sqliteDb = null;
+      this.pgStore = new PostgresEmbeddingStore(postgresDb);
+    } else {
+      this.backend = 'sqlite';
+      this.isPostgres = false;
+      this.pgDb = null;
+      this.sqliteDb = db;
+      this.pgStore = null;
+    }
+  }
+
+  public get db(): DatabaseManager {
+    if (!this.sqliteDb) {
+      throw new ValidationError("MemoryEmbeddingRepository.db is unavailable when backend='postgres'.");
+    }
+    return this.sqliteDb;
+  }
+
+  private requireSqlite(methodName: string): DatabaseManager {
+    if (!this.sqliteDb) {
+      throw new ValidationError(
+        `Synchronous MemoryEmbeddingRepository.${methodName}() is unavailable when backend='postgres'; use ${methodName}Async().`
+      );
+    }
+    return this.sqliteDb;
   }
 
   /**
    * Executes a callback within a database transaction.
    */
   public transaction<T>(callback: () => T): T {
-    return this.db.transaction(callback);
+    return this.requireSqlite('transaction').transaction(callback);
+  }
+
+  public async transactionAsync<T>(callback: () => Promise<T>): Promise<T> {
+    if (this.pgDb) {
+      return this.pgDb.withTransaction(async () => callback());
+    }
+    return this.requireSqlite('transactionAsync').transactionAsync(callback);
   }
 
   /**
@@ -595,5 +643,119 @@ export class MemoryEmbeddingRepository {
       throw new ValidationError('Dimensions must be a positive integer.');
     }
     validateVector(input.embedding, input.dimensions);
+  }
+
+  public async insertEmbeddingAsync(
+    input: InsertMemoryEmbeddingInput,
+    options?: RepositoryEmbeddingOptions
+  ): Promise<MemoryEmbedding> {
+    if (this.pgStore) {
+      return this.pgStore.insertEmbedding(input, options);
+    }
+    return this.insertEmbedding(input, options);
+  }
+
+  public async upsertEmbeddingAsync(
+    input: InsertMemoryEmbeddingInput,
+    options?: RepositoryEmbeddingOptions
+  ): Promise<MemoryEmbedding> {
+    if (this.pgStore) {
+      return this.pgStore.upsertEmbedding(input, options);
+    }
+    return this.upsertEmbedding(input, options);
+  }
+
+  public async updateEmbeddingAsync(
+    memoryId: string,
+    modelId: string,
+    embedding: Float32Array,
+    modelRevision = 'main',
+    options?: RepositoryEmbeddingOptions
+  ): Promise<MemoryEmbedding> {
+    if (this.pgStore) {
+      return this.pgStore.updateEmbedding(memoryId, modelId, embedding, modelRevision, options);
+    }
+    return this.updateEmbedding(memoryId, modelId, embedding, modelRevision, options);
+  }
+
+  public async getEmbeddingAsync(
+    memoryId: string,
+    modelId: string,
+    modelRevision = 'main'
+  ): Promise<MemoryEmbedding | null> {
+    if (this.pgStore) {
+      return this.pgStore.getEmbedding(memoryId, modelId, modelRevision);
+    }
+    return this.getEmbedding(memoryId, modelId, modelRevision);
+  }
+
+  public async getEmbeddingsForMemoriesAsync(
+    memoryIds: readonly string[],
+    modelId: string,
+    modelRevision = 'main'
+  ): Promise<MemoryEmbedding[]> {
+    if (this.pgStore) {
+      return this.pgStore.getEmbeddingsForMemories(memoryIds, modelId, modelRevision);
+    }
+    return this.getEmbeddingsForMemories(memoryIds, modelId, modelRevision);
+  }
+
+  public async deleteEmbeddingAsync(
+    memoryId: string,
+    modelId: string,
+    modelRevision = 'main'
+  ): Promise<boolean> {
+    if (this.pgStore) {
+      return this.pgStore.deleteEmbedding(memoryId, modelId, modelRevision);
+    }
+    return this.deleteEmbedding(memoryId, modelId, modelRevision);
+  }
+
+  public async deleteEmbeddingsByMemoryIdAsync(memoryId: string): Promise<number> {
+    if (this.pgStore) {
+      return this.pgStore.deleteEmbeddingsByMemoryId(memoryId);
+    }
+    return this.deleteEmbeddingsByMemoryId(memoryId);
+  }
+
+  public async listEmbeddingMetadataAsync(
+    filter?: ListEmbeddingMetadataFilter
+  ): Promise<MemoryEmbeddingMetadata[]> {
+    if (this.pgStore) {
+      return this.pgStore.listEmbeddingMetadata(filter);
+    }
+    return this.listEmbeddingMetadata(filter);
+  }
+
+  public async countEmbeddingsAsync(filter?: {
+    memoryId?: string;
+    modelId?: string;
+    modelRevision?: string;
+  }): Promise<number> {
+    if (this.pgStore) {
+      return this.pgStore.countEmbeddings(filter);
+    }
+    return this.countEmbeddings(filter);
+  }
+
+  public async getMemoriesMissingEmbeddingsAsync(
+    filter: ListMissingEmbeddingsFilter
+  ): Promise<MissingEmbeddingMemoryRecord[]> {
+    if (this.pgStore) {
+      return this.pgStore.getMemoriesMissingEmbeddings(filter);
+    }
+    return this.getMemoriesMissingEmbeddings(filter);
+  }
+
+  public async countMemoriesMissingEmbeddingsAsync(
+    scopeType: MemoryScopeType,
+    scopeId: string,
+    modelId: string,
+    modelRevision = 'main'
+  ): Promise<number> {
+    if (this.pgStore) {
+      return this.pgStore.countMemoriesMissingEmbeddings(scopeType, scopeId, modelId, modelRevision);
+    }
+    return this.countMemoriesMissingEmbeddings(scopeType, scopeId, modelId, modelRevision);
   }
 }

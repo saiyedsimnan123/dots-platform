@@ -7,6 +7,7 @@
  * transactional migrations.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { DatabaseError } from '../domain/errors.ts';
 
@@ -23,6 +24,8 @@ export class DatabaseManager {
   private isPoisoned: boolean = false;
   private transactionDepth: number = 0;
   private fatalError: DatabaseError | null = null;
+  private readonly asyncTxStorage = new AsyncLocalStorage<boolean>();
+  private asyncTxQueue: Promise<void> = Promise.resolve();
 
   constructor(dbPath: string = ':memory:') {
     this.dbPath = dbPath;
@@ -1512,6 +1515,94 @@ export class DatabaseManager {
           this.db.close();
         } catch {
           // Ignore secondary close error during emergency close
+        }
+        this.isClosed = true;
+        throw fatalError;
+      }
+      throw callbackErr;
+    } finally {
+      this.transactionDepth = depth;
+    }
+  }
+
+  /**
+   * Executes an async callback inside a SQLite transaction, supporting nested reentrant
+   * AsyncLocalStorage savepoints while serializing concurrent top-level async transactions.
+   */
+  public async transactionAsync<T>(callback: () => Promise<T>): Promise<T> {
+    if (this.asyncTxStorage.getStore()) {
+      return this.runAsyncTxInternal(callback);
+    }
+
+    let release!: () => void;
+    const prev = this.asyncTxQueue;
+    this.asyncTxQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    await prev;
+    try {
+      return await this.asyncTxStorage.run(true, () => this.runAsyncTxInternal(callback));
+    } finally {
+      release();
+    }
+  }
+
+  private async runAsyncTxInternal<T>(callback: () => Promise<T>): Promise<T> {
+    this.assertOpen();
+    const depth = this.transactionDepth;
+    const isTopLevel = depth === 0;
+    const savepointName = `sp_${depth}`;
+
+    if (isTopLevel) {
+      this.db.exec('BEGIN IMMEDIATE;');
+    } else {
+      this.db.exec(`SAVEPOINT ${savepointName};`);
+    }
+    this.transactionDepth = depth + 1;
+
+    try {
+      const result = await callback();
+      if (this.isPoisoned) {
+        throw this.fatalError ?? new DatabaseError('Cannot commit transaction: database connection is poisoned due to a fatal transaction failure.');
+      }
+      if (this.isClosed) {
+        throw new DatabaseError('Cannot commit transaction on closed database connection.');
+      }
+      if (isTopLevel) {
+        this.db.exec('COMMIT;');
+      } else {
+        this.db.exec(`RELEASE SAVEPOINT ${savepointName};`);
+      }
+      return result;
+    } catch (callbackErr) {
+      if (this.isPoisoned) {
+        throw this.fatalError ?? callbackErr;
+      }
+      if (this.isClosed) {
+        throw callbackErr;
+      }
+      try {
+        if (isTopLevel) {
+          this.db.exec('ROLLBACK;');
+        } else {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${savepointName};`);
+          this.db.exec(`RELEASE SAVEPOINT ${savepointName};`);
+        }
+      } catch (cleanupErr) {
+        const fatalError = new DatabaseError(
+          `Fatal database rollback failure: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`,
+          {
+            cleanupError: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
+            originalError: callbackErr instanceof Error ? callbackErr.message : String(callbackErr)
+          }
+        );
+        this.fatalError = fatalError;
+        this.isPoisoned = true;
+        try {
+          this.db.close();
+        } catch {
+          // Ignore secondary close error
         }
         this.isClosed = true;
         throw fatalError;

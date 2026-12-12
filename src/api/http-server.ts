@@ -281,7 +281,7 @@ export class DotsHttpServer {
       const session = this.authenticateRequest(req, url);
 
       if (method === 'GET' && pathname === '/api/events') {
-        this.handleSse(req, res, url, session);
+        await this.handleSse(req, res, url, session);
         return;
       }
 
@@ -289,7 +289,7 @@ export class DotsHttpServer {
       if (method === 'GET' && taskEventsMatch) {
         const taskId = decodeURIComponent(taskEventsMatch[1]!);
         await this.runtime.getTaskDetailsAsync(session.caller, taskId);
-        this.handleSse(req, res, url, session, taskId);
+        await this.handleSse(req, res, url, session, taskId);
         return;
       }
 
@@ -321,13 +321,13 @@ export class DotsHttpServer {
     return this.runtime.authenticateUser(credentials, requestedScope);
   }
 
-  private handleSse(
+  private async handleSse(
     req: IncomingMessage,
     res: ServerResponse,
     url: URL,
     session: AuthenticatedSession,
     forcedTaskId?: string
-  ): void {
+  ): Promise<void> {
     const filterTaskId = forcedTaskId ?? (url.searchParams.get('taskId')?.trim() || undefined);
     const filterScheduleId = url.searchParams.get('scheduleId')?.trim() || undefined;
     const typeParam = url.searchParams.get('type')?.trim();
@@ -358,7 +358,7 @@ export class DotsHttpServer {
       readonly requestedCursor: number | null;
       readonly cursorCheck: ReplayCursorCheck | null;
       readonly catchUpAfterSeq: number;
-    } = this.runtime.validateEventStreamCursor(session.caller, rawLastEventId, onExpiredMode);
+    } = await this.runtime.validateEventStreamCursorAsync(session.caller, rawLastEventId, onExpiredMode);
 
     const scope = session.caller.scope;
     const maxBufferBytes = this.runtime.config.sseMaxClientBufferBytes;
@@ -500,7 +500,7 @@ export class DotsHttpServer {
     if (replaying) {
       let pageAfterSeq = catchUpAfterSeq;
       while (!closed) {
-        const chunk = this.runtime.eventJournalRepo.listEventsAfter({
+        const chunk = await this.runtime.eventJournalRepo.listEventsAfterAsync({
           scope,
           afterSeq: pageAfterSeq,
           taskId: filterTaskId,
@@ -563,7 +563,7 @@ export class DotsHttpServer {
         ? new Set(typeParam.split(',').map((t) => t.trim()).filter(Boolean))
         : null;
       const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
-      const result = this.runtime.replayEventJournal(caller, {
+      const result = await this.runtime.replayEventJournalAsync(caller, {
         lastEventIdRaw,
         afterSeq,
         taskId: url.searchParams.get('taskId')?.trim() || undefined,
@@ -585,7 +585,7 @@ export class DotsHttpServer {
     }
 
     if (method === 'GET' && pathname === '/api/events/journal/stats') {
-      const stats = this.runtime.getEventJournalStats(caller);
+      const stats = await this.runtime.getEventJournalStatsAsync(caller);
       this.sendJson(res, 200, stats);
       return;
     }
@@ -726,7 +726,7 @@ export class DotsHttpServer {
       const includeHistorical = parseOptionalBool(url.searchParams.get('includeHistorical'), 'includeHistorical');
       const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
       const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
-      const result = this.runtime.memoryService.listClaimConflicts(caller, {
+      const result = await this.runtime.memoryService.listClaimConflictsAsync(caller, {
         claimId,
         memoryId,
         conflictType,
@@ -741,7 +741,7 @@ export class DotsHttpServer {
     if (method === 'GET' && pathname === '/api/memories/export') {
       const category = (url.searchParams.get('category')?.trim() || undefined) as MemoryCategory | undefined;
       const includeArchived = parseOptionalBool(url.searchParams.get('includeArchived'), 'includeArchived');
-      const bundle = this.runtime.memoryService.exportMemories(caller, {
+      const bundle = await this.runtime.memoryService.exportMemoriesAsync(caller, {
         category,
         includeArchived
       });
@@ -753,7 +753,7 @@ export class DotsHttpServer {
       const body = await this.readJsonObject(req);
       const bundle = (body.bundle ?? body) as MemoryExportBundle;
       const conflictStrategy = body.conflictStrategy as ImportConflictStrategy | undefined;
-      const result = this.runtime.memoryService.importMemories(caller, bundle, {
+      const result = await this.runtime.memoryService.importMemoriesAsync(caller, bundle, {
         conflictStrategy
       });
       this.sendJson(res, 200, { result });
@@ -762,7 +762,7 @@ export class DotsHttpServer {
 
     if (method === 'POST' && pathname === '/api/memories/purge') {
       const body = await this.readJsonObject(req);
-      const result = this.runtime.memoryService.purgeArchivedMemories(caller, {
+      const result = await this.runtime.memoryService.purgeArchivedMemoriesAsync(caller, {
         memoryIds: body.memoryIds as readonly string[] | undefined,
         olderThan: body.olderThan as string | undefined,
         dryRun: body.dryRun as boolean | undefined,
@@ -777,7 +777,7 @@ export class DotsHttpServer {
       const status = (url.searchParams.get('status')?.trim() || undefined) as MemoryStatus | undefined;
       const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
       const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
-      const memories = this.runtime.memoryService.listMemories(caller, {
+      const memories = await this.runtime.memoryService.listMemoriesAsync(caller, {
         category,
         status,
         limit,
@@ -813,7 +813,7 @@ export class DotsHttpServer {
         scopeId: caller.scope.scopeId,
         ...(body.status !== undefined ? { status: body.status as WritableMemoryStatus } : {})
       };
-      const memory = this.runtime.memoryService.createMemory(caller, input);
+      const memory = await this.runtime.memoryService.createMemoryAsync(caller, input);
       this.sendJson(res, 201, { memory });
       return;
     }
@@ -821,7 +821,7 @@ export class DotsHttpServer {
     match = /^\/api\/memories\/([^/]+)$/.exec(pathname);
     if (match && method === 'GET') {
       const id = decodePathParam(match[1]!);
-      const memory = this.runtime.memoryService.getMemoryById(caller, id);
+      const memory = await this.runtime.memoryService.getMemoryByIdAsync(caller, id);
       if (!memory) {
         throw new MemoryNotFoundError(id);
       }
@@ -853,14 +853,14 @@ export class DotsHttpServer {
         ...(body.metadata !== undefined ? { metadata: sanitizedPatchMetadata } : {}),
         ...(body.status !== undefined ? { status: body.status as WritableMemoryStatus } : {})
       };
-      const memory = this.runtime.memoryService.updateMemory(caller, id, input);
+      const memory = await this.runtime.memoryService.updateMemoryAsync(caller, id, input);
       this.sendJson(res, 200, { memory });
       return;
     }
 
     if (match && method === 'DELETE') {
       const id = decodePathParam(match[1]!);
-      const deleted = this.runtime.memoryService.deleteMemory(caller, id);
+      const deleted = await this.runtime.memoryService.deleteMemoryAsync(caller, id);
       this.sendJson(res, 200, { deleted });
       return;
     }
@@ -869,7 +869,7 @@ export class DotsHttpServer {
     if (match && method === 'POST') {
       await this.readOptionalJsonObject(req);
       const id = decodePathParam(match[1]!);
-      const memory = this.runtime.memoryService.archiveMemory(caller, id);
+      const memory = await this.runtime.memoryService.archiveMemoryAsync(caller, id);
       this.sendJson(res, 200, { memory });
       return;
     }
@@ -878,7 +878,7 @@ export class DotsHttpServer {
     if (match && method === 'POST') {
       const id = decodePathParam(match[1]!);
       const body = await this.readJsonObject(req);
-      const memory = this.runtime.memoryService.decideProposal(caller, {
+      const memory = await this.runtime.memoryService.decideProposalAsync(caller, {
         memoryId: id,
         decision: body.decision as ProposalDecision,
         reason: typeof body.reason === 'string' ? body.reason : undefined
@@ -895,7 +895,7 @@ export class DotsHttpServer {
       const includeHistorical = parseOptionalBool(url.searchParams.get('includeHistorical'), 'includeHistorical');
       const limit = parseOptionalInt(url.searchParams.get('limit'), 'limit');
       const offset = parseOptionalInt(url.searchParams.get('offset'), 'offset');
-      const result = this.runtime.memoryService.getConflictsByMemoryId(caller, memoryId, {
+      const result = await this.runtime.memoryService.getConflictsByMemoryIdAsync(caller, memoryId, {
         claimId,
         conflictType,
         includeHistorical,
@@ -1165,7 +1165,7 @@ export class DotsHttpServer {
 
     if (method === 'POST' && pathname === '/api/memory/remediations') {
       const body = await this.readJsonObject(req);
-      const created = this.runtime.createRemediationProposal(
+      const created = await this.runtime.createRemediationProposalAsync(
         caller,
         body as unknown as CreateRemediationProposalInput
       );

@@ -362,10 +362,7 @@ export class DotsRuntime {
     this.eventBus = options.eventBus ?? new RuntimeEventBus();
 
     this.db = new DatabaseManager(this.config.dbPath);
-    this.eventJournalRepo = new EventJournalRepository(this.db);
-    this.eventBus.attachJournal(this.eventJournalRepo, this.logger);
     this.auditRepo = new AuditRepository(this.db);
-    this.memoryRepo = new MemoryRepository(this.db);
     this.scheduleRepo = new ScheduleRepository(this.db);
     this.workerLeaseRepo = new WorkerLeaseRepository(this.db);
 
@@ -383,11 +380,13 @@ export class DotsRuntime {
         connectionTimeoutMs: this.config.postgresConnectionTimeoutMs,
         ssl: this.config.postgresSsl
       });
-      // Stage 1 multi-host persistence stores tasks & background_jobs exclusively in PostgreSQL.
-      // Disable cross-DB SQLite foreign_keys after migrations so legacy SQLite audit/budget/schedule
-      // rows can reference PG task/job IDs until those tables migrate in later Phase 5E stages.
+      // Phase 5E.1-5E.3 multi-host persistence stores tasks, background_jobs, event_journal,
+      // memories, embeddings, evidence, claims & conflicts in PostgreSQL.
+      // Disable cross-DB SQLite foreign_keys after migrations so legacy SQLite tables
+      // remain decoupled until Phase 5E.4+ completes migration of remaining repositories.
       this.db.setForeignKeysEnabled(false);
       this.leaseAdapter = customLeaseAdapter ?? new PostgresLeaseAdapter(this.postgresDb);
+      this.eventJournalRepo = new EventJournalRepository(null, this.postgresDb);
       this.taskRepo = new TaskRepository(null, this.postgresDb);
       this.backgroundJobRepo = new BackgroundJobRepository(
         null,
@@ -395,8 +394,12 @@ export class DotsRuntime {
         this.leaseAdapter,
         this.postgresDb
       );
+      this.memoryRepo = new MemoryRepository(null, this.postgresDb);
+      this.embeddingRepo = new MemoryEmbeddingRepository(null, this.postgresDb);
+      this.embeddingJobRepo = new EmbeddingJobRepository(null, this.postgresDb);
     } else {
       this.postgresDb = null;
+      this.eventJournalRepo = new EventJournalRepository(this.db);
       this.taskRepo = new TaskRepository(this.db);
       if (customLeaseAdapter) {
         this.leaseAdapter = customLeaseAdapter;
@@ -415,10 +418,12 @@ export class DotsRuntime {
         this.workerLeaseRepo,
         this.leaseAdapter
       );
+      this.memoryRepo = new MemoryRepository(this.db);
+      this.embeddingRepo = new MemoryEmbeddingRepository(this.db);
+      this.embeddingJobRepo = new EmbeddingJobRepository(this.db);
     }
+    this.eventBus.attachJournal(this.eventJournalRepo, this.logger);
     this.remediationRepo = new RemediationRepository(this.db, this.config.hostSecret);
-    this.embeddingRepo = new MemoryEmbeddingRepository(this.db);
-    this.embeddingJobRepo = new EmbeddingJobRepository(this.db);
 
     if (embeddingOverride && typeof embeddingOverride === 'object') {
       this.embeddingProvider = embeddingOverride;
@@ -444,7 +449,7 @@ export class DotsRuntime {
       this.lifecycleManager = customLifecycleManager;
     } else if (this.embeddingProvider) {
       this.lifecycleManager = new EmbeddingLifecycleManager({
-        db: this.db,
+        ...(this.postgresDb ? { postgresDb: this.postgresDb } : { db: this.db }),
         jobRepo: this.embeddingJobRepo,
         memoryRepo: this.memoryRepo,
         embeddingRepo: this.embeddingRepo,
@@ -774,6 +779,7 @@ export class DotsRuntime {
     }
     if (this.postgresDb) {
       await this.postgresDb.initialize();
+      await this.eventBus.startRemoteRelay();
     }
     this.started = true;
 
@@ -781,13 +787,11 @@ export class DotsRuntime {
 
     const pruneIntervalMs = Math.max(1000, this.config.eventJournalPruneIntervalMs);
     this.eventPruneTimer = setInterval(() => {
-      try {
-        this.pruneEventJournal();
-      } catch (err) {
+      void this.pruneEventJournalAsync().catch((err) => {
         this.logger.warn('runtime', 'event_journal_prune_failed', {
           error: err instanceof Error ? err.message : String(err)
         });
-      }
+      });
     }, pruneIntervalMs);
     this.eventPruneTimer.unref?.();
 
@@ -855,6 +859,8 @@ export class DotsRuntime {
     // 1. Stop persistent scheduler & background orchestrator loops
     await this.scheduler.stop();
     await this.backgroundOrchestrator.stop(5000);
+    await this.eventBus.flushPending();
+    await this.eventBus.stopRemoteRelay();
 
     // 2. Close distributed lease adapter & shared PostgreSQL pool (if configured)
     await this.leaseAdapter.close?.();
@@ -939,25 +945,33 @@ export class DotsRuntime {
       storageBackend: this.config.storageBackend,
       leaseBackend: this.leaseAdapter.backend,
       postgresConfigured: Boolean(this.postgresDb),
-      eventJournal: this.eventJournalRepo.getStats(),
+      eventJournal: this.eventJournalRepo.isPostgres
+        ? { backend: 'postgres', note: 'Use checkHealthAsync() or getEventJournalStatsAsync().' }
+        : this.eventJournalRepo.getStats(),
       eventBus: this.eventBus.getJournalHealth()
     };
   }
 
   public async checkHealthAsync(): Promise<Record<string, unknown>> {
     const base = this.getHealth();
+    const journalStats = await this.eventJournalRepo.getStatsAsync();
     if (!this.postgresDb) {
-      return base;
+      return {
+        ...base,
+        eventJournal: journalStats
+      };
     }
     const pgHealth = await this.postgresDb.checkHealth();
     return {
       ...base,
       status: !this.stopped && pgHealth.connected ? 'ok' : this.stopped ? 'stopped' : 'degraded',
+      eventJournal: journalStats,
+      eventBus: this.eventBus.getJournalHealth(),
       postgres: pgHealth
     };
   }
 
-  // --- Durable Event Journal & Replay (Phase 5D) ---
+  // --- Durable Event Journal & Replay (Phase 5D / 5E.2) ---
 
   public pruneEventJournal(nowMs: number = Date.now()): {
     readonly deletedCount: number;
@@ -971,6 +985,18 @@ export class DotsRuntime {
     });
   }
 
+  public async pruneEventJournalAsync(nowMs: number = Date.now()): Promise<{
+    readonly deletedCount: number;
+    readonly highestPrunedSeq: number;
+  }> {
+    const olderThanIso = new Date(nowMs - this.config.eventJournalRetentionMs).toISOString();
+    return this.eventJournalRepo.pruneAsync({
+      olderThanIso,
+      maxRetainedRows: this.config.eventJournalMaxRows,
+      nowIso: new Date(nowMs).toISOString()
+    });
+  }
+
   public getEventJournalStats(caller: CallerContext): {
     readonly journal: EventJournalStats;
     readonly bus: ReturnType<RuntimeEventBus['getJournalHealth']>;
@@ -978,6 +1004,17 @@ export class DotsRuntime {
     this.requirePermission(caller, 'READ');
     return {
       journal: this.eventJournalRepo.getStats(),
+      bus: this.eventBus.getJournalHealth()
+    };
+  }
+
+  public async getEventJournalStatsAsync(caller: CallerContext): Promise<{
+    readonly journal: EventJournalStats;
+    readonly bus: ReturnType<RuntimeEventBus['getJournalHealth']>;
+  }> {
+    this.requirePermission(caller, 'READ');
+    return {
+      journal: await this.eventJournalRepo.getStatsAsync(),
       bus: this.eventBus.getJournalHealth()
     };
   }
@@ -1002,6 +1039,41 @@ export class DotsRuntime {
 
     const requestedCursor = parseEventCursor(rawLastEventId);
     const cursorCheck = this.eventJournalRepo.checkReplayCursor(requestedCursor);
+    return this.applyReplayCursorDecision(requestedCursor, cursorCheck, onExpiredMode);
+  }
+
+  public async validateEventStreamCursorAsync(
+    caller: CallerContext,
+    rawLastEventId?: string,
+    onExpiredMode: 'error' | 'reset' = 'error'
+  ): Promise<{
+    readonly requestedCursor: number | null;
+    readonly cursorCheck: ReplayCursorCheck | null;
+    readonly catchUpAfterSeq: number;
+  }> {
+    this.requirePermission(caller, 'READ');
+    if (rawLastEventId === undefined) {
+      return {
+        requestedCursor: null,
+        cursorCheck: null,
+        catchUpAfterSeq: 0
+      };
+    }
+
+    const requestedCursor = parseEventCursor(rawLastEventId);
+    const cursorCheck = await this.eventJournalRepo.checkReplayCursorAsync(requestedCursor);
+    return this.applyReplayCursorDecision(requestedCursor, cursorCheck, onExpiredMode);
+  }
+
+  private applyReplayCursorDecision(
+    requestedCursor: number,
+    cursorCheck: ReplayCursorCheck,
+    onExpiredMode: 'error' | 'reset'
+  ): {
+    readonly requestedCursor: number | null;
+    readonly cursorCheck: ReplayCursorCheck | null;
+    readonly catchUpAfterSeq: number;
+  } {
     if (cursorCheck.status === 'UNKNOWN') {
       throw new EventCursorUnknownError(requestedCursor, { ...cursorCheck });
     }
@@ -1088,6 +1160,75 @@ export class DotsRuntime {
       cursorCheck,
       events,
       stats: this.eventJournalRepo.getStats()
+    };
+  }
+
+  public async replayEventJournalAsync(
+    caller: CallerContext,
+    params: {
+      readonly lastEventIdRaw?: string | null;
+      readonly afterSeq?: number;
+      readonly taskId?: string;
+      readonly scheduleId?: string;
+      readonly types?: ReadonlySet<string> | null;
+      readonly limit?: number;
+      readonly onExpired?: 'error' | 'reset';
+    } = {}
+  ): Promise<{
+    readonly replayStatus: 'OK' | 'RESET';
+    readonly afterSeq: number;
+    readonly cursorCheck: ReplayCursorCheck | null;
+    readonly events: PersistedJournalEvent[];
+    readonly stats: EventJournalStats;
+  }> {
+    const verified = this.requirePermission(caller, 'READ');
+    let afterSeq = params.afterSeq ?? 0;
+    let cursorCheck: ReplayCursorCheck | null = null;
+    let replayStatus: 'OK' | 'RESET' = 'OK';
+
+    const cursorToValidate =
+      params.lastEventIdRaw !== undefined && params.lastEventIdRaw !== null
+        ? parseEventCursor(params.lastEventIdRaw)
+        : params.afterSeq !== undefined && params.afterSeq > 0
+          ? params.afterSeq
+          : null;
+
+    if (cursorToValidate !== null) {
+      cursorCheck = await this.eventJournalRepo.checkReplayCursorAsync(cursorToValidate);
+      if (cursorCheck.status === 'UNKNOWN') {
+        throw new EventCursorUnknownError(cursorToValidate, { ...cursorCheck });
+      }
+      if (cursorCheck.status === 'EXPIRED') {
+        if ((params.onExpired ?? 'error') !== 'reset') {
+          throw new EventCursorExpiredError(cursorToValidate, { ...cursorCheck });
+        }
+        replayStatus = 'RESET';
+        afterSeq = cursorCheck.highestPrunedSeq;
+      } else {
+        afterSeq = cursorToValidate;
+      }
+    }
+
+    const events = (
+      await this.eventJournalRepo.listEventsAfterAsync({
+        scope: verified.scope,
+        afterSeq,
+        taskId: params.taskId,
+        scheduleId: params.scheduleId,
+        types: params.types,
+        limit: params.limit
+      })
+    ).map((ev) => ({
+      ...ev,
+      data: scrubPublicData(ev.data) as Record<string, unknown>
+    }));
+
+    return {
+      replayStatus,
+      afterSeq,
+      cursorCheck,
+      events,
+      stats: await this.eventJournalRepo.getStatsAsync()
     };
   }
 
@@ -1276,7 +1417,7 @@ export class DotsRuntime {
     );
     const publicApproval = this.toPublicApproval(updatedApproval);
 
-    this.eventBus.emit({
+    await this.eventBus.emitAsync({
       type: 'approval.decided',
       scope,
       taskId: task.id,
@@ -1509,6 +1650,13 @@ export class DotsRuntime {
     input: CreateRemediationProposalInput
   ): { readonly proposal: RemediationProposal; readonly deduplicated: boolean } {
     return this.memoryRemediation.createProposal(caller, input);
+  }
+
+  public async createRemediationProposalAsync(
+    caller: CallerContext,
+    input: CreateRemediationProposalInput
+  ): Promise<{ readonly proposal: RemediationProposal; readonly deduplicated: boolean }> {
+    return await this.memoryRemediation.createProposalAsync(caller, input);
   }
 
   public getRemediationProposal(

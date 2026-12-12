@@ -296,21 +296,62 @@ export class MemoryRemediationService {
       includeHistorical: false
     });
 
+    return this.formatEvidenceSnapshot({ claims, evidence, associations, verifications, conflicts });
+  }
+
+  public async buildEvidenceSnapshotAsync(scope: ScopeIdentifier, memoryId: string): Promise<{
+    readonly json: string;
+    readonly hash: string;
+    readonly claimIds: readonly string[];
+    readonly evidenceIds: readonly string[];
+  }> {
+    const claims = await this.memoryRepo.getClaimsByMemoryIdAsync(memoryId, scope, { includeInvalidated: false });
+    const evidence = await this.memoryRepo.getEvidenceByMemoryIdAsync(memoryId, scope);
+    const associations = await this.memoryRepo.getClaimEvidenceAssociationsByMemoryIdAsync(memoryId, scope, {
+      includeInvalidated: true
+    });
+    const verifications = [];
+    for (const c of claims) {
+      const list = await this.memoryRepo.getVerificationsByClaimIdAsync(c.id, scope, { includeStale: true });
+      verifications.push(...list);
+    }
+    const conflicts = await this.memoryRepo.listClaimConflictsAsync({
+      scopeType: scope.scopeType,
+      scopeId: scope.scopeId,
+      memoryId,
+      includeHistorical: false
+    });
+
+    return this.formatEvidenceSnapshot({ claims, evidence, associations, verifications, conflicts });
+  }
+
+  private formatEvidenceSnapshot(data: {
+    readonly claims: readonly ReturnType<MemoryRepository['getClaimsByMemoryId']>[number][];
+    readonly evidence: readonly ReturnType<MemoryRepository['getEvidenceByMemoryId']>[number][];
+    readonly associations: readonly ReturnType<MemoryRepository['getClaimEvidenceAssociationsByMemoryId']>[number][];
+    readonly verifications: readonly ReturnType<MemoryRepository['getVerificationsByClaimId']>[number][];
+    readonly conflicts: ReturnType<MemoryRepository['listClaimConflicts']>;
+  }): {
+    readonly json: string;
+    readonly hash: string;
+    readonly claimIds: readonly string[];
+    readonly evidenceIds: readonly string[];
+  } {
     const snapshotObj = {
-      claimIds: claims.map((c) => c.id).sort(),
-      evidence: evidence.map((e) => ({
+      claimIds: data.claims.map((c) => c.id).sort(),
+      evidence: data.evidence.map((e) => ({
         id: e.id,
         relationship: e.relationship,
         snippetHash: e.snippetHash
       })).sort((a, b) => a.id.localeCompare(b.id)),
-      associations: associations.map((a) => ({
+      associations: data.associations.map((a) => ({
         id: a.id,
         claimId: a.claimId,
         evidenceId: a.evidenceId,
         relationship: a.relationship,
         status: a.status
       })).sort((a, b) => a.id.localeCompare(b.id)),
-      verifications: verifications.map((v) => ({
+      verifications: data.verifications.map((v) => ({
         id: v.id,
         claimId: v.claimId,
         evidenceId: v.evidenceId,
@@ -319,7 +360,7 @@ export class MemoryRemediationService {
         confidence: v.confidence,
         status: v.status
       })).sort((a, b) => a.id.localeCompare(b.id)),
-      conflictTypes: conflicts.conflicts
+      conflictTypes: data.conflicts.conflicts
         .map((c) => `${c.claim.id}:${c.conflictType}`)
         .sort()
     };
@@ -381,7 +422,7 @@ export class MemoryRemediationService {
       limit: 25
     });
 
-    const step = this.runProactiveMonitorCore(caller, options, { preloadedReports: pastReports });
+    const step = await this.runProactiveMonitorCoreAsync(caller, options, { preloadedReports: pastReports });
     if (
       options.leaseToken &&
       options.fencingToken !== undefined &&
@@ -400,7 +441,609 @@ export class MemoryRemediationService {
     }
 
     const savedReport = await this.backgroundJobRepo.saveMaintenanceReportAsync(step.reportParams);
-    return step.finalizeWithReport(savedReport);
+    return await step.finalizeWithReport(savedReport);
+  }
+
+  private async runProactiveMonitorCoreAsync(
+    caller: CallerContext,
+    options: ProactiveMonitorOptions,
+    internals: { readonly preloadedReports?: readonly MemoryMaintenanceReport[] }
+  ): Promise<{
+    readonly reportParams: Parameters<BackgroundJobRepository['saveMaintenanceReport']>[0];
+    readonly finalizeWithReport: (report: MemoryMaintenanceReport) => Promise<ProactiveMonitorResult>;
+  }> {
+    const verified = this.verifyCaller(caller, 'READ');
+    const scope: ScopeIdentifier = verified.scope;
+    const policy = this.remediationRepo.getApprovalPolicy(scope.scopeType, scope.scopeId);
+
+    const maxItems = options.maxItems ?? 100;
+    const staleAfterDays = options.staleAfterDays ?? 30;
+    const minConfidence = options.minConfidence ?? 0.6;
+    const minRepeatedFailures = options.minRepeatedFailures ?? 2;
+    const maxFindingsPerScan = options.maxFindingsPerScan ?? policy.maxFindingsPerScan;
+    const maxProposalsPerScan = options.maxProposalsPerScan ?? policy.maxProposalsPerScan;
+    const proposeRemediations = options.proposeRemediations ?? true;
+    const now = options.now ?? new Date();
+    const startWallMs = Date.now();
+    const nowMs = now.getTime();
+    const nowIso = now.toISOString();
+    const currentNowIso = (): string =>
+      new Date(now.getTime() + Math.max(0, Date.now() - startWallMs)).toISOString();
+
+    if (!Number.isInteger(maxItems) || maxItems < 1 || maxItems > 500) {
+      throw new ValidationError('Proactive monitor maxItems must be an integer between 1 and 500.');
+    }
+    if (!Number.isInteger(maxFindingsPerScan) || maxFindingsPerScan < 1 || maxFindingsPerScan > 5000) {
+      throw new ValidationError('Proactive monitor maxFindingsPerScan must be an integer between 1 and 5000.');
+    }
+    if (!Number.isInteger(maxProposalsPerScan) || maxProposalsPerScan < 1 || maxProposalsPerScan > 1000) {
+      throw new ValidationError('Proactive monitor maxProposalsPerScan must be an integer between 1 and 1000.');
+    }
+
+    if (proposeRemediations) {
+      this.verifyCaller(verified, 'WRITE');
+    }
+
+    const trigger = options.trigger ?? (options.scheduleId ? 'SCHEDULED' : 'MANUAL');
+    const scanRun = this.remediationRepo.createScanRun({
+      scheduleId: options.scheduleId ?? null,
+      occurrenceId: options.occurrenceId ?? null,
+      backgroundJobId: options.backgroundJobId ?? null,
+      scopeType: scope.scopeType,
+      scopeId: scope.scopeId,
+      trigger,
+      requestedBy: verified.principalId ?? verified.actor,
+      workerId: options.workerId ?? null,
+      fencingToken: options.fencingToken ?? null,
+      startedAt: nowIso
+    });
+
+    this.appendAudit(verified, 'PROACTIVE_SCAN_STARTED', {
+      scanRunId: scanRun.id,
+      trigger,
+      scheduleId: options.scheduleId ?? null,
+      scopeType: scope.scopeType,
+      scopeId: scope.scopeId
+    });
+    await this.eventBus?.emitAsync({
+      type: 'scan.started',
+      scope,
+      scheduleId: options.scheduleId ?? undefined,
+      data: {
+        scanRunId: scanRun.id,
+        trigger,
+        scheduleId: options.scheduleId ?? null,
+        startedAt: nowIso
+      }
+    });
+
+    const assertScanLeaseIfAny = async (): Promise<void> => {
+      if (
+        options.leaseToken &&
+        options.fencingToken !== undefined &&
+        options.fencingToken !== null &&
+        options.workerId &&
+        options.leaseResourceId
+      ) {
+        await this.leaseAdapter.assertValidLease({
+          resourceType: 'MAINTENANCE_SWEEP',
+          resourceId: options.leaseResourceId,
+          workerId: options.workerId,
+          leaseToken: options.leaseToken,
+          fencingToken: options.fencingToken,
+          nowIso: currentNowIso()
+        });
+      }
+    };
+
+    try {
+      await assertScanLeaseIfAny();
+
+      const activeMemories: Memory[] = [];
+      if (options.memoryIds && options.memoryIds.length > 0) {
+        for (const id of options.memoryIds.slice(0, maxItems)) {
+          const m = await this.memoryService.getMemoryByIdAsync(verified, id);
+          if (m && m.status === 'ACTIVE') {
+            activeMemories.push(m);
+          }
+        }
+      } else {
+        activeMemories.push(
+          ...(await this.memoryService.listMemoriesAsync(verified, { status: 'ACTIVE', limit: maxItems }))
+        );
+      }
+
+      const currentVerifs = await this.memoryRepo.listClaimVerificationsAsync({
+        scopeType: scope.scopeType,
+        scopeId: scope.scopeId,
+        status: 'CURRENT'
+      });
+      const allVerifsWithStale = await this.memoryRepo.listClaimVerificationsAsync({
+        scopeType: scope.scopeType,
+        scopeId: scope.scopeId,
+        includeStale: true
+      });
+      const pastReports = internals.preloadedReports ?? await this.backgroundJobRepo.listMaintenanceReportsAsync({
+        scopeType: scope.scopeType,
+        scopeId: scope.scopeId,
+        limit: 25
+      });
+
+      const failureCountByMemoryId = new Map<string, number>();
+      for (const r of pastReports) {
+        for (const f of r.findings) {
+          if (f.category === 'VERIFICATION_FAILED' && f.memoryId) {
+            failureCountByMemoryId.set(f.memoryId, (failureCountByMemoryId.get(f.memoryId) ?? 0) + 1);
+          }
+        }
+      }
+
+      const activeConflicts = await this.memoryRepo.listClaimConflictsAsync({
+        scopeType: scope.scopeType,
+        scopeId: scope.scopeId,
+        includeHistorical: false,
+        limit: maxItems
+      });
+      const conflictsByMemoryId = new Map<string, typeof activeConflicts.conflicts[number][]>();
+      for (const c of activeConflicts.conflicts) {
+        for (const origin of c.memories) {
+          const list = conflictsByMemoryId.get(origin.memoryId) ?? [];
+          list.push(c);
+          conflictsByMemoryId.set(origin.memoryId, list);
+        }
+      }
+
+      const maintenanceFindings: MemoryMaintenanceFinding[] = [];
+      const scanFindings: ProactiveScanFindingRecord[] = [];
+      const findingsByCategory: Record<string, number> = {};
+      const recommendations = new Set<string>();
+      const createdProposals: RemediationProposal[] = [];
+      const errors: string[] = [];
+      let deduplicatedCount = 0;
+      let staleDetected = 0;
+      let inconsistenciesDetected = 0;
+      const conflictsDetected = activeConflicts.conflicts.length;
+      const conflictsByType: Record<string, number> = {};
+      for (const c of activeConflicts.conflicts) {
+        conflictsByType[c.conflictType] = (conflictsByType[c.conflictType] ?? 0) + 1;
+      }
+
+      const queueCandidate = async (candidate: {
+        readonly memory: Memory;
+        readonly findingType: RemediationFindingType;
+        readonly actionType: RemediationActionType;
+        readonly severity: 'INFO' | 'LOW' | 'MEDIUM' | 'HIGH';
+        readonly reason: string;
+        readonly claimId?: string | null;
+        readonly evidenceId?: string | null;
+        readonly dedupKey: string;
+        readonly actionPayload?: RemediationActionPayload;
+      }): Promise<void> => {
+        if (scanFindings.length >= maxFindingsPerScan) {
+          return;
+        }
+
+        findingsByCategory[candidate.findingType] = (findingsByCategory[candidate.findingType] ?? 0) + 1;
+
+        maintenanceFindings.push({
+          category:
+            candidate.findingType === 'STALE_MEMORY'
+              ? 'STALE_MEMORY'
+              : candidate.findingType === 'CONFLICTING_CLAIMS'
+                ? 'CONFLICT'
+                : candidate.findingType === 'REPEATED_VERIFICATION_FAILURES'
+                  ? 'VERIFICATION_FAILED'
+                  : 'INCONSISTENCY',
+          severity: candidate.severity,
+          memoryId: candidate.memory.id,
+          ...(candidate.claimId ? { claimId: candidate.claimId } : {}),
+          ...(candidate.evidenceId ? { evidenceId: candidate.evidenceId } : {}),
+          message: candidate.reason,
+          details: {
+            findingType: candidate.findingType,
+            recommendedAction: candidate.actionType,
+            scopeType: scope.scopeType,
+            scopeId: scope.scopeId,
+            scanRunId: scanRun.id,
+            detectedAt: nowIso
+          }
+        });
+
+        let proposalId: string | null = null;
+        let deduplicated = false;
+
+        if (proposeRemediations) {
+          if (createdProposals.length >= maxProposalsPerScan) {
+            scanFindings.push({
+              memoryId: candidate.memory.id,
+              findingType: candidate.findingType,
+              actionType: candidate.actionType,
+              severity: candidate.severity,
+              reason: candidate.reason,
+              claimId: candidate.claimId ?? null,
+              evidenceId: candidate.evidenceId ?? null,
+              detectedAt: nowIso,
+              proposalId: null,
+              deduplicated: false
+            });
+            return;
+          }
+
+          try {
+            await assertScanLeaseIfAny();
+            const result = await this.createProposalInternalAsync(verified, candidate.memory, {
+              targetMemoryId: candidate.memory.id,
+              findingType: candidate.findingType,
+              actionType: candidate.actionType,
+              severity: candidate.severity,
+              reason: candidate.reason,
+              claimId: candidate.claimId ?? null,
+              evidenceId: candidate.evidenceId ?? null,
+              scheduleId: options.scheduleId ?? null,
+              scanRunId: scanRun.id,
+              dedupKey: candidate.dedupKey,
+              actionPayload: candidate.actionPayload
+            }, now, { enforceMaxPendingLimit: true });
+
+            proposalId = result.proposal.id;
+            deduplicated = result.deduplicated;
+            if (result.deduplicated) {
+              deduplicatedCount += 1;
+            } else {
+              createdProposals.push(result.proposal);
+            }
+          } catch (propErr) {
+            if (propErr instanceof LeaseFencingError || (propErr instanceof Error && propErr.name === 'LeaseLostError')) {
+              throw propErr;
+            }
+            const errMsg = defaultSecretScrubber.scrub(propErr instanceof Error ? propErr.message : String(propErr));
+            errors.push(`proposal(${candidate.memory.id}/${candidate.findingType}): ${errMsg}`);
+          }
+        }
+
+        scanFindings.push({
+          memoryId: candidate.memory.id,
+          findingType: candidate.findingType,
+          actionType: candidate.actionType,
+          severity: candidate.severity,
+          reason: candidate.reason,
+          claimId: candidate.claimId ?? null,
+          evidenceId: candidate.evidenceId ?? null,
+          detectedAt: nowIso,
+          proposalId,
+          deduplicated
+        });
+      };
+
+      for (const memory of activeMemories) {
+        if (scanFindings.length >= maxFindingsPerScan) {
+          break;
+        }
+        await assertScanLeaseIfAny();
+        try {
+          const claims = await this.memoryRepo.getClaimsByMemoryIdAsync(memory.id, scope);
+          const claimIds = new Set(claims.map((c) => c.id));
+          const assocsAll = await this.memoryRepo.getClaimEvidenceAssociationsByMemoryIdAsync(memory.id, scope, {
+            includeInvalidated: true
+          });
+          const activeAssocs = assocsAll.filter((a) => a.status === 'ACTIVE');
+          const invalidatedAssocs = assocsAll.filter((a) => a.status === 'INVALIDATED');
+          const memCurrentVerifs = currentVerifs.filter((v) => claimIds.has(v.claimId));
+          const memStaleVerifs = allVerifsWithStale.filter((v) => v.status === 'STALE' && claimIds.has(v.claimId));
+
+          const memConflicts = conflictsByMemoryId.get(memory.id) ?? [];
+          for (const conflict of memConflicts) {
+            await queueCandidate({
+              memory,
+              findingType: 'CONFLICTING_CLAIMS',
+              actionType: 'REQUEST_HUMAN_REVIEW',
+              severity: conflict.conflictType === 'VERIFIED_CONTRADICTION' || conflict.conflictType === 'EXPLICIT_CONTRADICTION'
+                ? 'HIGH'
+                : 'MEDIUM',
+              reason: `Active conflict (${conflict.conflictType}) affects claim '${conflict.claim.id}' on memory '${memory.id}'.`,
+              claimId: conflict.claim.id,
+              dedupKey: `conflict:${conflict.claim.id}:${conflict.conflictType}`
+            });
+            recommendations.add(`Human review requested for conflict '${conflict.claim.id}' on memory '${memory.id}'.`);
+          }
+
+          const verifByPair = new Map<string, (typeof memCurrentVerifs)[number]>();
+          for (const v of memCurrentVerifs) {
+            verifByPair.set(`${v.claimId}:${v.evidenceId}`, v);
+          }
+          const downgradedSupportAssoc = activeAssocs.find((a) => {
+            if (a.relationship !== 'SUPPORTS') {
+              return false;
+            }
+            const v = verifByPair.get(`${a.claimId}:${a.evidenceId}`);
+            return Boolean(
+              v &&
+              (v.proposedRelationship === 'CONTRADICTS' ||
+                v.proposedRelationship === 'LIMITATION' ||
+                v.proposedRelationship === 'INSUFFICIENT' ||
+                v.verificationOutcome === 'INSUFFICIENT')
+            );
+          });
+          const fallbackUnsupported =
+            !downgradedSupportAssoc && memConflicts.length === 0
+              ? memCurrentVerifs.find((v) => v.proposedRelationship === 'CONTRADICTS')
+              : undefined;
+          const firstUnsupported = downgradedSupportAssoc
+            ? verifByPair.get(`${downgradedSupportAssoc.claimId}:${downgradedSupportAssoc.evidenceId}`)!
+            : fallbackUnsupported;
+          if (firstUnsupported) {
+            await queueCandidate({
+              memory,
+              findingType: 'EVIDENCE_UNSUPPORTED',
+              actionType: 'REQUEST_HUMAN_REVIEW',
+              severity: 'HIGH',
+              reason: `Verification indicates evidence '${firstUnsupported.evidenceId}' no longer supports claim '${firstUnsupported.claimId}' (proposedRelationship=${firstUnsupported.proposedRelationship}, outcome=${firstUnsupported.verificationOutcome}).`,
+              claimId: firstUnsupported.claimId,
+              evidenceId: firstUnsupported.evidenceId,
+              dedupKey: `unsupported:${firstUnsupported.claimId}:${firstUnsupported.evidenceId}`
+            });
+          }
+
+          if (memStaleVerifs.length > 0 || (invalidatedAssocs.length > 0 && activeAssocs.length === 0)) {
+            inconsistenciesDetected += 1;
+            const sampleVerif = memStaleVerifs[0];
+            await queueCandidate({
+              memory,
+              findingType: 'INVALIDATED_VERIFICATION',
+              actionType: 'REVERIFY_MEMORY',
+              severity: 'MEDIUM',
+              reason: memStaleVerifs.length > 0
+                ? `Memory '${memory.id}' has ${memStaleVerifs.length} invalidated/stale verification record(s).`
+                : `Memory '${memory.id}' has invalidated claim-evidence associations requiring re-verification.`,
+              claimId: sampleVerif?.claimId ?? null,
+              evidenceId: sampleVerif?.evidenceId ?? null,
+              dedupKey: `invalidated:${memory.id}:v${memory.version}`
+            });
+          }
+
+          const unresolvedVerifs = memCurrentVerifs.filter(
+            (v) => v.verificationOutcome === 'AMBIGUOUS' || v.verificationOutcome === 'INSUFFICIENT'
+          );
+          const recordedFailures = failureCountByMemoryId.get(memory.id) ?? 0;
+          const totalFailureSignals = recordedFailures + unresolvedVerifs.length;
+          if (totalFailureSignals >= minRepeatedFailures) {
+            await queueCandidate({
+              memory,
+              findingType: 'REPEATED_VERIFICATION_FAILURES',
+              actionType: 'REQUEST_HUMAN_REVIEW',
+              severity: 'MEDIUM',
+              reason: `Memory '${memory.id}' has ${totalFailureSignals} repeated verification failure/unresolved signals.`,
+              claimId: unresolvedVerifs[0]?.claimId ?? null,
+              dedupKey: `repeated-fail:${memory.id}:v${memory.version}`
+            });
+          }
+
+          const lowConfVerifs = memCurrentVerifs.filter(
+            (v) =>
+              v.verificationOutcome === 'INSUFFICIENT' ||
+              (v.confidence !== null && v.confidence < minConfidence)
+          );
+          if (lowConfVerifs.length > 0) {
+            const sample = lowConfVerifs[0]!;
+            await queueCandidate({
+              memory,
+              findingType: 'LOW_CONFIDENCE',
+              actionType: 'REVERIFY_MEMORY',
+              severity: 'MEDIUM',
+              reason: sample.confidence !== null && sample.confidence < minConfidence
+                ? `Memory '${memory.id}' verification confidence (${sample.confidence}) is below threshold (${minConfidence}).`
+                : `Memory '${memory.id}' has insufficient structured verification support.`,
+              claimId: sample.claimId,
+              evidenceId: sample.evidenceId,
+              dedupKey: `low-conf:${memory.id}:v${memory.version}`
+            });
+          }
+
+          const currentPairKeys = new Set(memCurrentVerifs.map((v) => `${v.claimId}:${v.evidenceId}`));
+          const unverifiedAssocs = activeAssocs.filter((a) => !currentPairKeys.has(`${a.claimId}:${a.evidenceId}`));
+          if (unverifiedAssocs.length > 0) {
+            const firstUnverified = unverifiedAssocs[0]!;
+            await queueCandidate({
+              memory,
+              findingType: 'REVERIFICATION_REQUIRED',
+              actionType: 'REVERIFY_MEMORY',
+              severity: 'LOW',
+              reason: `Memory '${memory.id}' has ${unverifiedAssocs.length} unverified claim-evidence pair(s).`,
+              claimId: firstUnverified.claimId,
+              evidenceId: firstUnverified.evidenceId,
+              dedupKey: `reverify:${memory.id}:v${memory.version}`,
+              actionPayload: {
+                claimIds: Array.from(new Set(unverifiedAssocs.map((a) => a.claimId))),
+                evidenceIds: Array.from(new Set(unverifiedAssocs.map((a) => a.evidenceId)))
+              }
+            });
+          }
+
+          if (options.includeStale ?? true) {
+            const lastTouchIso = memory.lastAccessedAt ?? memory.updatedAt;
+            const lastTouchMs = new Date(lastTouchIso).getTime();
+            const ageMs = Number.isFinite(lastTouchMs) ? Math.max(0, nowMs - lastTouchMs) : 0;
+            const ageDays = Math.floor(ageMs / 86_400_000);
+            if (ageMs >= staleAfterDays * 86_400_000) {
+              staleDetected += 1;
+              await queueCandidate({
+                memory,
+                findingType: 'STALE_MEMORY',
+                actionType: 'MARK_POTENTIALLY_STALE',
+                severity: 'LOW',
+                reason: `Memory '${memory.id}' has not been updated or accessed in ${ageDays} day(s) (>= ${staleAfterDays}); age suggests review without assuming falsity.`,
+                dedupKey: `stale:${memory.id}:v${memory.version}`,
+                actionPayload: {
+                  staleReason: `Age ${ageDays}d exceeded ${staleAfterDays}d staleness review threshold.`
+                }
+              });
+              recommendations.add(`Review potentially stale memory '${memory.id}' (never treated as automatically false).`);
+            }
+          }
+        } catch (memErr) {
+          if (memErr instanceof LeaseFencingError || (memErr instanceof Error && memErr.name === 'LeaseLostError')) {
+            throw memErr;
+          }
+          const errMsg = defaultSecretScrubber.scrub(memErr instanceof Error ? memErr.message : String(memErr));
+          errors.push(`memory(${memory.id}): ${errMsg}`);
+        }
+      }
+
+      await assertScanLeaseIfAny();
+
+      const summary: MemoryMaintenanceReportSummary = {
+        totalActiveMemoriesScanned: activeMemories.length,
+        verifiedPairsCount: 0,
+        failedVerificationsCount: 0,
+        staleMemoriesDetected: staleDetected,
+        inconsistenciesDetected,
+        activeConflictsDetected: conflictsDetected,
+        conflictsByType,
+        retriedVerificationsCount: 0,
+        autoMutatedCount: 0,
+        pendingApprovalActionsCount: createdProposals.length
+      };
+
+      const completedIso = currentNowIso();
+      const reportParams: Parameters<BackgroundJobRepository['saveMaintenanceReport']>[0] = {
+        jobId: options.backgroundJobId ?? null,
+        scheduleId: options.scheduleId ?? null,
+        scopeType: scope.scopeType,
+        scopeId: scope.scopeId,
+        requestedBy: verified.principalId ?? verified.actor,
+        operations: ['DETECT_STALE', 'CONSISTENCY_CHECK', 'MONITOR_CONFLICTS', 'VERIFY_MEMORIES'],
+        status: errors.length > 0 ? 'PARTIAL' : createdProposals.length > 0 ? 'AWAITING_APPROVAL' : 'COMPLETED',
+        summary,
+        findings: maintenanceFindings,
+        recommendations: Array.from(recommendations),
+        createdAt: completedIso
+      };
+
+      const finalizeWithReport = async (report: MemoryMaintenanceReport): Promise<ProactiveMonitorResult> => {
+        const finalizedRun = this.remediationRepo.finalizeScanRun({
+          scanRunId: scanRun.id,
+          status: errors.length > 0 ? 'PARTIAL' : 'COMPLETED',
+          scannedMemoriesCount: activeMemories.length,
+          findingsCount: scanFindings.length,
+          findingsByCategory,
+          proposalsCreatedCount: createdProposals.length,
+          proposalsDeduplicatedCount: deduplicatedCount,
+          partialFailureCount: errors.length,
+          errors,
+          findings: scanFindings,
+          reportId: report.id,
+          completedAt: completedIso,
+          durationMs: Math.max(0, Date.now() - startWallMs)
+        });
+
+        this.appendAudit(verified, 'PROACTIVE_SCAN_COMPLETED', {
+          scanRunId: finalizedRun.id,
+          scheduleId: options.scheduleId ?? null,
+          status: finalizedRun.status,
+          findingsCount: finalizedRun.findingsCount,
+          proposalsCreatedCount: finalizedRun.proposalsCreatedCount,
+          proposalsDeduplicatedCount: finalizedRun.proposalsDeduplicatedCount,
+          partialFailureCount: finalizedRun.partialFailureCount,
+          durationMs: finalizedRun.durationMs,
+          scopeType: scope.scopeType,
+          scopeId: scope.scopeId
+        });
+
+        await this.eventBus?.emitAsync({
+          type: 'scan.completed',
+          scope,
+          scheduleId: options.scheduleId ?? undefined,
+          data: {
+            scanRunId: finalizedRun.id,
+            scheduleId: options.scheduleId ?? null,
+            status: finalizedRun.status,
+            scannedMemoriesCount: finalizedRun.scannedMemoriesCount,
+            findingsCount: finalizedRun.findingsCount,
+            findingsByCategory: finalizedRun.findingsByCategory,
+            proposalsCreatedCount: finalizedRun.proposalsCreatedCount,
+            proposalsDeduplicatedCount: finalizedRun.proposalsDeduplicatedCount,
+            partialFailureCount: finalizedRun.partialFailureCount,
+            durationMs: finalizedRun.durationMs
+          }
+        });
+
+        return {
+          scanRun: finalizedRun,
+          scannedMemoriesCount: activeMemories.length,
+          findingsCount: scanFindings.length,
+          createdProposals,
+          deduplicatedCount,
+          report
+        };
+      };
+
+      return {
+        reportParams,
+        finalizeWithReport
+      };
+    } catch (scanErr) {
+      const errMsg = defaultSecretScrubber.scrub(scanErr instanceof Error ? scanErr.message : String(scanErr));
+      const completedIso = currentNowIso();
+      const isLeaseLoss = scanErr instanceof LeaseFencingError || (scanErr instanceof Error && scanErr.name === 'LeaseLostError');
+
+      if (isLeaseLoss) {
+        this.appendAudit(verified, 'WORKER_LEASE_FENCING_REJECTED', {
+          scanRunId: scanRun.id,
+          scheduleId: options.scheduleId ?? null,
+          workerId: options.workerId ?? null,
+          fencingToken: options.fencingToken ?? null,
+          scopeType: scope.scopeType,
+          scopeId: scope.scopeId,
+          reason: errMsg
+        });
+        await this.eventBus?.emitAsync({
+          type: 'worker.lease_lost',
+          scope,
+          scheduleId: options.scheduleId ?? undefined,
+          data: {
+            scanRunId: scanRun.id,
+            workerId: options.workerId ?? null,
+            fencingToken: options.fencingToken ?? null,
+            reason: errMsg
+          }
+        });
+      } else {
+        this.remediationRepo.finalizeScanRun({
+          scanRunId: scanRun.id,
+          status: 'FAILED',
+          scannedMemoriesCount: 0,
+          findingsCount: 0,
+          findingsByCategory: {},
+          proposalsCreatedCount: 0,
+          proposalsDeduplicatedCount: 0,
+          partialFailureCount: 1,
+          errors: [errMsg],
+          findings: [],
+          reportId: null,
+          completedAt: completedIso,
+          durationMs: Math.max(0, Date.now() - startWallMs)
+        });
+        this.appendAudit(verified, 'PROACTIVE_SCAN_FAILED', {
+          scanRunId: scanRun.id,
+          scheduleId: options.scheduleId ?? null,
+          scopeType: scope.scopeType,
+          scopeId: scope.scopeId,
+          error: errMsg
+        });
+        await this.eventBus?.emitAsync({
+          type: 'scan.failed',
+          scope,
+          scheduleId: options.scheduleId ?? undefined,
+          data: {
+            scanRunId: scanRun.id,
+            scheduleId: options.scheduleId ?? null,
+            error: errMsg
+          }
+        });
+      }
+
+      throw scanErr;
+    }
   }
 
   private runProactiveMonitorCore(
@@ -1016,6 +1659,45 @@ export class MemoryRemediationService {
   /**
    * Explicitly creates an approval-backed remediation proposal for a scoped memory.
    */
+  public async createProposalAsync(
+    caller: CallerContext,
+    input: CreateRemediationProposalInput,
+    now: Date = new Date()
+  ): Promise<{ readonly proposal: RemediationProposal; readonly deduplicated: boolean }> {
+    const verified = this.verifyCaller(caller, 'WRITE');
+
+    if (!input || typeof input !== 'object') {
+      throw new ValidationError('CreateRemediationProposalInput must be an object.');
+    }
+    if (!input.targetMemoryId || typeof input.targetMemoryId !== 'string' || input.targetMemoryId.trim() === '') {
+      throw new ValidationError('targetMemoryId must be a non-empty string.');
+    }
+    if (!VALID_FINDING_TYPES.has(input.findingType)) {
+      throw new ValidationError(`Invalid remediation findingType '${String(input.findingType)}'.`);
+    }
+    if (!VALID_ACTION_TYPES.has(input.actionType)) {
+      throw new ValidationError(`Invalid remediation actionType '${String(input.actionType)}'.`);
+    }
+    if (!input.reason || typeof input.reason !== 'string' || input.reason.trim() === '') {
+      throw new ValidationError('Remediation reason must be non-empty.');
+    }
+    if (
+      (input.actionType === 'PROPOSE_CORRECTION' || input.actionType === 'PROPOSE_SUPERSEDE') &&
+      (!input.actionPayload?.proposedContent || input.actionPayload.proposedContent.trim() === '')
+    ) {
+      throw new ValidationError(
+        `Action '${input.actionType}' requires non-empty actionPayload.proposedContent.`
+      );
+    }
+
+    const memory = await this.memoryService.getMemoryByIdAsync(verified, input.targetMemoryId.trim());
+    if (!memory) {
+      throw new RemediationNotFoundError(input.targetMemoryId);
+    }
+
+    return this.createProposalInternalAsync(verified, memory, input, now);
+  }
+
   public createProposal(
     caller: CallerContext,
     input: CreateRemediationProposalInput,
@@ -1145,6 +1827,114 @@ export class MemoryRemediationService {
         }
       });
       this.eventBus?.emit({
+        type: 'remediation.awaiting_approval',
+        scope: { scopeType: proposal.scopeType, scopeId: proposal.scopeId },
+        scheduleId: proposal.scheduleId ?? undefined,
+        data: {
+          proposalId: proposal.id,
+          findingType: proposal.findingType,
+          actionType: proposal.actionType,
+          targetMemoryId: proposal.targetMemoryId,
+          severity: proposal.severity,
+          reason: proposal.reason,
+          expiresAt: proposal.expiresAt
+        }
+      });
+      this.emitProposalUpdated(proposal);
+    }
+
+    return { proposal, deduplicated };
+  }
+
+  private async createProposalInternalAsync(
+    verifiedCaller: CallerContext,
+    memory: Memory,
+    input: CreateRemediationProposalInput & { readonly scanRunId?: string | null },
+    now: Date,
+    internalOpts: { readonly enforceMaxPendingLimit?: boolean } = {}
+  ): Promise<{ readonly proposal: RemediationProposal; readonly deduplicated: boolean }> {
+    const nowIso = now.toISOString();
+    const policy = this.remediationRepo.getApprovalPolicy(verifiedCaller.scope.scopeType, verifiedCaller.scope.scopeId);
+    const expiresInMs = input.expiresInMs ?? policy.approvalExpirationMs;
+    if (!Number.isInteger(expiresInMs) || expiresInMs < 100 || expiresInMs > 90 * 24 * 60 * 60_000) {
+      throw new ValidationError('expiresInMs must be an integer between 100 and 7776000000.');
+    }
+    const maxRetries = input.maxRetries ?? 2;
+    if (!Number.isInteger(maxRetries) || maxRetries < 0 || maxRetries > 10) {
+      throw new ValidationError('maxRetries must be an integer between 0 and 10.');
+    }
+
+    const snapshot = await this.buildEvidenceSnapshotAsync(verifiedCaller.scope, memory.id);
+    const dedupKey = input.dedupKey?.trim() || `${input.findingType}:${memory.id}:v${memory.version}`;
+    const expiresAt = new Date(now.getTime() + expiresInMs).toISOString();
+    const contentHash = sha256Hex(memory.content);
+
+    const { proposal, deduplicated } = this.remediationRepo.createProposal({
+      id: input.id,
+      scopeType: verifiedCaller.scope.scopeType,
+      scopeId: verifiedCaller.scope.scopeId,
+      findingType: input.findingType,
+      actionType: input.actionType,
+      targetMemoryId: memory.id,
+      targetKey: memory.key,
+      targetStatusAtProposal: memory.status,
+      targetVersion: memory.version,
+      targetContentHash: contentHash,
+      claimId: input.claimId ?? null,
+      evidenceId: input.evidenceId ?? null,
+      reportId: input.reportId ?? null,
+      scheduleId: input.scheduleId ?? null,
+      scanRunId: input.scanRunId ?? null,
+      dedupKey,
+      reason: defaultSecretScrubber.scrub(input.reason.trim()),
+      severity: input.severity ?? 'MEDIUM',
+      actionPayload: input.actionPayload ?? {},
+      evidenceSnapshotJson: snapshot.json,
+      evidenceSnapshotHash: snapshot.hash,
+      requiresApproval: true,
+      createdBy: verifiedCaller.actor,
+      ownerPrincipalId: verifiedCaller.principalId ?? verifiedCaller.actor,
+      maxRetries,
+      expiresAt,
+      ...(internalOpts.enforceMaxPendingLimit !== false ? { maxPendingProposals: policy.maxPendingProposals } : {}),
+      nowIso
+    });
+
+    if (!deduplicated) {
+      this.appendAudit(verifiedCaller, 'MEMORY_REMEDIATION_DETECTED', {
+        proposalId: proposal.id,
+        findingType: proposal.findingType,
+        targetMemoryId: proposal.targetMemoryId,
+        scanRunId: proposal.scanRunId,
+        scopeType: proposal.scopeType,
+        scopeId: proposal.scopeId
+      });
+      this.appendAudit(verifiedCaller, 'MEMORY_REMEDIATION_PROPOSED', {
+        proposalId: proposal.id,
+        actionType: proposal.actionType,
+        targetMemoryId: proposal.targetMemoryId,
+        targetVersion: proposal.targetVersion,
+        proposalDigest: proposal.proposalDigest,
+        scanRunId: proposal.scanRunId,
+        scopeType: proposal.scopeType,
+        scopeId: proposal.scopeId
+      });
+      await this.eventBus?.emitAsync({
+        type: 'remediation.proposed',
+        scope: { scopeType: proposal.scopeType, scopeId: proposal.scopeId },
+        scheduleId: proposal.scheduleId ?? undefined,
+        data: {
+          proposalId: proposal.id,
+          findingType: proposal.findingType,
+          actionType: proposal.actionType,
+          targetMemoryId: proposal.targetMemoryId,
+          severity: proposal.severity,
+          scanRunId: proposal.scanRunId,
+          status: proposal.status,
+          expiresAt: proposal.expiresAt
+        }
+      });
+      await this.eventBus?.emitAsync({
         type: 'remediation.awaiting_approval',
         scope: { scopeType: proposal.scopeType, scopeId: proposal.scopeId },
         scheduleId: proposal.scheduleId ?? undefined,
@@ -2439,7 +3229,7 @@ export class MemoryRemediationService {
       }
 
       // 2. Revalidate live target memory state immediately prior to execution
-      const currentMemory = this.memoryRepo.getMemoryById(proposal.targetMemoryId, scope);
+      const currentMemory = await this.memoryRepo.getMemoryByIdAsync(proposal.targetMemoryId, scope);
       if (!currentMemory) {
         throw new NonRetryableRemediationError(
           'STALE_TARGET',
@@ -2458,7 +3248,7 @@ export class MemoryRemediationService {
       }
 
       // 3. Revalidate live evidence & conflict snapshot immediately prior to execution
-      const liveSnapshot = this.buildEvidenceSnapshot(scope, currentMemory.id);
+      const liveSnapshot = await this.buildEvidenceSnapshotAsync(scope, currentMemory.id);
       if (liveSnapshot.hash !== proposal.evidenceSnapshotHash) {
         throw new NonRetryableRemediationError(
           'STALE_EVIDENCE',
@@ -2471,15 +3261,15 @@ export class MemoryRemediationService {
       if (proposal.actionType === 'REVERIFY_MEMORY') {
         executionResult = await this.executeReverifyAction(proposal, currentMemory, options.agentCaller);
       } else if (proposal.actionType === 'MARK_POTENTIALLY_STALE') {
-        executionResult = this.executeMarkPotentiallyStale(proposal, currentMemory, approval, nowIso);
+        executionResult = await this.executeMarkPotentiallyStaleAsync(proposal, currentMemory, approval, nowIso);
       } else if (proposal.actionType === 'PROPOSE_CORRECTION') {
-        executionResult = this.executeCorrectionAction(proposal, currentMemory, approval, nowIso);
+        executionResult = await this.executeCorrectionActionAsync(proposal, currentMemory, approval, nowIso);
       } else if (proposal.actionType === 'PROPOSE_SUPERSEDE') {
-        executionResult = this.executeSupersedeAction(proposal, currentMemory, approval, nowIso);
+        executionResult = await this.executeSupersedeActionAsync(proposal, currentMemory, approval, nowIso);
       } else if (proposal.actionType === 'PROPOSE_ARCHIVE') {
-        executionResult = this.executeArchiveAction(proposal, currentMemory, approval, nowIso);
+        executionResult = await this.executeArchiveActionAsync(proposal, currentMemory, approval, nowIso);
       } else {
-        executionResult = this.executeHumanReviewAck(proposal, currentMemory, approval, nowIso);
+        executionResult = await this.executeHumanReviewAckAsync(proposal, currentMemory, approval, nowIso);
       }
 
       // 5. Fence check right before marking COMPLETED & consuming approval grant
@@ -2637,7 +3427,7 @@ export class MemoryRemediationService {
 
     const scope: ScopeIdentifier = { scopeType: proposal.scopeType, scopeId: proposal.scopeId };
     const agentCaller = providedAgentCaller ?? (await this.createScopedAgentCallerAsync(scope, `remed-${proposal.id}`));
-    const assocs = this.memoryRepo.getClaimEvidenceAssociationsByMemoryId(targetMemory.id, scope);
+    const assocs = await this.memoryRepo.getClaimEvidenceAssociationsByMemoryIdAsync(targetMemory.id, scope);
     if (assocs.length === 0) {
       return { verifiedPairs: 0, message: 'No active claim-evidence associations remaining to re-verify.' };
     }
@@ -2839,6 +3629,191 @@ export class MemoryRemediationService {
     });
 
     const updated = this.memoryService.updateMemory(sysCaller, targetMemory.id, {
+      metadata: {
+        ...existingMeta,
+        humanReviewResolution: {
+          proposalId: proposal.id,
+          approvalId: approval.id,
+          reviewedBy: approval.decidedBy,
+          reviewedAt: nowIso,
+          reason: approval.reason ?? proposal.reason
+        }
+      }
+    });
+
+    return {
+      memoryId: updated.id,
+      reviewedBy: approval.decidedBy,
+      reviewedAt: nowIso
+    };
+  }
+
+  private async executeMarkPotentiallyStaleAsync(
+    proposal: RemediationProposal,
+    targetMemory: Memory,
+    approval: RemediationApprovalRecord,
+    nowIso: string
+  ): Promise<Record<string, unknown>> {
+    const scope: ScopeIdentifier = { scopeType: proposal.scopeType, scopeId: proposal.scopeId };
+    const existingMeta = safeParseObj(targetMemory.metadataJson);
+    const sysCaller = this.hostAuthority.authorizeSystem({
+      scope,
+      principalId: approval.decidedBy
+    });
+
+    const updated = await this.memoryService.updateMemoryAsync(sysCaller, targetMemory.id, {
+      metadata: {
+        ...existingMeta,
+        remediationFlags: {
+          potentiallyStale: true,
+          flaggedAt: nowIso,
+          proposalId: proposal.id,
+          approvalId: approval.id,
+          approvedBy: approval.decidedBy,
+          reason: proposal.actionPayload.staleReason ?? proposal.reason
+        }
+      }
+    });
+
+    return {
+      memoryId: updated.id,
+      version: updated.version,
+      markedPotentiallyStale: true
+    };
+  }
+
+  private async executeCorrectionActionAsync(
+    proposal: RemediationProposal,
+    targetMemory: Memory,
+    approval: RemediationApprovalRecord,
+    nowIso: string
+  ): Promise<Record<string, unknown>> {
+    const nextContent = proposal.actionPayload.proposedContent?.trim();
+    if (!nextContent) {
+      throw new NonRetryableRemediationError('VALIDATION', 'PROPOSE_CORRECTION requires actionPayload.proposedContent.');
+    }
+
+    const scope: ScopeIdentifier = { scopeType: proposal.scopeType, scopeId: proposal.scopeId };
+    const existingMeta = safeParseObj(targetMemory.metadataJson);
+    const sysCaller = this.hostAuthority.authorizeSystem({
+      scope,
+      principalId: approval.decidedBy
+    });
+
+    const updated = await this.memoryService.updateMemoryAsync(sysCaller, targetMemory.id, {
+      content: nextContent,
+      ...(proposal.actionPayload.proposedCategory ? { category: proposal.actionPayload.proposedCategory } : {}),
+      ...(proposal.actionPayload.proposedPriority !== undefined ? { priority: proposal.actionPayload.proposedPriority } : {}),
+      ...(proposal.actionPayload.proposedTags ? { tags: [...proposal.actionPayload.proposedTags] } : {}),
+      metadata: {
+        ...existingMeta,
+        lastRemediationCorrection: {
+          proposalId: proposal.id,
+          approvalId: approval.id,
+          approvedBy: approval.decidedBy,
+          correctedAt: nowIso,
+          note: proposal.actionPayload.correctionNote ?? proposal.reason
+        }
+      }
+    });
+
+    return {
+      memoryId: updated.id,
+      previousVersion: proposal.targetVersion,
+      newVersion: updated.version
+    };
+  }
+
+  private async executeSupersedeActionAsync(
+    proposal: RemediationProposal,
+    targetMemory: Memory,
+    approval: RemediationApprovalRecord,
+    nowIso: string
+  ): Promise<Record<string, unknown>> {
+    const replacementContent = proposal.actionPayload.proposedContent?.trim();
+    if (!replacementContent) {
+      throw new NonRetryableRemediationError('VALIDATION', 'PROPOSE_SUPERSEDE requires actionPayload.proposedContent.');
+    }
+
+    const scope: ScopeIdentifier = { scopeType: proposal.scopeType, scopeId: proposal.scopeId };
+    const replacement = await this.memoryRepo.transactionAsync(async () => {
+      const rep = await this.memoryRepo.createMemoryAsync({
+        category: proposal.actionPayload.proposedCategory ?? targetMemory.category,
+        scopeType: targetMemory.scopeType,
+        scopeId: targetMemory.scopeId,
+        key: proposal.actionPayload.proposedKey ?? targetMemory.key,
+        content: replacementContent,
+        status: 'PENDING_APPROVAL',
+        priority: proposal.actionPayload.proposedPriority ?? targetMemory.priority,
+        tags: proposal.actionPayload.proposedTags ? [...proposal.actionPayload.proposedTags] : safeParseArr(targetMemory.tagsJson),
+        metadata: {
+          ...safeParseObj(targetMemory.metadataJson),
+          remediationSupersession: {
+            proposalId: proposal.id,
+            approvalId: approval.id,
+            approvedBy: approval.decidedBy,
+            supersedesMemoryId: targetMemory.id,
+            executedAt: nowIso
+          }
+        }
+      });
+
+      const superseded = await this.memoryRepo.supersedeMemoryAsync({
+        previousId: targetMemory.id,
+        replacementId: rep.id,
+        scope,
+        replacementStatus: 'ACTIVE'
+      });
+
+      await this.memoryRepo.invalidateMemoryVerificationLifecycleAsync(
+        superseded.previous.id,
+        scope,
+        'MEMORY_SUPERSEDED',
+        nowIso
+      );
+
+      return superseded;
+    });
+
+    return {
+      supersededMemoryId: replacement.previous.id,
+      replacementMemoryId: replacement.replacement.id,
+      newVersion: replacement.replacement.version
+    };
+  }
+
+  private async executeArchiveActionAsync(
+    proposal: RemediationProposal,
+    targetMemory: Memory,
+    approval: RemediationApprovalRecord,
+    _nowIso: string
+  ): Promise<Record<string, unknown>> {
+    const scope: ScopeIdentifier = { scopeType: proposal.scopeType, scopeId: proposal.scopeId };
+    const sysCaller = this.hostAuthority.authorizeSystem({
+      scope,
+      principalId: approval.decidedBy
+    });
+    const archived = await this.memoryService.archiveMemoryAsync(sysCaller, targetMemory.id);
+    return {
+      archivedMemoryId: archived.id,
+      status: archived.status
+    };
+  }
+
+  private async executeHumanReviewAckAsync(
+    proposal: RemediationProposal,
+    targetMemory: Memory,
+    approval: RemediationApprovalRecord,
+    nowIso: string
+  ): Promise<Record<string, unknown>> {
+    const scope: ScopeIdentifier = { scopeType: proposal.scopeType, scopeId: proposal.scopeId };
+    const existingMeta = safeParseObj(targetMemory.metadataJson);
+    const sysCaller = this.hostAuthority.authorizeSystem({
+      scope,
+      principalId: approval.decidedBy
+    });
+
+    const updated = await this.memoryService.updateMemoryAsync(sysCaller, targetMemory.id, {
       metadata: {
         ...existingMeta,
         humanReviewResolution: {

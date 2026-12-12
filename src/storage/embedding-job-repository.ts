@@ -18,6 +18,8 @@
 
 import { randomUUID } from 'node:crypto';
 import type { DatabaseManager } from './db.ts';
+import type { PostgresDatabaseManager, StorageBackendMode } from './postgres-database.ts';
+import { PostgresEmbeddingJobStore } from './postgres-embedding-job-store.ts';
 import type {
   EmbeddingJob,
   EmbeddingJobStatus,
@@ -56,20 +58,66 @@ const VALID_STATUSES: ReadonlySet<EmbeddingJobStatus> = new Set([
 ]);
 
 export class EmbeddingJobRepository {
-  public readonly db: DatabaseManager;
+  public readonly backend: StorageBackendMode;
+  public readonly isPostgres: boolean;
+  public readonly pgDb: PostgresDatabaseManager | null;
+  private readonly sqliteDb: DatabaseManager | null;
+  private readonly pgStore: PostgresEmbeddingJobStore | null;
 
-  constructor(db: DatabaseManager) {
-    if (!db) {
-      throw new ValidationError('DatabaseManager must be provided to EmbeddingJobRepository.');
+  constructor(db: DatabaseManager | null, postgresDb?: PostgresDatabaseManager) {
+    if (postgresDb && db) {
+      throw new ValidationError(
+        'EmbeddingJobRepository must be initialized with either SQLite DatabaseManager OR PostgresDatabaseManager, not both.'
+      );
     }
-    this.db = db;
+    if (!postgresDb && !db) {
+      throw new ValidationError(
+        'EmbeddingJobRepository requires either SQLite DatabaseManager or PostgresDatabaseManager.'
+      );
+    }
+    if (postgresDb) {
+      this.backend = 'postgres';
+      this.isPostgres = true;
+      this.pgDb = postgresDb;
+      this.sqliteDb = null;
+      this.pgStore = new PostgresEmbeddingJobStore(postgresDb);
+    } else {
+      this.backend = 'sqlite';
+      this.isPostgres = false;
+      this.pgDb = null;
+      this.sqliteDb = db;
+      this.pgStore = null;
+    }
+  }
+
+  public get db(): DatabaseManager {
+    if (!this.sqliteDb) {
+      throw new ValidationError("EmbeddingJobRepository.db is unavailable when backend='postgres'.");
+    }
+    return this.sqliteDb;
+  }
+
+  private requireSqlite(methodName: string): DatabaseManager {
+    if (!this.sqliteDb) {
+      throw new ValidationError(
+        `Synchronous EmbeddingJobRepository.${methodName}() is unavailable when backend='postgres'; use ${methodName}Async().`
+      );
+    }
+    return this.sqliteDb;
   }
 
   /**
    * Executes a callback within an immediate database transaction.
    */
   public transaction<T>(callback: () => T): T {
-    return this.db.transaction(callback);
+    return this.requireSqlite('transaction').transaction(callback);
+  }
+
+  public async transactionAsync<T>(callback: () => Promise<T>): Promise<T> {
+    if (this.pgDb) {
+      return this.pgDb.withTransaction(async () => callback());
+    }
+    return this.requireSqlite('transactionAsync').transactionAsync(callback);
   }
 
   /**
@@ -664,5 +712,107 @@ export class EmbeddingJobRepository {
         throw new ValidationError('maxAttempts must be a positive integer.');
       }
     }
+  }
+
+  public async enqueueJobAsync(input: EnqueueEmbeddingJobInput): Promise<EmbeddingJob> {
+    if (this.pgStore) {
+      return this.pgStore.enqueueJob(input);
+    }
+    return this.enqueueJob(input);
+  }
+
+  public async claimNextJobAsync(now = new Date().toISOString(), modelId?: string): Promise<EmbeddingJob | null> {
+    if (this.pgStore) {
+      return this.pgStore.claimNextJob(now, modelId);
+    }
+    return this.claimNextJob(now, modelId);
+  }
+
+  public async markJobCompletedAsync(id: string, now = new Date().toISOString()): Promise<void> {
+    if (this.pgStore) {
+      return this.pgStore.markJobCompleted(id, now);
+    }
+    this.markJobCompleted(id, now);
+  }
+
+  public async markJobCancelledAsync(id: string, now = new Date().toISOString()): Promise<void> {
+    if (this.pgStore) {
+      return this.pgStore.markJobCancelled(id, now);
+    }
+    this.markJobCancelled(id, now);
+  }
+
+  public async cancelPendingJobsByMemoryIdAsync(memoryId: string, now = new Date().toISOString()): Promise<number> {
+    if (this.pgStore) {
+      return this.pgStore.cancelPendingJobsByMemoryId(memoryId, now);
+    }
+    return this.cancelPendingJobsByMemoryId(memoryId, now);
+  }
+
+  public async rescheduleJobAsync(
+    id: string,
+    attemptCount: number,
+    nextScheduledAt: string,
+    error?: string,
+    now = new Date().toISOString()
+  ): Promise<void> {
+    if (this.pgStore) {
+      return this.pgStore.rescheduleJob(id, attemptCount, nextScheduledAt, error, now);
+    }
+    this.rescheduleJob(id, attemptCount, nextScheduledAt, error, now);
+  }
+
+  public async markJobFailedAsync(
+    id: string,
+    attemptCount: number,
+    error: string,
+    now = new Date().toISOString()
+  ): Promise<void> {
+    if (this.pgStore) {
+      return this.pgStore.markJobFailed(id, attemptCount, error, now);
+    }
+    this.markJobFailed(id, attemptCount, error, now);
+  }
+
+  public async recoverInterruptedJobsAsync(now = new Date().toISOString()): Promise<EmbeddingJob[]> {
+    if (this.pgStore) {
+      return this.pgStore.recoverInterruptedJobs(now);
+    }
+    return this.recoverInterruptedJobs(now);
+  }
+
+  public async getJobByIdAsync(id: string): Promise<EmbeddingJob | null> {
+    if (this.pgStore) {
+      return this.pgStore.getJobById(id);
+    }
+    return this.getJobById(id);
+  }
+
+  public async listJobsAsync(filter?: ListEmbeddingJobsFilter): Promise<EmbeddingJob[]> {
+    if (this.pgStore) {
+      return this.pgStore.listJobs(filter);
+    }
+    return this.listJobs(filter);
+  }
+
+  public async countJobsAsync(filter?: { status?: EmbeddingJobStatus; memoryId?: string }): Promise<number> {
+    if (this.pgStore) {
+      return this.pgStore.countJobs(filter);
+    }
+    return this.countJobs(filter);
+  }
+
+  public async pruneCompletedJobsAsync(olderThanMs?: number, now = Date.now()): Promise<number> {
+    if (this.pgStore) {
+      return this.pgStore.pruneCompletedJobs(olderThanMs, now);
+    }
+    return this.pruneCompletedJobs(olderThanMs, now);
+  }
+
+  public async pruneTerminalJobsAsync(options?: PruneTerminalJobsOptions): Promise<PruneTerminalJobsResult> {
+    if (this.pgStore) {
+      return this.pgStore.pruneTerminalJobs(options);
+    }
+    return this.pruneTerminalJobs(options);
   }
 }
